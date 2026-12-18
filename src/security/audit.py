@@ -214,6 +214,14 @@ _ALLOWED_DOMAINS: Tuple[str, ...] = (
     "api.gateio.ws",
     "api-futures.kucoin.com",
     "mainnet.zklighter.elliot.ai",
+    # mcp.liquidate.fun + fabric.marin.io — the Liquidate.Fun paper
+    # experiment's two declared hosts (frozen prereg
+    # notes/liquidatefun-experiment-prereg-2026-11-27.md §2/§7.7):
+    # GET-only market data API and the OpenAI-compatible Marin LLM
+    # endpoint. Keys arrive via vault/LIQUIDATEFUN_API_KEY/MARIN_API_KEY
+    # env, never settings.yaml; EXPERIMENT class, paper-only.
+    "mcp.liquidate.fun",
+    "fabric.marin.io",
     "127.0.0.1",
     "localhost",
 )

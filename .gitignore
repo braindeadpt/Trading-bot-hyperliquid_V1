@@ -29,6 +29,11 @@ data/research/phase10/*
 !data/research/overnight_experiments/
 data/research/overnight_experiments/*
 !data/research/overnight_experiments/QUEUE.md
+# Liquidate.Fun experiment — probe outputs, budget state and the future
+# recorder DB stay local; the public OpenAPI reference copy is kept tracked
+# (it is the schema reference the prereg version-pins, not market data).
+data/liquidatefun/*
+!data/liquidatefun/openapi-*.json
 data/backtests/
 data/backups/
 # scratch config overrides for parity runs
