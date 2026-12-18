@@ -278,3 +278,116 @@ def test_template_has_generic_closed_section():
     assert 'r.state === "closed"' in html and 'r.state !== "closed"' in html
     assert "jev" not in html.split("function renderClosed")[1].split(
         "function _fmtNet")[0].lower()
+
+
+# -- Liquidate.Fun · recolha card (Phase 2) --------------------------------
+
+def _mk_lf_db(path: Path, now_ms: int, snapshot_age_ms: int = 60_000,
+              access_until: str = "2027-01-09") -> None:
+    """Synthetic recorder.db — fresh cycle rows, signals, health."""
+    import sqlite3 as sq
+    con = sq.connect(str(path))
+    con.execute(
+        "CREATE TABLE snapshot_cycles (id INTEGER PRIMARY KEY, ts_fetch_ms INTEGER,"
+        " coin TEXT, as_of TEXT, age_s REAL, ok INTEGER, cause TEXT, alerts_json TEXT,"
+        " price_last REAL, long_liq_1h_usd REAL, short_liq_1h_usd REAL, oi_all_usd REAL,"
+        " oi_hl_usd REAL, funding_pct REAL, accounts_long_pct REAL, depth_bid_usd REAL,"
+        " depth_ask_usd REAL)")
+    con.execute(
+        "CREATE TABLE hl_orders_cycles (id INTEGER PRIMARY KEY, ts_fetch_ms INTEGER,"
+        " coin TEXT, as_of TEXT, age_s REAL, ok INTEGER, cause TEXT, alerts_json TEXT,"
+        " ref_price REAL, band_pct REAL, buy_triggers_usd REAL, sell_triggers_usd REAL,"
+        " resting_bids_usd REAL, resting_asks_usd REAL)")
+    con.execute(
+        "CREATE TABLE carry_cycles (id INTEGER PRIMARY KEY, ts_fetch_ms INTEGER,"
+        " coin TEXT, as_of TEXT, age_s REAL, ok INTEGER, cause TEXT, alerts_json TEXT,"
+        " hl_rate_8h_pct REAL, median_others_8h_pct REAL, n_venues INTEGER,"
+        " n_excluded INTEGER, excluded_json TEXT)")
+    con.execute(
+        "CREATE TABLE health_cycles (id INTEGER PRIMARY KEY, ts_fetch_ms INTEGER,"
+        " coin TEXT, as_of TEXT, age_s REAL, ok INTEGER, cause TEXT, alerts_json TEXT,"
+        " n_feeds INTEGER, n_late INTEGER, worst_feed TEXT, worst_lag_s REAL,"
+        " feeds_json TEXT, quota_used_today INTEGER, quota_per_day INTEGER,"
+        " access_until TEXT)")
+    con.execute(
+        "CREATE TABLE signals (id INTEGER PRIMARY KEY, ts_ms INTEGER, coin TEXT,"
+        " source TEXT, s1 REAL, s2 REAL, s3 REAL, inputs_json TEXT)")
+    ts = now_ms - snapshot_age_ms
+    for coin in ("BTC", "ETH", "SOL"):
+        con.execute(
+            "INSERT INTO snapshot_cycles (ts_fetch_ms, coin, as_of, age_s, ok,"
+            " cause, alerts_json, oi_hl_usd) VALUES (?,?,?,?,1,NULL,'[]',1e9)",
+            (ts, coin, "2026-12-18T13:00:00Z", 5.0))
+        con.execute(
+            "INSERT INTO signals (ts_ms, coin, source, s1, s2, s3)"
+            " VALUES (?,?,?,?,?,?)",
+            (ts, coin, "snapshot", -0.02, 0.001, 0.004))
+    con.execute(
+        "INSERT INTO health_cycles (ts_fetch_ms, coin, as_of, ok, alerts_json,"
+        " access_until) VALUES (?,?,?,1,'[]',?)",
+        (ts, "", "2026-12-18T13:00:00Z", access_until))
+    con.commit()
+    con.close()
+
+
+def test_lf_db_absent_is_error_not_zeros(tmp_path, monkeypatch):
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path / "nope")
+    p = pt.build_liquidatefun_payload(1_766_000_000_000)
+    assert p["state"] == "error"
+    assert "ausente" in p["state_detail"]
+    assert p["endpoints"] == {}  # empty — never fabricated zeros
+    assert p["badge"] == "RECOLHA — sem trades"
+
+
+def test_lf_running_card_full_shape(tmp_path, monkeypatch):
+    now = 1_766_000_000_000
+    _mk_lf_db(tmp_path / "recorder.db", now)
+    (tmp_path / "api_budget.json").write_text(json.dumps({
+        "date": "2026-12-18", "total": 100,
+        "by_consumer": {"collect": 95, "m5": 5}, "endpoints": {}}))
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+    p = pt.build_liquidatefun_payload(now)
+    assert p["state"] == "running"
+    assert p["budget"]["by_consumer"]["collect"] == 95
+    assert p["budget"]["by_consumer"]["m5"] == 5
+    assert p["budget"]["caps"] == {"collect": 850, "m5": 150}
+    assert p["budget"]["total_cap"] == 1000
+    snap = p["endpoints"]["snapshot"]
+    assert snap["last_ok"] is True
+    assert snap["cycles_24h"] == 3
+    assert p["signals"]["BTC"]["s1"] == pytest.approx(-0.02)
+    assert p["signals"]["BTC"]["s3"] == pytest.approx(0.004)
+    assert len(p["signals"]["BTC"]["series"]["s2"]) == 1
+    assert p["access_until"] == "2027-01-09"
+    assert p["key_warn"] is False
+    assert p["est_mb_per_day"] is not None
+
+
+def test_lf_stalled_collection_is_error(tmp_path, monkeypatch):
+    now = 1_766_000_000_000
+    _mk_lf_db(tmp_path / "recorder.db", now, snapshot_age_ms=30 * 60_000)
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+    p = pt.build_liquidatefun_payload(now)
+    assert p["state"] == "error"
+    assert "parada" in p["state_detail"]
+
+
+def test_lf_key_expiry_warning_under_7_days(tmp_path, monkeypatch):
+    from datetime import datetime, timezone, timedelta
+    now = 1_766_000_000_000
+    soon = (datetime.fromtimestamp(now / 1000, timezone.utc)
+            + timedelta(days=5)).strftime("%Y-%m-%d")
+    _mk_lf_db(tmp_path / "recorder.db", now, access_until=soon)
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+    p = pt.build_liquidatefun_payload(now)
+    assert p["key_warn"] is True
+    assert p["key_days_left"] < 7
+
+
+def test_lf_frontend_hooked_in_template():
+    html = (Path(pt.ROOT) / "src/dashboard/templates/index.html").read_text(
+        encoding="utf-8")
+    assert 'id="lf-panel"' in html
+    assert "RECOLHA — sem trades" in html
+    assert "/api/liquidatefun_status" in html
+    assert "renderLiquidateFun" in html

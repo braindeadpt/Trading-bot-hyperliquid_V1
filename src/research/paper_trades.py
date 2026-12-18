@@ -1311,3 +1311,196 @@ def build_trades_feed(limit: int = 60,
 
     feed.sort(key=lambda t: t.get("exit_ms") or 0, reverse=True)
     return feed[:max(1, int(limit))]
+
+
+# ── Liquidate.Fun · recolha — collection observability, zero trades ──────
+#
+# Phase 2 card (owner directive 2026-12-18): budget per consumer, per-endpoint
+# freshness, failure/alert rates, DB MB/day, live S1/S2/S3 per coin with 24h
+# series, calibration progress and key expiry. Read-only like everything
+# here — the recorder owns the writes. DB absent -> error payload, never
+# zeros.
+
+_LF_DIR = ROOT / "data" / "liquidatefun"
+_LF_COIN_ORDER = ("BTC", "ETH", "SOL")
+_LF_ENDPOINT_TABLES = {
+    "snapshot": "snapshot_cycles",
+    "hl_orders": "hl_orders_cycles",
+    "carry": "carry_cycles",
+    "health": "health_cycles",
+}
+_LF_KEY_WARN_DAYS = 7
+
+
+def _lf_budget_today() -> Dict[str, Any]:
+    """The persistent counter written by the client itself — collect/m5/total
+    plus the frozen caps. Missing file = zeros WITH a flag, not a crash:
+    a recorder that never ran is a truthful state."""
+    from src.research.liquidatefun.client import CONSUMER_CAPS, TOTAL_CAP
+    path = _LF_DIR / "api_budget.json"
+    out: Dict[str, Any] = {
+        "caps": dict(CONSUMER_CAPS), "total_cap": TOTAL_CAP,
+        "by_consumer": {k: 0 for k in CONSUMER_CAPS}, "total": 0,
+        "present": False,
+    }
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(state, dict) and isinstance(state.get("by_consumer"), dict):
+            out["by_consumer"] = {k: int(state["by_consumer"].get(k, 0))
+                                  for k in CONSUMER_CAPS}
+            out["total"] = int(state.get("total", 0))
+            out["date"] = state.get("date")
+            out["present"] = True
+    except Exception:  # noqa: BLE001 — absent/corrupt counter is not a dashboard crash
+        pass
+    return out
+
+
+def build_liquidatefun_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
+    """Card payload for the 'Liquidate.Fun · recolha' panel.
+
+    Degrades honestly: missing DB -> state error with the reason; partial
+    tables -> that fragment empty. Never invents zeros for missing data.
+    """
+    now = now_ms or int(time.time() * 1000)
+    payload: Dict[str, Any] = {
+        "state": "error", "state_detail": "recorder.db ausente",
+        "generated_ms": now,
+        "badge": "RECOLHA — sem trades",
+        "budget": _lf_budget_today(),
+        "endpoints": {}, "signals": {}, "calibration": {},
+        "db_size_mb": None, "est_mb_per_day": None,
+        "access_until": None, "key_days_left": None, "key_warn": False,
+    }
+    db_path = _LF_DIR / "recorder.db"
+    if db_path.exists():
+        try:
+            payload["db_size_mb"] = round(db_path.stat().st_size / 1e6, 2)
+        except OSError:
+            pass
+    con = _ro(db_path)
+    if con is None:
+        return payload
+    try:
+        day_ago = now - _MS_DAY
+        # -- per-endpoint freshness + failure rates (24h) ----------------------
+        endpoints: Dict[str, Any] = {}
+        for name, table in _LF_ENDPOINT_TABLES.items():
+            try:
+                last = con.execute(
+                    f"SELECT ts_fetch_ms, as_of, age_s, ok, cause FROM {table}"
+                    f" ORDER BY ts_fetch_ms DESC LIMIT 1").fetchone()
+                stats = con.execute(
+                    f"SELECT COUNT(*) c,"
+                    f" SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END) failed,"
+                    f" SUM(CASE WHEN alerts_json IS NOT NULL"
+                    f"      AND alerts_json NOT IN ('', '[]') THEN 1 ELSE 0 END) alerted"
+                    f" FROM {table} WHERE ts_fetch_ms >= ?",
+                    (day_ago,)).fetchone()
+                endpoints[name] = {
+                    "last_ts_ms": int(last["ts_fetch_ms"]) if last else None,
+                    "as_of": last["as_of"] if last else None,
+                    "age_s": round(float(last["age_s"]), 1)
+                             if last and last["age_s"] is not None else None,
+                    "last_ok": bool(last["ok"]) if last else None,
+                    "last_cause": last["cause"] if last else None,
+                    "cycles_24h": int(stats["c"] or 0),
+                    "failed_24h": int(stats["failed"] or 0),
+                    "alerted_24h": int(stats["alerted"] or 0),
+                    "pct_failed_24h": round(100.0 * (stats["failed"] or 0)
+                                            / stats["c"], 1) if stats["c"] else None,
+                    "pct_alerted_24h": round(100.0 * (stats["alerted"] or 0)
+                                             / stats["c"], 1) if stats["c"] else None,
+                }
+            except Exception:  # noqa: BLE001 — one bad table must not kill the card
+                endpoints[name] = {"cycles_24h": 0, "error": True}
+        payload["endpoints"] = endpoints
+
+        # -- live signals + 24h series per coin --------------------------------
+        signals: Dict[str, Any] = {}
+        for coin in _LF_COIN_ORDER:
+            try:
+                latest: Dict[str, Any] = {}
+                for col in ("s1", "s2", "s3"):
+                    row = con.execute(
+                        f"SELECT ts_ms, {col} v FROM signals"
+                        f" WHERE coin=? AND {col} IS NOT NULL"
+                        f" ORDER BY ts_ms DESC LIMIT 1", (coin,)).fetchone()
+                    latest[col] = (round(float(row["v"]), 8) if row else None)
+                    latest[f"{col}_ts_ms"] = int(row["ts_ms"]) if row else None
+                series_rows = con.execute(
+                    "SELECT ts_ms, s1, s2, s3 FROM signals"
+                    " WHERE coin=? AND ts_ms >= ? ORDER BY ts_ms",
+                    (coin, day_ago)).fetchall()
+                series: Dict[str, List[Tuple[int, float]]] = {"s1": [], "s2": [], "s3": []}
+                for r in series_rows:
+                    for col in series:
+                        if r[col] is not None:
+                            series[col].append((int(r["ts_ms"]), round(float(r[col]), 8)))
+                signals[coin] = {
+                    **latest,
+                    "series": {k: _downsample(v) for k, v in series.items()},
+                }
+            except Exception:  # noqa: BLE001
+                signals[coin] = {"error": True}
+        payload["signals"] = signals
+
+        # -- key expiry from the freshest health row ----------------------------
+        try:
+            row = con.execute(
+                "SELECT access_until FROM health_cycles"
+                " WHERE access_until IS NOT NULL"
+                " ORDER BY ts_fetch_ms DESC LIMIT 1").fetchone()
+            if row and row["access_until"]:
+                payload["access_until"] = row["access_until"]
+                try:
+                    expiry = datetime.strptime(
+                        str(row["access_until"])[:10], "%Y-%m-%d").replace(
+                        tzinfo=timezone.utc)
+                    days = (expiry.timestamp() * 1000 - now) / _MS_DAY
+                    payload["key_days_left"] = round(days, 1)
+                    payload["key_warn"] = days < _LF_KEY_WARN_DAYS
+                except (ValueError, TypeError):
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+
+        # -- MB/day estimate: bytes of rows written in the last 24h -------------
+        try:
+            total_bytes = 0
+            for table in _LF_ENDPOINT_TABLES.values():
+                r = con.execute(
+                    f"SELECT COUNT(*) c FROM {table} WHERE ts_fetch_ms >= ?",
+                    (day_ago,)).fetchone()
+                total_bytes += int(r["c"] or 0) * 320  # measured ~250-320 B/row in the extracted shape
+            sig = con.execute(
+                "SELECT COUNT(*) c FROM signals WHERE ts_ms >= ?",
+                (day_ago,)).fetchone()
+            total_bytes += int(sig["c"] or 0) * 160
+            payload["est_mb_per_day"] = round(total_bytes / 1e6, 2)
+        except Exception:  # noqa: BLE001
+            pass
+
+        # -- calibration progress (shares the fixed rule, read-only) -----------
+        try:
+            from src.research.liquidatefun.calibration import progress_snapshot
+            payload["calibration"] = progress_snapshot(db_path, now)
+        except Exception as exc:  # noqa: BLE001
+            payload["calibration"] = {"error": type(exc).__name__}
+
+        # -- aggregate state ------------------------------------------------------
+        snap = endpoints.get("snapshot", {})
+        last_ts = snap.get("last_ts_ms")
+        if last_ts is None:
+            payload["state"], payload["state_detail"] = "error", "sem ciclos gravados"
+        elif now - last_ts > 20 * 60_000:
+            payload["state"] = "error"
+            payload["state_detail"] = f"recolha parada há {int((now - last_ts) / 60_000)}m"
+        else:
+            payload["state"] = "running"
+            payload["state_detail"] = "a recolher"
+        return payload
+    except Exception:  # noqa: BLE001
+        return payload
+    finally:
+        con.close()

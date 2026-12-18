@@ -38,6 +38,10 @@ x-base: &base
     # (hyperliquid.db) and small state files resolve repo-relative under
     # data/research/ — persist them on the host dir too.
     - /srv/hl/data/research:/opt/hyperliquid/data/research
+    # Liquidate.Fun Phase 2: recorder.db + api_budget.json + probes.
+    # rw like the other data mounts — SQLite WAL readers may need to write
+    # the -shm file; the read-only guarantee lives in the mode=ro connects.
+    - /srv/hl/data/liquidatefun:/opt/hyperliquid/data/liquidatefun
     - /srv/hl/logs:/opt/hyperliquid/logs
     - /home/admin/.aws:/home/bot/.aws:ro   # profile `reservoir`, read-only
     # Preregister manifests MUST come from the repo (read-only) — these
@@ -115,6 +119,26 @@ services:
     <<: *base
     container_name: hl-latency-probe
     command: python -u -X utf8 scripts/research/run_latency_probe.py
+
+  # Liquidate.Fun experiment Phase 2 (frozen prereg 2026-11-27): continuous
+  # collection only — snapshot 10m / hl_orders 15m / carry 1h / health 1h,
+  # 816 projected calls/day against the 850/day collect sub-cap. Zero
+  # orders, zero paper trades. Writes data/liquidatefun/recorder.db (WAL)
+  # on the shared mount; the dashboard reads it mode=ro for the
+  # "Liquidate.Fun · recolha" card. LIQUIDATEFUN_API_KEY comes from
+  # /etc/hyperliquid/bot.env via the base env_file.
+  #
+  # DEPLOY PREPARED, NOT YET EXECUTED — first boot after merge:
+  #   sudo mkdir -p /srv/hl/data/liquidatefun
+  #   sudo chown 101000:101000 /srv/hl/data/liquidatefun   # userns-remap uid 1000
+  #   cd /srv/hl/app/repo && git pull  (ou o fetch+checkout habitual)
+  #   docker compose -f deploy/linux/compose.yaml build lf-recorder
+  #   docker compose -f deploy/linux/compose.yaml up -d lf-recorder
+  #   docker compose -f deploy/linux/compose.yaml up -d hyperliquid   # recria c/ o mount novo
+  lf-recorder:
+    <<: *base
+    container_name: hl-lf-recorder
+    command: python -u -X utf8 scripts/research/liquidatefun_recorder.py
 
   # pm2 cron jobs -> aligned sleep loops via src.utils.cron_loop
   # watchdogs = 45 */6 * * * | overnight = 0 5 * * * | backup-monthly ~30d (restic e o backup real)

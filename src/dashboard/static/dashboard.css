@@ -381,3 +381,18 @@ details.fold .panel { max-height: none; }
     .tb-cell:last-child { border-bottom: none; }
     .view-tabs .vtab { padding: 3px 7px; font-size: 9px; }
 }
+
+/* Liquidate.Fun · recolha — Phase 2 collection observability */
+#lf-panel .panel-body { display: flex; flex-direction: column; gap: 4px; }
+.lf-row { display: flex; gap: 14px; flex-wrap: wrap; align-items: baseline; }
+.lf-cell { display: flex; gap: 6px; align-items: baseline; font-size: 11px; min-width: 150px; }
+.lf-cell .dim { min-width: 34px; }
+.lf-cell .num { font-variant-numeric: tabular-nums; font-family: "SF Mono", Consolas, monospace; }
+.lf-cell .num.warn { color: var(--yellow); }
+.lf-bar { display: inline-block; width: 60px; height: 5px; background: var(--dim); border-radius: 2px; overflow: hidden; vertical-align: middle; }
+.lf-bar-fill { display: block; height: 100%; background: var(--accent); }
+.lf-coins { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 2px; }
+.lf-coin { border: 1px solid var(--dim); border-radius: 4px; padding: 4px 8px; min-width: 210px; }
+.lf-coin .sc-row { font-size: 10px; gap: 6px; }
+.lf-coin-head { margin-bottom: 2px; }
+.lf-spark { display: inline-flex; align-items: center; margin-left: auto; }

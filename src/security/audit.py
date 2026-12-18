@@ -167,6 +167,13 @@ ACCEPTED_HIGH_BASELINE: FrozenSet[Tuple[str, str]] = frozenset({
     # module constants in spec.py; urlopen targets are never
     # caller-controlled.
     ("AUDIT-003", "resmom_shadow/prices.py"),
+    # research/liquidatefun/client.py + marin_client.py — the frozen
+    # Liquidate.Fun prereg's two declared hosts (mcp.liquidate.fun,
+    # fabric.marin.io; notes/liquidatefun-experiment-prereg-2026-11-27.md
+    # §2/§7.7). urlopen targets are built from module constants, never
+    # caller-controlled; keys arrive via env/vault, never settings.yaml.
+    ("AUDIT-003", "research/liquidatefun/client.py"),
+    ("AUDIT-003", "research/liquidatefun/marin_client.py"),
 })
 
 
