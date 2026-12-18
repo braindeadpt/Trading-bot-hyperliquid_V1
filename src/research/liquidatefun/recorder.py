@@ -52,7 +52,10 @@ SNAPSHOT_PERIOD_S = 600.0     # 10 min
 HL_ORDERS_PERIOD_S = 900.0    # 15 min
 CARRY_PERIOD_S = 3600.0       # 1 h
 HEALTH_PERIOD_S = 3600.0      # 1 h
+MIDS_PERIOD_S = 300.0         # 5 min — prereg §2: captured at every decision cycle
 PROJECTED_CALLS_PER_DAY = 816  # §7.5 — must stay <= 850 collect cap
+# allMids is a public Hyperliquid REST endpoint, NOT the Liquidate.Fun API:
+# it never counts against PROJECTED_CALLS_PER_DAY / the LF budget.
 
 DEFAULT_DB_PATH = Path("data/liquidatefun/recorder.db")
 
@@ -129,6 +132,15 @@ CREATE TABLE IF NOT EXISTS health_cycles (
     access_until TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_health_ts ON health_cycles(ts_fetch_ms);
+CREATE TABLE IF NOT EXISTS hl_mids (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_fetch_ms INTEGER NOT NULL,
+    coin TEXT NOT NULL,
+    mid REAL,
+    ok INTEGER NOT NULL,
+    cause TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_hl_mids_coin_ts ON hl_mids(coin, ts_fetch_ms);
 CREATE TABLE IF NOT EXISTS signals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_ms INTEGER NOT NULL,
@@ -182,12 +194,19 @@ class Recorder:
         coins: tuple = COINS,
         now_ms: Callable[[], int] = lambda: int(time.time() * 1000),
         sleep_s: Callable[[float], None] = time.sleep,
+        mids_fetcher: Optional[Callable[[], Dict[str, float]]] = None,
     ) -> None:
         self.client = client
         self.db_path = Path(db_path)
         self.coins = tuple(coins)
         self._now_ms = now_ms
         self._sleep = sleep_s
+        # Injectable for tests; default is the real allMids POST. Never
+        # touches the Liquidate.Fun budget — public HL endpoint.
+        if mids_fetcher is None:
+            from .hl_mids import fetch_all_mids
+            mids_fetcher = fetch_all_mids
+        self._mids_fetcher = mids_fetcher
         self._con: Optional[sqlite3.Connection] = None
         self._last_run: Dict[str, float] = {}
 
@@ -375,6 +394,35 @@ class Recorder:
         self._maybe_raw_sample("health", "", resp.payload, ts_ms)
         return row
 
+    def fetch_mids(self) -> List[Dict[str, Any]]:
+        """One allMids capture covering every experiment coin — 5-min
+        cadence aligned to the wall clock (prereg §2). One HTTP call, one
+        row per coin; missing coins are degraded rows (ok=0), never zero.
+        Public HL endpoint — does not count against the LF budget."""
+        ts_ms = self._now_ms()
+        try:
+            mids = self._mids_fetcher()
+        except Exception as exc:
+            cause = type(exc).__name__
+            rows = []
+            for coin in self.coins:
+                row = {"ts_fetch_ms": ts_ms, "coin": coin, "mid": None,
+                       "ok": 0, "cause": cause}
+                self._insert("hl_mids", row)
+                rows.append(row)
+            logger.warning("hl_mids not_decided: %s", cause)
+            return rows
+        rows = []
+        for coin in self.coins:
+            mid = mids.get(coin)
+            row = {"ts_fetch_ms": ts_ms, "coin": coin,
+                   "mid": float(mid) if mid is not None else None,
+                   "ok": 1 if mid is not None else 0,
+                   "cause": None if mid is not None else "missing_coin"}
+            self._insert("hl_mids", row)
+            rows.append(row)
+        return rows
+
     # -- signals ------------------------------------------------------------------
 
     def _latest_oi_hl(self, coin: str, ts_ms: int) -> Optional[float]:
@@ -419,6 +467,8 @@ class Recorder:
                 jobs.append(("carry", coin))
         if due("health:", HEALTH_PERIOD_S):
             jobs.append(("health", ""))
+        if due("mids:", MIDS_PERIOD_S):
+            jobs.append(("mids", ""))  # one call covers all coins
         return jobs
 
     def run_once(self) -> int:
@@ -435,6 +485,8 @@ class Recorder:
                     self.fetch_hl_orders(coin)
                 elif endpoint == "carry":
                     self.fetch_carry(coin)
+                elif endpoint == "mids":
+                    self.fetch_mids()
                 else:
                     self.fetch_health()
             except Exception as exc:  # noqa: BLE001 — one bad cycle must never kill collection

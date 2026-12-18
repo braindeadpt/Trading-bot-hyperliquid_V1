@@ -140,6 +140,24 @@ services:
     container_name: hl-lf-recorder
     command: python -u -X utf8 scripts/research/liquidatefun_recorder.py
 
+  # Liquidate.Fun experiment Phase 3 (frozen prereg 2026-11-27 §3/§4): paper
+  # models M1–M3. Reads recorder.db + bot.db in mode=ro (both already on the
+  # base mounts), writes ONLY data/liquidatefun/paper.db. Zero orders, zero
+  # exchange keys needed — decisions come exclusively from recorded data.
+  # Runs dry (decisions recorded, no positions) until the owner writes
+  # data/liquidatefun/experiment_start.json AND thetas.json — see prereg §4
+  # calendar: no first trade without the annual key active.
+  #
+  # DEPLOY PREPARED, NOT EXECUTED — after the lf-recorder deploy:
+  #   docker compose -f deploy/linux/compose.yaml build lf-paper
+  #   docker compose -f deploy/linux/compose.yaml run --rm lf-paper \
+  #     python -u -X utf8 scripts/research/liquidatefun_paper.py --once   # smoke
+  #   docker compose -f deploy/linux/compose.yaml up -d lf-paper
+  lf-paper:
+    <<: *base
+    container_name: hl-lf-paper
+    command: python -u -X utf8 scripts/research/liquidatefun_paper.py
+
   # pm2 cron jobs -> aligned sleep loops via src.utils.cron_loop
   # watchdogs = 45 */6 * * * | overnight = 0 5 * * * | backup-monthly ~30d (restic e o backup real)
   watchdogs:

@@ -294,12 +294,140 @@ class TestRecorderCycles:
 class TestScheduling:
     def test_due_jobs_follow_wall_clock_grid(self, tmp_path):
         rec = make_recorder(tmp_path, FULL_MAPPING, coins=("BTC",))
-        # t = 12:05 -> snapshot(10m) due, hl_orders(15m) due, carry+health due
+        # t = 12:05 -> snapshot(10m) due, hl_orders(15m) due, carry+health due,
+        # mids(5m) due — 12:05 is an exact 5-min boundary.
         due = rec.due_jobs(12 * 3600 + 5 * 60, {})
         kinds = {e for e, _c in due}
-        assert kinds == {"snapshot", "hl_orders", "carry", "health"}
+        assert kinds == {"snapshot", "hl_orders", "carry", "health", "mids"}
         # same grid slot again -> nothing new due
         due2 = rec.due_jobs(12 * 3600 + 7 * 60,
                             {f"{e}:{'BTC' if c else ''}": 12 * 3600 + 5 * 60
                              for e, c in due})
         assert due2 == []
+
+
+class TestHlMids:
+    """prereg §2 — allMids captured every 5 min; never counts against the
+    Liquidate.Fun budget; missing/degraded rows, never invented mids."""
+
+    def make(self, tmp_path, fetcher, coins=("BTC", "ETH", "SOL")):
+        client = LiquidateFunClient(
+            FAKE_KEY, consumer="collect", transport=FakeTransport(dict(FULL_MAPPING)),
+            sleep=lambda s: None, budget_path=tmp_path / "budget.json",
+            budget_caps={"collect": 50, "m5": 5})
+        return Recorder(client, db_path=tmp_path / "recorder.db", coins=coins,
+                        now_ms=lambda: NOW_MS, sleep_s=lambda s: None,
+                        mids_fetcher=fetcher), client
+
+    def test_success_writes_one_row_per_coin(self, tmp_path):
+        rec, _ = self.make(tmp_path, lambda: {"BTC": "44300.5", "ETH": 2300.25,
+                                              "SOL": "98.1", "DOGE": "0.1"})
+        out = rec.fetch_mids()
+        assert len(out) == 3
+        r = rows(tmp_path / "recorder.db", "hl_mids")
+        assert len(r) == 3
+        btc = [x for x in r if x["coin"] == "BTC"][0]
+        assert btc["mid"] == pytest.approx(44300.5)
+        assert btc["ok"] == 1 and btc["cause"] is None
+        assert all(x["ts_fetch_ms"] == NOW_MS for x in r)
+
+    def test_missing_coin_is_degraded_row_not_zero(self, tmp_path):
+        rec, _ = self.make(tmp_path, lambda: {"BTC": "1.0"})  # ETH/SOL absent
+        rec.fetch_mids()
+        r = rows(tmp_path / "recorder.db", "hl_mids")
+        eth = [x for x in r if x["coin"] == "ETH"][0]
+        assert eth["ok"] == 0 and eth["mid"] is None
+        assert eth["cause"] == "missing_coin"
+
+    def test_fetch_failure_writes_failure_rows_no_exception(self, tmp_path):
+        from src.research.liquidatefun.hl_mids import HlMidsError
+
+        def boom():
+            raise HlMidsError("transport: TimeoutError")
+        rec, _ = self.make(tmp_path, boom)
+        out = rec.fetch_mids()
+        assert len(out) == 3
+        r = rows(tmp_path / "recorder.db", "hl_mids")
+        assert all(x["ok"] == 0 for x in r)
+        assert all(x["cause"] == "HlMidsError" for x in r)
+
+    def test_mids_do_not_consume_liquidatefun_budget(self, tmp_path):
+        rec, client = self.make(tmp_path, lambda: {"BTC": "1.0", "ETH": "2.0",
+                                                   "SOL": "3.0"})
+        before = client.calls_today()
+        rec.fetch_mids()
+        after = client.calls_today()
+        assert after == before  # zero LF budget consumed
+
+    def test_mids_due_every_5min_aligned(self, tmp_path):
+        rec, _ = self.make(tmp_path, lambda: {"BTC": "1.0"}, coins=("BTC",))
+        # 12:03 is not a 5-min boundary-aligned fresh slot vs 12:00 last run;
+        # 12:05 is a new slot.
+        due1 = rec.due_jobs(12 * 3600 + 3 * 60, {"mids:": 12 * 3600.0})
+        assert ("mids", "") not in due1
+        due2 = rec.due_jobs(12 * 3600 + 5 * 60, {"mids:": 12 * 3600.0})
+        assert ("mids", "") in due2
+
+    def test_run_once_executes_mids_job(self, tmp_path):
+        calls = []
+
+        def fetcher():
+            calls.append(1)
+            return {"BTC": "9.0"}
+        rec, _ = self.make(tmp_path, fetcher, coins=("BTC",))
+        rec.run_once()
+        assert calls  # the fetcher ran inside the due pass
+        r = rows(tmp_path / "recorder.db", "hl_mids")
+        assert len(r) == 1 and r[0]["mid"] == pytest.approx(9.0)
+
+
+class TestHlMidsFetch:
+    """The fetcher itself — fake opener, no network."""
+
+    def test_parses_real_shape(self):
+        from src.research.liquidatefun.hl_mids import fetch_all_mids
+
+        class FakeResp:
+            def read(self):
+                return json.dumps({"BTC": "44300.5", "ETH": "2300.1",
+                                   "@1": "0.5"}).encode()
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        captured = {}
+
+        def opener(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["body"] = req.data
+            captured["timeout"] = timeout
+            return FakeResp()
+
+        mids = fetch_all_mids(opener=opener)
+        assert mids["BTC"] == pytest.approx(44300.5)
+        assert captured["url"] == "https://api.hyperliquid.xyz/info"
+        assert json.loads(captured["body"].decode()) == {"type": "allMids"}
+        assert captured["timeout"] is not None
+
+    def test_transport_error_raises_hlmidserror(self):
+        from src.research.liquidatefun.hl_mids import HlMidsError, fetch_all_mids
+
+        def opener(req, timeout=None):
+            raise TimeoutError("boom")
+        with pytest.raises(HlMidsError):
+            fetch_all_mids(opener=opener)
+
+    def test_empty_payload_raises(self):
+        from src.research.liquidatefun.hl_mids import HlMidsError, fetch_all_mids
+
+        class FakeResp:
+            def read(self):
+                return b"{}"
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with pytest.raises(HlMidsError):
+            fetch_all_mids(opener=lambda req, timeout=None: FakeResp())
