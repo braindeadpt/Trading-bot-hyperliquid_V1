@@ -2542,6 +2542,24 @@ def create_app(config: Dict[str, Any]) -> tuple:
             logger.warning("research_watchdogs failed: %s", exc)
             return jsonify({"error": str(exc), "watchdogs": []}), 500
 
+    @app.route("/api/liquidatefun_status")
+    def api_liquidatefun_status():
+        """Liquidate.Fun Phase 2 collection observability — budget per
+        consumer, per-endpoint freshness, signals S1/S2/S3, calibration
+        progress. Read-only over the recorder DB; never trades."""
+        cached = _ttl_get("liquidatefun_status")
+        if cached is not None:
+            return jsonify(cached)
+        try:
+            from src.research.paper_trades import build_liquidatefun_payload
+            payload = build_liquidatefun_payload()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("liquidatefun_status failed: %s", exc)
+            payload = {"state": "error", "state_detail": str(exc)[:200],
+                       "endpoints": {}, "signals": {}, "calibration": {}}
+        return jsonify(_ttl_put(
+            "liquidatefun_status", payload, _RESEARCH_CACHE_TTL_S))
+
     @app.route("/api/gate")
     def api_gate():
         """Fase-10 frozen-window gate progress for the dashboard mission panel.
