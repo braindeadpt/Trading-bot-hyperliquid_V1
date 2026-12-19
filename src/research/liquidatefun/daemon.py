@@ -548,7 +548,8 @@ class PaperDaemon:
 
     def _ensure_window_benchmark(self, model: str, t_ms: int) -> bool:
         """Compute+persist the model's B1/B2 benchmark once after window_end
-        when the book is flat. Returns True when a row was written.
+        when every book in this daemon process is flat. Returns True when a
+        row was written.
 
         This records the statistical evidence without changing the existing
         state machine: terminal state transitions stay exactly where they are.
@@ -558,8 +559,9 @@ class PaperDaemon:
         end_ms = experiment_window_end_ms(self.start_path)
         if end_ms is None or int(t_ms) < end_ms:
             return False
-        if self.ledger.open_positions(model):
-            return False
+        for other in self.models:
+            if self.ledger.open_positions(other):
+                return False
         if self.ledger.latest_benchmark(model) is not None:
             return False
         try:

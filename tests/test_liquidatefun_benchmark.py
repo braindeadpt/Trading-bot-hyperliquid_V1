@@ -160,6 +160,47 @@ def test_run_and_persist_benchmarks_covers_m1_to_m5(tmp_path):
     assert {r["model"] for r in rows} == {"M1", "M2", "M3", "M4", "M5"}
 
 
+def test_daemon_waits_for_every_book_flat_before_benchmark(tmp_path):
+    """In the multi-model daemon a flat M1 must not start the expensive
+    end-of-window computation while M4 still has a position whose exits
+    need the same scan loop. Entries are already closed at window_end, so
+    waiting for the whole process to flatten loses no information."""
+    import json
+    from src.research.liquidatefun.daemon import PaperDaemon
+    from src.research.liquidatefun.recorder import _SCHEMA as RECORDER_SCHEMA
+
+    rec = sqlite3.connect(str(tmp_path / "recorder.db"))
+    rec.executescript(RECORDER_SCHEMA)
+    rec.commit()
+    rec.close()
+    bot = make_bot_db(tmp_path / "bot.db")
+    bot.close()
+    (tmp_path / "experiment_start.json").write_text(json.dumps({
+        "start_date": "2026-12-18", "amendment_commit": "abc",
+        "window_end": "2026-12-19T10:00:00Z"}), encoding="utf-8")
+    ledger = PaperLedger(db_path=tmp_path / "paper.db")
+    assert ledger.open_position("M4", "BTC", "long", T0 - HOUR_MS, 100.0) is not None
+    daemon = PaperDaemon(
+        ledger, recorder_db=tmp_path / "recorder.db", bot_db=tmp_path / "bot.db",
+        thetas_path=tmp_path / "thetas.json",
+        start_path=tmp_path / "experiment_start.json",
+        models=("M1", "M4"), now_ms=lambda: T0, sleep_s=lambda _s: None)
+    try:
+        daemon.run_cycle(T0)
+        assert ledger.connect().execute(
+            "SELECT COUNT(*) c FROM lf_benchmarks").fetchone()["c"] == 0
+        pos = ledger.get_open_position("M4", "BTC")
+        assert pos is not None
+        ledger.close_position(pos, T0, 100.0, "time", 0.0, [], 0)
+        daemon.run_cycle(T0 + 5 * MINUTE_MS)
+    finally:
+        daemon.close()
+    rows = ledger.connect().execute(
+        "SELECT DISTINCT model FROM lf_benchmarks").fetchall()
+    assert {r["model"] for r in rows} == {"M1", "M4"}
+    ledger.close()
+
+
 def test_daemon_records_b1_b2_evidence_once_after_window_end(tmp_path):
     """M1–M4 production path: after window_end + flat book the daemon writes
     one immutable benchmark evidence row per model; later cycles do not roll
