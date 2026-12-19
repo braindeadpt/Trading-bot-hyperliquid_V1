@@ -24,6 +24,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default=None,
                     help="override ledger path (default: spec.DB_PATH)")
+    ap.add_argument("--once", action="store_true",
+                    help="run one forced snapshot pass and exit "
+                         "(deploy smoke test)")
     args = ap.parse_args()
     from src.boros_shadow import spec
     db = args.db or spec.DB_PATH
@@ -34,7 +37,10 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s %(message)s")
     d = BorosShadowDaemon(db_path=db)
     try:
-        asyncio.run(d.run())
+        if args.once:
+            asyncio.run(d.run_once())
+        else:
+            asyncio.run(d.run())
     finally:
         d.shutdown()
 
