@@ -6,7 +6,7 @@
 <title>Hyperliquid Trading Bot Dashboard</title>
 <script src="socket.io.min.js"></script>
 <script src="static/lightweight-charts.standalone.production.js"></script>
-<link rel="stylesheet" href="static/dashboard.css?v=14">
+<link rel="stylesheet" href="static/dashboard.css?v=15">
 <style>
 /* Inline fallback — guaranteed to apply */
 :root {
@@ -267,6 +267,21 @@ th { font-size: 10px; }
         <span class="dim" id="lf-state">—</span>
     </div>
     <div class="panel-body" id="lf-body">
+        <span class="muted">Waiting...</span>
+    </div>
+</div>
+
+<!-- LIQUIDATE.FUN · MODELOS — paper experiment M1/M2/M3, read-only sobre paper.db -->
+<div class="section-label">
+    <span class="bar"></span><span class="text">Liquidate.Fun · modelos</span><span class="line"></span>
+</div>
+<div class="panel" id="lfm-panel">
+    <div class="panel-header">
+        Modelos paper M1–M3
+        <span class="badge badge-yellow">EXPERIMENT — sem evidência</span>
+        <span class="dim" id="lfm-state">—</span>
+    </div>
+    <div class="panel-body" id="lfm-body">
         <span class="muted">Waiting...</span>
     </div>
 </div>
@@ -1828,6 +1843,7 @@ pollResearch = function pollResearch() {
     authFetch("/api/shadow_panel?evaluate=1").then(r => r.json()).then(d => { renderShadowPanel(d); renderArquivo(d); }).catch(() => {});
     authFetch("/api/research_watchdogs").then(r => r.json()).then(d => renderResearchWatchdogs(d)).catch(() => {});
     authFetch("/api/liquidatefun_status").then(r => r.json()).then(d => renderLiquidateFun(d)).catch(() => {});
+    authFetch("/api/liquidatefun_models").then(r => r.json()).then(d => renderLiquidateFunModels(d)).catch(() => {});
     authFetch("/api/dvol").then(r => r.json()).then(d => renderDvolPanel(d)).catch(() => {});
     authFetch("/api/gate").then(r => r.json()).then(d => renderGate(d)).catch(() => {});
 };
@@ -2032,15 +2048,16 @@ function renderLiquidateFun(d) {
         </div>`;
     };
     const epHtml = `<div class="lf-row">${["snapshot", "hl_orders", "carry", "health"].map(epCell).join("")}</div>`;
-    // disk + key expiry
-    const mbDay = d.est_mb_per_day != null ? d.est_mb_per_day + " MB/dia" : "—";
+    // disk + key expiry — measured from real DB growth once ≥1h of data exists
+    const mbDay = d.est_mb_per_day != null ? d.est_mb_per_day + " MB/dia" : "a medir";
+    const spanTxt = d.measurement_span_h != null ? ` · janela ${d.measurement_span_h}h` : "";
     const dbMb = d.db_size_mb != null ? d.db_size_mb + " MB" : "—";
     const keyCls = d.key_warn ? "down" : "";
     const keyTxt = d.access_until
         ? `${d.access_until} (${d.key_days_left != null ? Math.round(d.key_days_left) + "d" : "—"})`
         : "—";
     const metaHtml = `<div class="lf-row">
-        <div class="lf-cell"><span class="dim">disco</span><span class="num">${mbDay}</span><span class="tiny dim">db ${dbMb} / alvo ≤ 20 MB/dia</span></div>
+        <div class="lf-cell"><span class="dim">disco</span><span class="num">${mbDay}</span><span class="tiny dim">db ${dbMb}${spanTxt} / alvo ≤ 20 MB/dia</span></div>
         <div class="lf-cell"><span class="dim">chave expira</span><span class="num ${keyCls}">${keyTxt}</span>${d.key_warn ? '<span class="badge badge-red tiny">&lt; 7 dias</span>' : ""}</div>
     </div>`;
     // live signals per coin with 24h sparklines
@@ -2050,11 +2067,13 @@ function renderLiquidateFun(d) {
         if (s.error) return `<div class="lf-coin"><span class="dim">${coin}</span><span class="muted tiny">erro</span></div>`;
         const ser = s.series || {};
         const spark = (arr, w, h) => arr && arr.length > 1 ? _sparkSVG(arr.map(p => [p[0], p[1]]), w, h) : '<span class="tiny dim">—</span>';
+        const th1 = s.theta1 != null ? `θ ${_lfSig(s.theta1)}` : "θ por calibrar";
+        const th2 = s.theta2 != null ? `θ ${_lfSig(s.theta2)}` : "θ por calibrar";
         return `<div class="lf-coin">
             <div class="lf-coin-head"><span class="sc-name">${coin}</span></div>
-            <div class="sc-row"><span class="dim">S1</span><span class="num">${_lfSig(s.s1)}</span><span class="lf-spark">${spark(ser.s1, 130, 22)}</span></div>
-            <div class="sc-row"><span class="dim">S2</span><span class="num">${_lfSig(s.s2)}</span><span class="lf-spark">${spark(ser.s2, 130, 22)}</span></div>
-            <div class="sc-row"><span class="dim">S3</span><span class="num">${_lfSig(s.s3)}</span><span class="lf-spark">${spark(ser.s3, 130, 22)}</span></div>
+            <div class="sc-row"><span class="dim">S1</span><span class="num">${_lfSig(s.s1)}</span><span class="tiny dim" title="theta1 em uso para M1">${th1}</span><span class="lf-spark">${spark(ser.s1, 130, 22)}</span></div>
+            <div class="sc-row"><span class="dim">S2</span><span class="num">${_lfSig(s.s2)}</span><span class="tiny dim" title="theta2 em uso para M2">${th2}</span><span class="lf-spark">${spark(ser.s2, 130, 22)}</span></div>
+            <div class="sc-row"><span class="dim">S3</span><span class="num">${_lfSig(s.s3)}</span><span class="tiny dim">pp/8h · limiar ±0.005</span><span class="lf-spark">${spark(ser.s3, 130, 22)}</span></div>
         </div>`;
     }).join("");
     const sigHtml = `<div class="lf-coins">${coinHtml}</div>`;
@@ -2075,6 +2094,94 @@ function renderLiquidateFun(d) {
         calHtml = `<div class="lf-row"><div class="lf-cell"><span class="dim">calibração</span><span class="tiny num">${parts.join(" — ")}</span><span class="tiny dim">dias utilizáveis /7 (W)</span></div></div>`;
     }
     body.innerHTML = budgetHtml + epHtml + metaHtml + sigHtml + calHtml;
+}
+
+// ── Liquidate.Fun · modelos M1–M3 ───────────────────────────────────────
+// Phase 4 paper experiment. The rows are a read-only projection of paper.db:
+// state machine, frozen kill/clock counters, positions, theta in use, the
+// last-24h decision causes and data-quality diagnostics.
+function _lfmStateMeta(state) {
+    const table = {
+        awaiting_calibration: ["badge-yellow", "awaiting_calibration"],
+        dry: ["badge-yellow", "dry"],
+        running: ["badge-green", "running"],
+        maturing: ["badge-purple", "maturing"],
+        closing: ["badge-yellow", "closing"],
+        stale: ["badge-red", "stale"],
+        closed: ["badge-dim", "closed(KILL)"],
+        inconclusive: ["badge-yellow", "INCONCLUSIVO"],
+        sem_kill: ["badge-yellow", "SEM_KILL"],
+    };
+    return table[state] || ["badge-red", state || "error"];
+}
+function renderLiquidateFunModels(d) {
+    const body = document.getElementById("lfm-body");
+    const stateEl = document.getElementById("lfm-state");
+    if (!body) return;
+    const rows = (d && Array.isArray(d.rows)) ? d.rows : [];
+    if (!rows.length) {
+        const reason = (d && d.state_detail) || (d && d.error) || "paper.db ausente";
+        body.innerHTML = `<div class="lfm-error"><span class="badge badge-red">error</span><span>${reason}</span></div>`;
+        if (stateEl) stateEl.textContent = reason;
+        return;
+    }
+    if (stateEl) {
+        const cls = d.state === "running" ? "badge-green" : (d.state === "closed" ? "badge-dim" : "badge-red");
+        stateEl.innerHTML = `<span class="badge ${cls}" title="${d.state_detail || ''}">${d.state_detail || d.state || "—"}</span>`;
+    }
+    body.innerHTML = rows.map(r => {
+        const [stCls, stLbl] = _lfmStateMeta(r.state);
+        const netCls = r.net == null ? "" : (r.net >= 0 ? "up" : "down");
+        const nTxt = `${r.n_indep != null ? r.n_indep : "—"}/${r.kill_n || 100} kill · mín ${r.min_n || 30}`;
+        const ddTxt = `${r.dd_pct != null ? fmtNum(r.dd_pct, 1) : "—"}% / ${r.dd_limit_pct != null ? fmtNum(r.dd_limit_pct, 0) : "−25"}%`;
+        const clockTxt = r.clock_started
+            ? `${r.clock_days != null ? fmtNum(r.clock_days, 1) : "—"}/${r.clock_total_days || 90}d`
+            : "não começou";
+        const thetas = Object.entries(r.thetas || {}).map(([coin, v]) => {
+            const txt = v == null
+                ? "por calibrar"
+                : (r.theta_unit === "pp_8h" ? `${v} pp/8h` : _lfSig(v));
+            return `<span class="lfm-theta">${coin} <b>${txt}</b></span>`;
+        }).join("");
+        const dec = r.decisions_24h || {};
+        const causes = Object.entries(dec.causes || {}).map(([cause, n]) =>
+            `<span class="lfm-cause" title="causa das não-decisões/entradas bloqueadas">${cause}: ${n}</span>`).join("");
+        const causesTxt = causes || '<span class="tiny dim">sem causas bloqueantes 24h</span>';
+        const positions = (r.positions || []).map(p => {
+            const uCls = p.unreal_usd == null ? "" : (p.unreal_usd >= 0 ? "up" : "down");
+            const noMarkTxt = p.mark_fresh === false ? "mark stale" : "sem mark";
+            return `<span class="lfm-pos">${p.symbol} ${p.side} @ $${fmtPrice(p.entry)} · <span class="num ${uCls}">${p.unreal_usd != null ? _fmtNet(p.unreal_usd, "usd") : noMarkTxt}</span></span>`;
+        }).join("");
+        const posTxt = positions || '<span class="tiny dim">sem posições abertas</span>';
+        const dg = (r.diagnostics || {}).data_gap || {};
+        const cl = (r.diagnostics || {}).clusters || {};
+        const diagTxt = `data_gap ${dg.trades_with_data_gap != null ? dg.trades_with_data_gap : "—"}/${dg.total_trades != null ? dg.total_trades : "—"}`
+            + ` · máx ${dg.max_gap_min != null ? dg.max_gap_min : "—"}m`
+            + ` · clusters ${cl.trades_in_clusters != null ? cl.trades_in_clusters : "—"} trades/${cl.clusters != null ? cl.clusters : "—"}`;
+        return `<div class="lfm-row" onclick="openStratDetail('${r.id}')" role="button" tabindex="0"
+                onkeydown="if(event.key==='Enter')openStratDetail('${r.id}')">
+            <div class="lfm-head">
+                <span class="sc-name">${r.name}</span>
+                <span class="badge ${stCls}" title="${r.state_detail || ''}">${stLbl}</span>
+                <span class="badge badge-yellow tiny">EXPERIMENT — sem evidência</span>
+                <span class="tiny dim" title="${r.state_detail || ''}">${r.state_detail || ''}</span>
+            </div>
+            <div class="lfm-grid">
+                <div class="lfm-spark">${_sparkSVG(r.equity, 230, 46)}</div>
+                <div class="lfm-metrics">
+                    <div class="sc-row"><span class="dim">Net</span><span class="num ${netCls}">${_fmtNet(r.net, r.net_unit)}</span><span class="dim">APY</span>${_apyHtml(r)}</div>
+                    <div class="sc-row"><span class="dim">WR</span><span class="num">${r.wr != null ? fmtNum(r.wr, 1) + "%" : "—"}</span><span class="dim">PF</span><span class="num">${r.pf != null ? fmtNum(r.pf, 2) : "—"}</span></div>
+                    <div class="sc-row"><span class="dim">n_indep</span><span class="num">${nTxt}</span></div>
+                    <div class="sc-row"><span class="dim">DD</span><span class="num">${ddTxt}</span><span class="dim">relógio</span><span class="num">${clockTxt}</span></div>
+                    <div class="sc-row"><span class="dim">Open</span><span class="num">${r.n_open || 0}${r.open_unreal_usd != null ? ' (' + _fmtNet(r.open_unreal_usd, "usd") + ')' : ''}</span></div>
+                </div>
+            </div>
+            <div class="lfm-sub"><span class="dim">θ</span>${thetas}</div>
+            <div class="lfm-sub"><span class="dim">24h</span><span class="tiny">sinais ${dec.signals != null ? dec.signals : 0} · entradas ${dec.entries != null ? dec.entries : 0} · no-entry ${dec.no_entry != null ? dec.no_entry : 0} · não-decididos ${dec.not_decided != null ? dec.not_decided : 0}</span>${causesTxt}</div>
+            <div class="lfm-sub"><span class="dim">posições</span>${posTxt}</div>
+            <div class="lfm-sub"><span class="dim">diagnósticos</span><span class="tiny">${diagTxt}</span></div>
+        </div>`;
+    }).join("");
 }
 
 function renderStrategies(d) {

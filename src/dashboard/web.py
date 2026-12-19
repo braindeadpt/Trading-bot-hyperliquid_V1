@@ -2560,6 +2560,24 @@ def create_app(config: Dict[str, Any]) -> tuple:
         return jsonify(_ttl_put(
             "liquidatefun_status", payload, _RESEARCH_CACHE_TTL_S))
 
+    @app.route("/api/liquidatefun_models")
+    def api_liquidatefun_models():
+        """Liquidate.Fun Phase 4 paper models M1-M3 — state, metrics,
+        open positions, decision causes and diagnostics. Read-only over
+        paper.db/recorder.db; cached like the other research payloads."""
+        cached = _ttl_get("liquidatefun_models")
+        if cached is not None:
+            return jsonify(cached)
+        try:
+            from src.research.paper_trades import build_liquidatefun_models_payload
+            payload = build_liquidatefun_models_payload()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("liquidatefun_models failed: %s", exc)
+            payload = {"state": "error", "state_detail": str(exc)[:200],
+                       "rows": [], "badge": "EXPERIMENT — sem evidência"}
+        return jsonify(_ttl_put(
+            "liquidatefun_models", payload, _RESEARCH_CACHE_TTL_S))
+
     @app.route("/api/gate")
     def api_gate():
         """Fase-10 frozen-window gate progress for the dashboard mission panel.

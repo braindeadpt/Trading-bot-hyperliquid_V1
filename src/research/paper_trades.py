@@ -1236,6 +1236,18 @@ def build_strategies_payload(now_ms: Optional[int] = None
         if _is_sealed(card.get("prereg_state")):
             card["sealed"] = True
         rows.append(card)
+    # Terminal Liquidate.Fun models join the generic Encerradas section.
+    # Active rows stay out of this grid because Phase 4 renders them in the
+    # dedicated "Liquidate.Fun · modelos" panel instead.
+    try:
+        for lf in build_liquidatefun_models_payload(now).get("rows", []):
+            if not lf.get("terminal"):
+                continue
+            closed = dict(lf)
+            closed["state"] = "closed"
+            rows.append(closed)
+    except Exception:  # noqa: BLE001 — LF panel degrades independently
+        pass
     return {"rows": rows, "generated_ms": now}
 
 
@@ -1308,9 +1320,500 @@ def build_trades_feed(limit: int = 60,
               for t in d["closed"]])
     except Exception:  # noqa: BLE001
         pass
+    try:
+        for model in _LF_MODEL_ORDER:
+            d = _lf_detail_model(model, now)
+            push([{**t, "strat": f"LF-{model}"} for t in d["closed"]])
+    except Exception:  # noqa: BLE001
+        pass
 
     feed.sort(key=lambda t: t.get("exit_ms") or 0, reverse=True)
     return feed[:max(1, int(limit))]
+
+
+# ── Liquidate.Fun · modelos M1–M3 — paper experiment dashboard ──────────
+#
+# Phase 4 read-only layer. paper.db is owned by the paper daemon; this code
+# only opens it mode=ro. recorder.db is additionally read mode=ro solely for
+# the freshest recorded HL mids, so open-position unrealized PnL is marked
+# from the same reproducible input the daemon uses — never from a live API.
+
+_LF_MODEL_ORDER: Tuple[str, ...] = ("M1", "M2", "M3")
+_LF_STALE_MS = 15 * 60_000
+
+
+def _lf_db_disk_bytes(db_path: Path) -> Optional[int]:
+    """Current SQLite disk footprint (db + WAL), or None when unreadable.
+
+    WAL bytes matter: with journal_mode=WAL most recent rows can be absent
+    from the main file for long stretches, so measuring only the main file
+    reproduces the underestimated MB/dia seen in production.
+    """
+    total = 0
+    seen = False
+    for suffix in ("", "-wal"):
+        p = Path(str(db_path) + suffix)
+        try:
+            if p.exists():
+                total += p.stat().st_size
+                seen = True
+        except OSError:
+            pass
+    return total if seen else None
+
+
+def _lf_latest_marks() -> Dict[str, Dict[str, Any]]:
+    """Freshest ok HL mids recorded by the recorder, keyed by coin."""
+    out: Dict[str, Dict[str, Any]] = {}
+    con = _ro(_LF_DIR / "recorder.db", timeout=2.0)
+    if con is None:
+        return out
+    try:
+        for coin in _LF_COIN_ORDER:
+            try:
+                row = con.execute(
+                    "SELECT ts_fetch_ms, mid FROM hl_mids"
+                    " WHERE coin=? AND ok=1 AND mid IS NOT NULL"
+                    " ORDER BY ts_fetch_ms DESC LIMIT 1", (coin,)).fetchone()
+            except Exception:  # noqa: BLE001 — missing table in old/synthetic DBs
+                row = None
+            if row and row["mid"] is not None:
+                out[coin] = {"mid": float(row["mid"]),
+                             "ts_ms": int(row["ts_fetch_ms"])}
+    finally:
+        con.close()
+    return out
+
+
+def _lf_gross_unreal(side: str, qty: float, entry: float, mark: float) -> float:
+    return (mark - entry) * qty if side == "long" else (entry - mark) * qty
+
+
+def _lf_n_indep_rows(trades: List[Dict[str, Any]]) -> int:
+    counted = 0
+    last_exit_by_symbol: Dict[str, int] = {}
+    for t in sorted(trades, key=lambda x: int(x["entry_ts_ms"])):
+        sym = str(t["symbol"])
+        prev_exit = last_exit_by_symbol.get(sym)
+        if prev_exit is not None and int(t["entry_ts_ms"]) < prev_exit:
+            continue
+        counted += 1
+        last_exit_by_symbol[sym] = max(int(t["exit_ts_ms"]), prev_exit or 0)
+    return counted
+
+
+def _lf_pf_rows(trades: List[Dict[str, Any]]) -> Optional[float]:
+    wins = sum(float(t["pnl_net_usd"]) for t in trades
+               if float(t["pnl_net_usd"]) > 0)
+    losses = sum(float(t["pnl_net_usd"]) for t in trades
+                 if float(t["pnl_net_usd"]) < 0)
+    if losses == 0:
+        return None
+    return wins / abs(losses)
+
+
+def _lf_overlap_clusters(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Read-only copy of the ledger's §4 cross-symbol overlap diagnostic."""
+    if not trades:
+        return {"clusters": 0, "trades_in_clusters": 0}
+    events = sorted((int(t["entry_ts_ms"]), int(t["exit_ts_ms"]),
+                     str(t["symbol"]), int(t["id"])) for t in trades)
+    clusters: List[List[tuple]] = []
+    cur_end = events[0][1]
+    cur: List[tuple] = [events[0]]
+    for e in events[1:]:
+        if e[0] <= cur_end:
+            cur.append(e)
+            cur_end = max(cur_end, e[1])
+        else:
+            clusters.append(cur)
+            cur = [e]
+            cur_end = e[1]
+    clusters.append(cur)
+    multi = [c for c in clusters if len(c) > 1 and len({e[2] for e in c}) > 1]
+    return {"clusters": len(multi),
+            "trades_in_clusters": sum(len(c) for c in multi)}
+
+
+def _lf_latest_write_ms(con: sqlite3.Connection, model: str) -> Optional[int]:
+    candidates: List[int] = []
+    queries = (
+        ("SELECT MAX(ts_ms) FROM lf_nav WHERE model=?", (model,)),
+        ("SELECT MAX(ts_ms) FROM lf_decisions WHERE model=?", (model,)),
+        ("SELECT MAX(last_eval_ts_ms) FROM lf_positions WHERE model=?", (model,)),
+        ("SELECT MAX(exit_ts_ms) FROM lf_trades WHERE model=?", (model,)),
+    )
+    for sql, args in queries:
+        try:
+            row = con.execute(sql, args).fetchone()
+            if row and row[0] is not None:
+                candidates.append(int(row[0]))
+        except sqlite3.Error:
+            pass
+    return max(candidates) if candidates else None
+
+
+def _lf_decisions_24h(rows: List[sqlite3.Row]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "total": 0, "signals": 0, "entries": 0, "holds": 0,
+        "no_entry": 0, "not_decided": 0, "causes": {},
+    }
+    causes: Dict[str, int] = {}
+    for r in rows:
+        decision = str(r["decision"] or "")
+        cause = r["cause"]
+        dry = bool(r["dry"])
+        out["total"] += 1
+        if decision in ("long", "short"):
+            out["signals"] += 1
+            if not dry and not cause:
+                out["entries"] += 1
+        elif decision == "hold":
+            out["holds"] += 1
+        elif decision == "no_entry":
+            out["no_entry"] += 1
+        elif decision == "not_decided":
+            out["not_decided"] += 1
+        key: Optional[str]
+        if cause == "dry_gate":
+            key = "dry"
+        elif cause:
+            key = str(cause)
+        elif dry:
+            key = "dry"
+        else:
+            key = None
+        if key:
+            causes[key] = causes.get(key, 0) + 1
+    out["causes"] = dict(sorted(causes.items()))
+    return out
+
+
+def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
+                  thetas: Optional[Dict[str, Dict[str, float]]],
+                  dry_gate: bool, marks: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    from src.research.liquidatefun.models import (
+        CAPITAL_PER_MODEL_USD, FRESHNESS_MID_MS, KILL_DD_FRAC, KILL_N_INDEP,
+        M3_THRESHOLD_PCT,
+    )
+    # MIN_N_INDEP_CONCLUSIVE lives in paper.py (not models.py); import here to
+    # keep the frozen numbers single-sourced without making this module write.
+    from src.research.liquidatefun.paper import MATURITY_MS, MIN_N_INDEP_CONCLUSIVE
+
+    try:
+        st_row = con.execute(
+            "SELECT * FROM lf_model_state WHERE model=?", (model,)).fetchone()
+    except sqlite3.Error:
+        st_row = None
+    st = dict(st_row) if st_row else {
+        "model": model, "state": "running", "cause": "sem estado gravado",
+        "since_ms": None, "nav_peak": CAPITAL_PER_MODEL_USD,
+        "first_trade_ts_ms": None, "verdict": None,
+    }
+
+    try:
+        trades = [dict(r) for r in con.execute(
+            "SELECT * FROM lf_trades WHERE model=? AND dry=0"
+            " ORDER BY entry_ts_ms", (model,)).fetchall()]
+    except sqlite3.Error:
+        trades = []
+    try:
+        pos_rows = [dict(r) for r in con.execute(
+            "SELECT * FROM lf_positions WHERE model=? AND status='open'"
+            " ORDER BY id", (model,)).fetchall()]
+    except sqlite3.Error:
+        pos_rows = []
+    try:
+        nav_rows = [dict(r) for r in con.execute(
+            "SELECT ts_ms, nav FROM lf_nav WHERE model=? ORDER BY ts_ms",
+            (model,)).fetchall()]
+    except sqlite3.Error:
+        nav_rows = []
+    try:
+        dec_rows = con.execute(
+            "SELECT decision, dry, cause FROM lf_decisions"
+            " WHERE model=? AND ts_ms >= ?", (model, now_ms - _MS_DAY)).fetchall()
+    except sqlite3.Error:
+        dec_rows = []
+
+    positions: List[Dict[str, Any]] = []
+    for p in pos_rows:
+        mark_info = marks.get(str(p["symbol"]))
+        mark = mark_info.get("mid") if mark_info else None
+        mark_ts = mark_info.get("ts_ms") if mark_info else None
+        mark_age_ms = now_ms - int(mark_ts) if mark_ts is not None else None
+        mark_fresh = (mark is not None and mark_age_ms is not None
+                      and mark_age_ms <= FRESHNESS_MID_MS)
+        unreal = None
+        if mark is not None and mark_fresh:
+            unreal = round(_lf_gross_unreal(
+                str(p["side"]), float(p["qty"]), float(p["entry_price"]),
+                float(mark)), 4)
+        positions.append({
+            "symbol": p["symbol"], "side": p["side"],
+            "qty": round(float(p["qty"]), 8),
+            "entry": round(float(p["entry_price"]), 8),
+            "entry_ms": int(p["entry_ts_ms"]),
+            "mark": mark, "mark_ts_ms": mark_ts,
+            "mark_age_ms": mark_age_ms, "mark_fresh": mark_fresh,
+            "unreal_usd": unreal,
+            "funding_usd": round(float(p.get("funding_usd") or 0.0), 6),
+        })
+    marked_unreal = [p["unreal_usd"] for p in positions if p["unreal_usd"] is not None]
+    open_unreal = (round(sum(marked_unreal), 4)
+                   if positions and len(marked_unreal) == len(positions) else None)
+
+    realized = round(sum(float(t["pnl_net_usd"]) for t in trades), 6)
+    equity = [(int(r["ts_ms"]), round(float(r["nav"]), 6)) for r in nav_rows]
+    if equity:
+        nav = equity[-1][1]
+    else:
+        nav = CAPITAL_PER_MODEL_USD + realized + (open_unreal or 0.0)
+        cum = CAPITAL_PER_MODEL_USD
+        for t in trades:
+            cum += float(t["pnl_net_usd"])
+            equity.append((int(t["exit_ts_ms"]), round(cum, 6)))
+    equity = _downsample(equity)
+    net = round(nav - CAPITAL_PER_MODEL_USD, 6)
+
+    n_indep = _lf_n_indep_rows(trades)
+    wr = _wr([float(t["pnl_net_usd"]) for t in trades])
+    pf = _lf_pf_rows(trades)
+    data_gap_flagged = [t for t in trades if int(t.get("data_gap") or 0) == 1]
+    diagnostics = {
+        "data_gap": {
+            "trades_with_data_gap": len(data_gap_flagged),
+            "total_trades": len(trades),
+            "max_gap_min": max((int(t.get("data_gap_min") or 0) for t in trades),
+                               default=0),
+        },
+        "clusters": _lf_overlap_clusters(trades),
+    }
+
+    if model == "M1":
+        theta_map = {c: (thetas or {}).get("theta1", {}).get(c)
+                     for c in _LF_COIN_ORDER}
+        theta_unit = "frac"
+    elif model == "M2":
+        theta_map = {c: (thetas or {}).get("theta2", {}).get(c)
+                     for c in _LF_COIN_ORDER}
+        theta_unit = "frac"
+    else:
+        theta_map = {c: M3_THRESHOLD_PCT for c in _LF_COIN_ORDER}
+        theta_unit = "pp_8h"
+    missing_theta = [c for c, v in theta_map.items() if v is None]
+    awaiting = model in ("M1", "M2") and len(missing_theta) == len(_LF_COIN_ORDER)
+
+    last_write = _lf_latest_write_ms(con, model)
+    peak = float(st.get("nav_peak") or CAPITAL_PER_MODEL_USD)
+    if equity:
+        peak = max(peak, max(v for _t, v in equity))
+    dd_frac = max(0.0, (peak - nav) / CAPITAL_PER_MODEL_USD)
+    dd_pct = round(-100.0 * dd_frac, 3)
+    first = st.get("first_trade_ts_ms")
+    clock_days = (round(max(0.0, (now_ms - int(first)) / _MS_DAY), 1)
+                  if first else None)
+    readout_ms = int(first) + MATURITY_MS if first else None
+
+    apy = None
+    if len(equity) >= 2 and equity[-1][0] > equity[0][0] and nav > 0:
+        span = equity[-1][0] - equity[0][0]
+        apy = round(((nav / CAPITAL_PER_MODEL_USD) ** (_MS_YEAR / span) - 1.0)
+                    * 100.0, 2)
+
+    raw_state = str(st.get("state") or "running")
+    verdict = str(st.get("verdict") or "").upper() or None
+    cause = str(st.get("cause") or "")
+    terminal = verdict in ("KILL", "INCONCLUSIVO", "SEM_KILL") or raw_state in (
+        "closed", "inconclusive")
+    if verdict == "INCONCLUSIVO" or raw_state == "inconclusive":
+        state = "inconclusive"
+        state_detail = "INCONCLUSIVO" + (f" · {cause}" if cause else "")
+    elif verdict == "SEM_KILL":
+        state = "sem_kill"
+        state_detail = "SEM_KILL — evidência para screening posterior"
+    elif verdict == "KILL" or raw_state == "closed":
+        state = "closed"
+        state_detail = "KILL" + (f" · {cause}" if cause else "")
+        terminal = True
+    elif last_write is None:
+        state = "stale"
+        state_detail = "daemon sem escritas"
+    elif now_ms - last_write > _LF_STALE_MS:
+        state = "stale"
+        state_detail = f"daemon stale há {int((now_ms - last_write) / 60_000)}m"
+    elif raw_state == "closing":
+        state = "closing"
+        state_detail = "a fechar posições" + (f" · {cause}" if cause else "")
+    elif raw_state == "dry":
+        state = "dry"
+        state_detail = "dry — decisões gravadas, sem trades"
+    elif dry_gate:
+        state = "dry"
+        state_detail = "dry — gate do plano anual ausente; decisões gravadas, sem trades"
+    elif awaiting:
+        state = "awaiting_calibration"
+        state_detail = "θ por calibrar — sem entradas"
+    elif raw_state == "maturing":
+        state = "maturing"
+        state_detail = "maturação 90d — sem novas entradas"
+    else:
+        state = "running"
+        state_detail = "em posição" if positions else "a correr"
+
+    card: Dict[str, Any] = {
+        "id": f"lf_{model.lower()}", "model": model, "name": f"LF-{model}",
+        "kind": "experiment",
+        "state": state, "state_detail": state_detail,
+        "terminal": terminal,
+        "verdict": verdict,
+        "badge": ["badge-yellow", "EXPERIMENT — sem evidência"],
+        "prereg_state": "EXPERIMENT — sem evidência · paper-only",
+        "nav": round(nav, 6), "net": net, "net_unit": "usd",
+        "apy": apy, "wr": wr, "pf": pf,
+        "n": n_indep, "n_indep": n_indep,
+        "n_readout": KILL_N_INDEP, "kill_n": KILL_N_INDEP,
+        "min_n": MIN_N_INDEP_CONCLUSIVE,
+        "readout_ms": readout_ms,
+        "dd_pct": dd_pct, "dd_limit_pct": -100.0 * KILL_DD_FRAC,
+        "clock_days": clock_days, "clock_total_days": int(MATURITY_MS / _MS_DAY),
+        "clock_started": first is not None,
+        "n_open": len(positions), "open_unreal_usd": open_unreal,
+        "positions": positions,
+        "equity": equity,
+        "thetas": theta_map, "theta_unit": theta_unit,
+        "theta_missing": missing_theta,
+        "awaiting_calibration": awaiting,
+        "decisions_24h": _lf_decisions_24h(dec_rows),
+        "diagnostics": diagnostics,
+        "last_write_ms": last_write,
+    }
+    _mark_apy_reliability(card)
+    return card
+
+
+def build_liquidatefun_models_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
+    """Phase 4 card payload for Liquidate.Fun paper models M1–M3.
+
+    Missing paper.db is an explicit error with no fabricated rows/zeros. A
+    present DB degrades per fragment and never raises into the dashboard.
+    """
+    now = now_ms or int(time.time() * 1000)
+    payload: Dict[str, Any] = {
+        "state": "error", "state_detail": "paper.db ausente",
+        "generated_ms": now,
+        "badge": "EXPERIMENT — sem evidência",
+        "rows": [], "db_size_mb": None,
+    }
+    db_path = _LF_DIR / "paper.db"
+    size_bytes = _lf_db_disk_bytes(db_path)
+    if size_bytes is not None:
+        payload["db_size_mb"] = round(size_bytes / 1e6, 2)
+    con = _ro(db_path)
+    if con is None:
+        if db_path.exists():
+            payload["state_detail"] = "paper.db ilegível ou bloqueada"
+        return payload
+    try:
+        from src.research.liquidatefun.models import experiment_started, load_thetas
+        thetas = load_thetas(_LF_DIR / "thetas.json")
+        dry_gate = not experiment_started(_LF_DIR / "experiment_start.json")
+        marks = _lf_latest_marks()
+        rows = [_lf_model_row(con, model, now, thetas, dry_gate, marks)
+                for model in _LF_MODEL_ORDER]
+        payload["rows"] = rows
+        active = [r for r in rows if not r.get("terminal")]
+        if active and any(r["state"] != "stale" for r in active):
+            payload["state"] = "running"
+            payload["state_detail"] = "a ler paper.db"
+        elif active:
+            payload["state"] = "stale"
+            payload["state_detail"] = "daemon stale"
+        else:
+            payload["state"] = "closed"
+            payload["state_detail"] = "modelos terminais"
+        return payload
+    except Exception as exc:  # noqa: BLE001 — read-only dashboard must degrade
+        logger.warning("liquidatefun_models build failed: %s", exc)
+        payload["state_detail"] = f"erro a ler paper.db: {type(exc).__name__}"
+        payload["rows"] = []
+        return payload
+    finally:
+        con.close()
+
+
+def _lf_detail_model(model: str, now_ms: int) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"open": [], "closed": [], "equity": [], "dd": []}
+    con = _ro(_LF_DIR / "paper.db")
+    if con is None:
+        return out
+    try:
+        from src.research.liquidatefun.models import (
+            CAPITAL_PER_MODEL_USD, FRESHNESS_MID_MS)
+        marks = _lf_latest_marks()
+        for p in con.execute(
+                "SELECT * FROM lf_positions WHERE model=? AND status='open'"
+                " ORDER BY id", (model,)).fetchall():
+            mark_info = marks.get(str(p["symbol"]))
+            mark = mark_info.get("mid") if mark_info else None
+            mark_ts = mark_info.get("ts_ms") if mark_info else None
+            mark_fresh = (mark is not None and mark_ts is not None
+                          and now_ms - int(mark_ts) <= FRESHNESS_MID_MS)
+            unreal = None
+            if mark is not None and mark_fresh:
+                unreal = round(_lf_gross_unreal(
+                    str(p["side"]), float(p["qty"]), float(p["entry_price"]),
+                    float(mark)), 4)
+            out["open"].append({
+                "symbol": p["symbol"], "side": p["side"], "size": p["qty"],
+                "entry": p["entry_price"], "mark": mark,
+                "mark_fresh": mark_fresh,
+                "unreal_usd": unreal, "entry_ms": p["entry_ts_ms"]})
+        series: List[Tuple[int, float]] = []
+        for r in con.execute(
+                "SELECT ts_ms, nav FROM lf_nav WHERE model=? ORDER BY ts_ms",
+                (model,)).fetchall():
+            series.append((int(r["ts_ms"]), float(r["nav"])))
+        out["equity"] = _downsample(series)
+        peak = CAPITAL_PER_MODEL_USD
+        dd: List[Tuple[int, float]] = []
+        for ts, nav in series:
+            peak = max(peak, nav)
+            dd.append((ts, round(-100.0 * max(0.0, peak - nav)
+                                 / CAPITAL_PER_MODEL_USD, 4)))
+        out["dd"] = _downsample(dd)
+        for t in con.execute(
+                "SELECT * FROM lf_trades WHERE model=? AND dry=0"
+                " ORDER BY exit_ts_ms DESC LIMIT 200", (model,)).fetchall():
+            notional = float(t["notional_usd"] or 0.0)
+            pnl = float(t["pnl_net_usd"])
+            out["closed"].append({
+                "symbol": t["symbol"], "side": t["side"], "size": t["qty"],
+                "entry": t["entry_price"], "exit": t["exit_price"],
+                "pnl_usd": round(pnl, 6),
+                "pnl_pct": round(100.0 * pnl / notional, 4) if notional else None,
+                "funding_usd": t["funding_usd"],
+                "fees_usd": round(float(t["entry_fee_usd"]) + float(t["exit_fee_usd"]), 6),
+                "entry_ms": t["entry_ts_ms"], "exit_ms": t["exit_ts_ms"],
+                "reason": t["exit_reason"]})
+        return out
+    except Exception:  # noqa: BLE001
+        return out
+    finally:
+        con.close()
+
+
+def _lf_detail_for_sid(sid: str, now_ms: int) -> Dict[str, Any]:
+    model = sid[-2:].upper() if sid.lower().startswith("lf_m") else ""
+    if model not in _LF_MODEL_ORDER:
+        return {"open": [], "closed": [], "equity": [], "dd": []}
+    return _lf_detail_model(model, now_ms)
+
+
+for _lf_model in _LF_MODEL_ORDER:
+    _sid = f"lf_{_lf_model.lower()}"
+    _DETAILS[_sid] = (
+        lambda model: lambda now: _lf_detail_model(model, now))(_lf_model)
 
 
 # ── Liquidate.Fun · recolha — collection observability, zero trades ──────
@@ -1370,19 +1873,25 @@ def build_liquidatefun_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
         "budget": _lf_budget_today(),
         "endpoints": {}, "signals": {}, "calibration": {},
         "db_size_mb": None, "est_mb_per_day": None,
+        "est_mb_per_day_state": "a medir", "measurement_span_h": None,
+        "thetas": {"theta1": {}, "theta2": {}},
         "access_until": None, "key_days_left": None, "key_warn": False,
     }
     db_path = _LF_DIR / "recorder.db"
-    if db_path.exists():
-        try:
-            payload["db_size_mb"] = round(db_path.stat().st_size / 1e6, 2)
-        except OSError:
-            pass
+    db_size_bytes = _lf_db_disk_bytes(db_path)
+    if db_size_bytes is not None:
+        payload["db_size_mb"] = round(db_size_bytes / 1e6, 2)
     con = _ro(db_path)
     if con is None:
         return payload
     try:
         day_ago = now - _MS_DAY
+        try:
+            from src.research.liquidatefun.models import load_thetas
+            thetas = load_thetas(_LF_DIR / "thetas.json") or {"theta1": {}, "theta2": {}}
+        except Exception:  # noqa: BLE001
+            thetas = {"theta1": {}, "theta2": {}}
+        payload["thetas"] = thetas
         # -- per-endpoint freshness + failure rates (24h) ----------------------
         endpoints: Dict[str, Any] = {}
         for name, table in _LF_ENDPOINT_TABLES.items():
@@ -1439,6 +1948,8 @@ def build_liquidatefun_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
                             series[col].append((int(r["ts_ms"]), round(float(r[col]), 8)))
                 signals[coin] = {
                     **latest,
+                    "theta1": thetas.get("theta1", {}).get(coin),
+                    "theta2": thetas.get("theta2", {}).get(coin),
                     "series": {k: _downsample(v) for k, v in series.items()},
                 }
             except Exception:  # noqa: BLE001
@@ -1465,19 +1976,36 @@ def build_liquidatefun_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
         except Exception:  # noqa: BLE001
             pass
 
-        # -- MB/day estimate: bytes of rows written in the last 24h -------------
+        # -- MB/day: real DB footprint divided by wall time elapsed since the
+        # first retained row. Counting rows × guessed bytes underestimated by
+        # orders of magnitude; under one hour the rate is still noise, so the
+        # card says "a medir" instead of pretending precision.
         try:
-            total_bytes = 0
+            first_ts: Optional[int] = None
+            latest_ts: Optional[int] = None
             for table in _LF_ENDPOINT_TABLES.values():
                 r = con.execute(
-                    f"SELECT COUNT(*) c FROM {table} WHERE ts_fetch_ms >= ?",
-                    (day_ago,)).fetchone()
-                total_bytes += int(r["c"] or 0) * 320  # measured ~250-320 B/row in the extracted shape
-            sig = con.execute(
-                "SELECT COUNT(*) c FROM signals WHERE ts_ms >= ?",
-                (day_ago,)).fetchone()
-            total_bytes += int(sig["c"] or 0) * 160
-            payload["est_mb_per_day"] = round(total_bytes / 1e6, 2)
+                    f"SELECT MIN(ts_fetch_ms) first_ts, MAX(ts_fetch_ms) last_ts"
+                    f" FROM {table}").fetchone()
+                if r and r["first_ts"] is not None:
+                    first_ts = int(r["first_ts"]) if first_ts is None else min(
+                        first_ts, int(r["first_ts"]))
+                    latest_ts = int(r["last_ts"]) if latest_ts is None else max(
+                        latest_ts, int(r["last_ts"]))
+            r = con.execute(
+                "SELECT MIN(ts_ms) first_ts, MAX(ts_ms) last_ts FROM signals").fetchone()
+            if r and r["first_ts"] is not None:
+                first_ts = int(r["first_ts"]) if first_ts is None else min(
+                    first_ts, int(r["first_ts"]))
+                latest_ts = int(r["last_ts"]) if latest_ts is None else max(
+                    latest_ts, int(r["last_ts"]))
+            if first_ts is not None and latest_ts is not None:
+                elapsed_ms = max(0, now - first_ts)
+                payload["measurement_span_h"] = round(elapsed_ms / 3_600_000, 2)
+                if elapsed_ms >= 3_600_000 and db_size_bytes is not None:
+                    payload["est_mb_per_day"] = round(
+                        (db_size_bytes / 1e6) * _MS_DAY / elapsed_ms, 2)
+                    payload["est_mb_per_day_state"] = "medido"
         except Exception:  # noqa: BLE001
             pass
 
