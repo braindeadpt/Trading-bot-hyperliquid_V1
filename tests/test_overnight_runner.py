@@ -353,6 +353,9 @@ def test_aggregate_pf_from_gross_flows():
 def ledger_path(tmp_path, monkeypatch):
     p = tmp_path / "OVERNIGHT_RESEARCH_LOG.md"
     monkeypatch.setattr(mod, "LEDGER_PATH", p)
+    # isolation: the seeding feature would otherwise donate the real repo
+    # history into the tmp ledger (owner 2026-12-19 relocation)
+    monkeypatch.setattr(mod, "LEGACY_LEDGER_PATH", tmp_path / "no_legacy.md")
     return p
 
 
@@ -1225,3 +1228,109 @@ def test_artifact_json_roundtrip(tmp_path, monkeypatch):
     loaded = json.loads(path.read_text(encoding="utf-8"))
     assert loaded["family"] == "flush_fade"
     assert loaded["results"][0]["verdict"] == "KEEP"
+
+# --- live-DB read-only contract (owner 2026-12-19) ---------------------------
+
+class TestLiveDbReadOnly:
+    """The overnight runner shares the host with the live paper bot: bot.db
+    is mounted into the container and every open of it MUST be the sqlite
+    mode=ro URI — a research process can never touch live trading data."""
+
+    def test_read_only_database_refuses_writes(self, tmp_path):
+        """Proof at the sqlite level: INSERT, DDL and even PRAGMA writes all
+        fail on a mode=ro connection — the file bytes never change."""
+        import sqlite3 as sql
+        from src.data.database import Database
+        src_db = tmp_path / "bot.db"
+        seed = sql.connect(str(src_db))
+        seed.execute("CREATE TABLE candles_1m (symbol TEXT, ts INTEGER, close REAL)")
+        seed.execute("INSERT INTO candles_1m VALUES ('BTC', 1, 100.0)")
+        seed.commit()
+        seed.close()
+        before = src_db.read_bytes()
+
+        db = Database(src_db, read_only=True)
+        con = db._conn()
+        assert con is not None
+        with pytest.raises(sql.OperationalError):
+            con.execute("INSERT INTO candles_1m VALUES ('ETH', 2, 200.0)")
+        with pytest.raises(sql.OperationalError):
+            con.execute("CREATE TABLE evil (x)")
+        with pytest.raises(sql.OperationalError):
+            con.execute("DROP TABLE candles_1m")
+        assert src_db.read_bytes() == before  # not one byte written
+
+    def test_read_only_connect_does_not_create_missing_file(self, tmp_path):
+        """mode=ro on a missing path fails closed instead of creating an
+        empty db — the original containers-layer-empty-db bug shape."""
+        import sqlite3 as sql
+        from src.data.database import Database
+        missing = tmp_path / "nope.db"
+        db = Database(missing, read_only=True)
+        with pytest.raises(sql.OperationalError):
+            db._conn()
+        assert not missing.exists()
+
+    def test_runner_source_never_opens_live_db_readwrite(self):
+        """Static scan: every Database() construction inside the runner —
+        regardless of which family future edits touch — passes read_only."""
+        import re
+        src = (mod.ROOT / "scripts" / "research" / "overnight_runner.py").read_text(
+            encoding="utf-8")
+        opens = re.findall(r"Database\([^\n]*\)", src)
+        assert opens, "scan found no Database() opens — the regex or the file moved"
+        bad = [o for o in opens if "read_only" not in o]
+        assert not bad, f"read-write Database() opens in overnight_runner.py: {bad}"
+
+# --- ledger relocation (owner 2026-12-19) -------------------------------------
+
+class TestLedgerRelocation:
+    def test_default_path_is_the_mounted_data_dir(self):
+        """docs/ops is the container image layer on bots-01 — verdict blocks
+        died on every recreate. The ledger lives under data/research/ now."""
+        assert str(mod.LEDGER_PATH).endswith(
+            str(Path("data") / "research" / "OVERNIGHT_RESEARCH_LOG.md"))
+        assert "docs" not in str(mod.LEDGER_PATH)
+
+    def test_first_write_seeds_history_from_legacy_repo_ledger(
+        self, tmp_path, monkeypatch
+    ):
+        """The append-only chain never breaks: with no ledger at the mounted
+        location yet, the frozen repo copy donates its historical blocks."""
+        nl = chr(10)
+        legacy = tmp_path / "legacy.md"
+        legacy.write_text(
+            mod.LEDGER_HEADER + "old report" + nl + nl + "---" + nl
+            + "### 2026-09-09 — flush_fade/delay=0 — DISCARD" + nl
+            + "- historical block" + nl,
+            encoding="utf-8")
+        fresh = tmp_path / "data" / "research" / "OVERNIGHT_RESEARCH_LOG.md"
+        monkeypatch.setattr(mod, "LEGACY_LEDGER_PATH", legacy)
+        monkeypatch.setattr(mod, "LEDGER_PATH", fresh)
+        session, _ = _session("delay=0 stopout=OFF", "DISCARD")
+        artifact = mod.ARTIFACT_DIR / "fake_session.json"
+        mod.write_ledger(session, artifact)
+        text = fresh.read_text(encoding="utf-8")
+        assert "historical block" in text          # legacy survived the move
+        assert "stopout=OFF — DISCARD" in text     # new block landed on top
+        assert text.count("## Morning report") == 1
+
+    def test_existing_mounted_ledger_wins_over_legacy(self, tmp_path, monkeypatch):
+        """Once the mounted ledger exists the legacy file is never read again
+        — the chain continues where the mounted file left off."""
+        nl = chr(10)
+        legacy = tmp_path / "legacy.md"
+        legacy.write_text("SHOULD NEVER APPEAR", encoding="utf-8")
+        fresh = tmp_path / "data" / "research" / "OVERNIGHT_RESEARCH_LOG.md"
+        fresh.parent.mkdir(parents=True)
+        fresh.write_text(
+            mod.LEDGER_HEADER + "r" + nl + nl + "---" + nl
+            + "### x — fam/cell — KEEP" + nl + "- mounted block" + nl,
+            encoding="utf-8")
+        monkeypatch.setattr(mod, "LEGACY_LEDGER_PATH", legacy)
+        monkeypatch.setattr(mod, "LEDGER_PATH", fresh)
+        session, _ = _session("delay=1 stopout=OFF", "DISCARD")
+        mod.write_ledger(session, mod.ARTIFACT_DIR / "fake.json")
+        text = fresh.read_text(encoding="utf-8")
+        assert "mounted block" in text
+        assert "SHOULD NEVER APPEAR" not in text

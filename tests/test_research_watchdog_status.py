@@ -108,7 +108,7 @@ def _stub_metrics(monkeypatch):
                 {"family": "vwap_thresholds", "verdicts": ["DISCARD"]},
                 {"family": "flush_fade", "verdicts": ["DISCARD"]},
             ],
-            "ledger_path": "docs/ops/OVERNIGHT_RESEARCH_LOG.md",
+            "ledger_path": "data/research/OVERNIGHT_RESEARCH_LOG.md",
             "reason": "",
         },
     )
@@ -154,7 +154,7 @@ def test_overnight_watchdog_payload(_stub_metrics, monkeypatch):
     assert ov["current"] == 2
     assert ov["target"] == 5
     assert ov["triggered"] is True
-    assert ov["report_path"] == "docs/ops/OVERNIGHT_RESEARCH_LOG.md"
+    assert ov["report_path"] == "data/research/OVERNIGHT_RESEARCH_LOG.md"
     assert ov["next_ready"]["family"] == "vwap_thresholds"
     assert ov["last_session"]["returncode"] == 0
 

@@ -197,6 +197,18 @@ services:
     <<: *base
     container_name: hl-overnight
     volumes:
+      # Child volumes REPLACE the base list under YAML merge keys — /data
+      # must be repeated here or the runner opens an empty container-layer
+      # research DB (the 2026-12-19 bots-01 finding: every nightly session
+      # died on "dvol_daily has no closes" since host provision).
+      - /srv/hl/data:/data
+      # Live DB at the repo-relative path — ``database.path: data/live/bot.db``
+      # resolves against CWD (/opt/hyperliquid), NOT /data, so the /data
+      # mount alone leaves the backtest candle source invisible. Required
+      # for any session whose windows postdate the research-DB candle
+      # freeze (2026-10-08) — e.g. the iv_thresholds reopen reads the
+      # continuous live candle coverage (verified 2026-05-18 → present).
+      - /srv/hl/data/live:/opt/hyperliquid/data/live
       # research dir must be writable — NIGHTLY_STATUS.json/.nightly.lock
       # are written as siblings of QUEUE.md (container layer parents are
       # root-owned, so a bare file mount alone cannot work).

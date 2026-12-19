@@ -1,5 +1,11 @@
 # Overnight queue — items testable under research_program.md rules
 
+> **QUEUE IDLE since 2026-12-19 — no READY entries.** Owner audit of
+> 2026-12-19 closed every remaining active or reopenable entry (reasons
+> dated per entry below); Q10 is PARKED pending an explicit owner decision.
+> The nightly wrapper keeps running, finds nothing READY, writes an `idle`
+> status and exits rc=0 — that is the healthy steady state, not a failure.
+
 Curated from `docs/ops/RESEARCH_BACKLOG.md` against the data actually on disk as
 of **2026-09-09**. One entry per experiment family: hypothesis, harness
 (CLI/config-dict surface only — no strategy-code edits), fixed window set,
@@ -23,14 +29,8 @@ that kills a window mid-session is not a planning failure: the no-evidence
 rule demotes the verdict honestly (Night 1 precedent). A K=4 window set is
 necessary but not sufficient — the aggregate n>=30 gate still binds.
 
-**Status 2026-09-09: Q6 is READY and fully runnable** (6 windows, both DBs
-on disk — research through 07-10, live after) and sits FIRST in the queue:
-the nightly wrapper runs the first READY section, so tonight's run is the
-Q6 session A (18 runs). **Night 3 is READY (coverage-gated) and comes
-after:** the wrapper attempts it nightly, the runner BLOCKs with the
-coverage reason until DVOL spans >= ~115d (~2026-10-08), then the K=4
-reopen session runs automatically and compares against the accumulator
-baseline (net −162.75).
+**Status 2026-12-19: IDLE — nothing READY.** (Historical: Q6 ran first as
+session A; Night 3 stayed coverage-gated until its 2026-12-19 closure.)
 
 ## Data facts measured today (2026-09-09)
 
@@ -106,7 +106,21 @@ overrides, BTC/ETH untouched (control in every cell).
 - **Kill rule:** no variant improves ≥4/6 windows → §1.3 thin-book hypothesis is dead for this regime, HYPE moves to exclude-candidates, no further threshold iteration (fixed +1σ/+2σ steps and single vs2.0 value prevent grid-shopping).
 - **Full design, gate math and the W3/W4-regression warning:** `docs/ops/RESEARCH_BACKLOG.md` → "§1.3 phase 2".
 
-## Night 3 — IV threshold sweep — (READY, coverage-gated; accumulator run done 2026-09-09, reopen auto ~2026-10-08)
+## Night 3 — IV threshold sweep — CLOSED 2026-12-19 (never reopened)
+
+**Closure reason (owner audit 2026-12-19):** the raw material is
+VolatilityBreakout + VWAPDeviation — both demoted to shadow on negative
+live evidence, so a gate on their trades can at best filter losers, and
+filtering losers is not a promotable edge. The canonical 66.7 cut was
+itself selected on data overlapping the evaluation windows (selection
+contamination). The reopen gate was technically met (DVOL coverage
+≥ 115d since ~2026-10-08) but the session never ran — on bots-01 the
+overnight container could not see the research DB at all (mount bug,
+fixed in `fix/overnight-data-mount`). Closing, not reopening: the
+underlying families would need fresh live evidence before any IV-gate
+question is worth a window budget again.
+
+<details><summary>Original entry (archived — coverage-gated, accumulator run done 2026-09-09, reopen was auto ~2026-10-08)</summary>
 
 - **Why blocked:** the DVOL feed starts **2026-06-14**. The historical
   05-18..09-08 span predates the feed; clamping to 06-14..09-09 yields only
@@ -135,6 +149,8 @@ feed had 30d of history) — those trades are blocked, never silently kept.
 Reopen gate unchanged: DVOL ≥ ~115d (~2026-10-08) for K=4; the reopen session
 compares the cuts against THIS baseline.
 
+</details>
+
 ## Done / pending — Q4/Q5/Q7 all ran 2026-09-10 (verdicts below)
 
 Window guarantee on wiring: the same 05-18..09-08 30d split yields **4
@@ -154,8 +170,13 @@ An entry becomes READY only after the family is wired and reviewed.
   costs more than it saves (reversion is fast; late entries get worse
   prices). retrace_0.15 −181.86, retrace_0.30 −243.24, counter_close
   −311.11. Artifact `20260910_231319_vwap_deceleration.json`.
-- **Q2 — VB long-only + follow-through (§1.5) — BLOCKED (K=4 floor; reopen
-  ~ 2026-12-05):** **RIGOR NOTE — the variant was selected on the
+- **Q2 — VB long-only + follow-through (§1.5) — CLOSED 2026-12-19 (owner
+  audit; never reopened):** the raw material is VolatilityBreakout, demoted
+  to shadow on negative live evidence — a follow-through refinement of a
+  demoted family is not promotable; the variant was additionally selected
+  on the forensic sample with borderline n even after the full window set.
+  **Original entry (archived):** ~~BLOCKED (K=4 floor; reopen
+  ~ 2026-12-05)~~ **RIGOR NOTE — the variant was selected on the
   2026-05-18..08-07 forensic sample.** Only windows strictly after 08-07
   count as evidence; the 30d split over 08-07..09-09 yields **1** evidence
   window today. Four post-selection windows of 30d complete
@@ -177,11 +198,14 @@ An entry becomes READY only after the family is wired and reviewed.
   - **Budget:** 5 × 4 = **20 runs** (at cap; run alone).
   - **Evidence bar:** standard KEEP rules; note exit-side variants shift n —
     a cell that cuts n below 30 is INCONCLUSIVE by construction.
-- **OIR real-window re-gate (parked → data-blocked):** real OIR exists in
-  `hyperliquid.db` `l2_snapshots` (~1.7M rows, window ending 09-09). A 30d
-  split over the L2 window yields **2 windows** — K=4 needs ~60+ more days
-  of continuous collection (bot running). Revisit ~ 2026-11-28 at the
-  earliest.
+- **OIR real-window re-gate — CLOSED 2026-12-19 (owner audit):** the
+  underlying family (Q14) already closed all-DISCARD with the allowed
+  single reopen never exercised; L2 collection froze 2026-10-08 and the
+  VWAP-fade raw material is demoted shadow. ~~(parked → data-blocked):
+  real OIR exists in `hyperliquid.db` `l2_snapshots` (~1.7M rows, window
+  ending 09-09). A 30d split over the L2 window yields **2 windows** —
+  K=4 needs ~60+ more days of continuous collection (bot running).
+  Revisit ~ 2026-11-28 at the earliest.~~
 
 ## Q9 — sma_rebalance ("Trend Rebalance Map [Herman]" port) — DONE 2026-09-11, all cells DISCARD
 
@@ -219,7 +243,16 @@ An entry becomes READY only after the family is wired and reviewed.
   into separation, not deviation fade). No priors claimed.
 
 
-## Q10 - toptrader_fade (contrarian port of TopTraderFlow) - WIRED 2026-09-11, BLOCKED (bias-feed coverage)
+## Q10 - toptrader_fade (contrarian port of TopTraderFlow) - PARKED 2026-12-19 (owner audit — was WIRED 2026-09-11, BLOCKED bias-feed coverage)
+
+**PARKED, not READY — does not run.** The reopen date (~2026-10-05) passed
+months ago and the bias feed is now continuous, but the preregistered sweep
+showed the pilot sign does not survive window discipline even before the
+gap problem, and the raw material (TopTraderFlow) is shadow-only. Parked
+pending an explicit owner decision: either close it (same raw-material
+argument as the 2026-12-19 closures) or re-audit feed continuity and
+un-park deliberately. The nightly wrapper never picks it up either way —
+PARKED is not a READY token.
 
 - **Status:** family wired (`toptrader_fade`, 5 cells) + bespoke replay
   `scripts/research/toptrader_fade_replay.py` (entry at first 1m open after
@@ -497,16 +530,16 @@ stop sat in an ask-heavy book during an active cascade.
 
 ## NOT testable tonight — gate status table
 
-| Item | Gate to reopen | Status 2026-09-09 |
+| Item | Gate to reopen | Status |
 |---|---|---|
-| SpotPerpCarry | 30d mean \|predicted\| ≥ 0.0008 ∧ ≥5 days ≥ 0.0005 | **NOT MET** (0.000087; 1 day) |
+| SpotPerpCarry | 30d mean \|predicted\| ≥ 0.0008 ∧ ≥5 days ≥ 0.0005 | **NOT MET** (0.000087; 1 day, 2026-09-09) |
 | FundingMomentum | ≥8 funding sign flips / 30d | near-zero same-sign regime persists — re-measure when \|predicted\| rises |
-| FundingArbitrage | ≥30 pair-scan opportunities / 90d | EMIT bursts rare; frequency insufficient |
-| Liq-map veto/fuel (§1.4, §1.6) | Phase 3: dozens of zone events + forward approaches | needs L2 zone data; books stale — requires bot running |
-| ret_lag fade (reversion) | live maker fills beat BE 4.21 bps | maker harness ready (`maker_fill_adverse_selection_l2.py`) but L2 data stale |
-| toptrader_fade (Q10) | 28d continuous `top_trader_bias_samples` | **NOT MET** — 380h hole 08-15→08-31 + 71h 09-01→09-04; clean coverage from ~09-04 → reopen ~2026-10-05 |
-| wallet_markout_flow (Q13) | Phase A: rho>=0.30 on split-half markout ranks; Phase B: 4 post-freeze 7d windows | accumulating — `wallet_fills` ~108k rows from ~08-21, collector hourly (69/69 wallets, 0 errors after backoff fix) → earliest session ~2026-10-15 |
-| jev_shadow (TypeSafe experiment) | measurement only — IC(long-short noul vs fwd_ret) + follow-Jev PF via `jev_eval.py`; n>=30 and PF>1 across most weeks required before any real preregistration | collecting — `jev_decisions` via Hyperliquid-Jev-Shadow (5-min task, Jev asked 1x/h/symbol; daily cap 96 calls, token budget tracked). **EXECUTING in paper**: `JevJudge` promoted to execution_strategies via EXPERIMENT manifest verdict (owner-requested 09-17, zero evidence — NOT a PASS); reads `data/live/jev_latest.json`, engine manages SL/TP/hold; paper-only by manifest assert + strategy _mode guard |
+| FundingArbitrage | — | **CLOSED 2026-12-19** — frequency gate never met and the strategy was retired from the registry 2026-09-10; no harness to gate |
+| Liq-map veto/fuel (§1.4, §1.6) | — | **CLOSED 2026-12-19** — needs L2 zone data; collection frozen 2026-10-08 and the underlying fade families are closed/demoted |
+| flush recheck (30d continuous liq feed) | — | **CLOSED 2026-12-19** — Night 1 established K=3 is structural for this family and the flush grid closed 3× DISCARD; a coverage recheck only re-measures a closed family (the watchdog supervisor's copy is retired separately) |
+| ret_lag fade (reversion) | — | **CLOSED 2026-12-19** — maker harness exists but L2 data is stale (frozen 2026-10-08); no live maker-fill evidence path |
+| toptrader_fade (Q10) | — | **PARKED 2026-12-19** — see the Q10 section |
+| wallet_markout_flow (Q13) | — | **DEAD 2026-10-07** — Phase A FAIL (rho < 0.30 every horizon); collector OFF |
 | CVD / feature screens | — | strategy CLOSED (FDR verdicts); feature pipeline only, never a strategy loop |
 | ORB warm-up fix | — | strategy-code change → NEEDS-CODE, human decision ("when ORB work resumes") |
 | MM feasibility | — | CLOSED definitive (verdict C ×2) |

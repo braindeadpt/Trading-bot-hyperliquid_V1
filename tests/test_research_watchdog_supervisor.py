@@ -781,3 +781,221 @@ class TestOvernightStale:
         run = shared["overnight_stale"]["runs"][-1]
         assert run["source"] == "last_ok_ms"
         assert run["reason"] == "another nightly run holds the lock"
+
+
+class TestOvernightSessionFailure:
+    """Session-failure detection on top of the staleness signal.
+
+    bots-01 finding 2026-12-19: a nightly session that RUNS but exits
+    rc!=0 refreshes ``generated_ms`` every night, so the staleness path
+    stays green forever when no rc==0 session ever wrote ``last_ok_ms``
+    (the iv_thresholds mount failure ran undetected ~8 weeks). The
+    watchdog must page on the failed session itself, once per episode,
+    with a recovery note when a session completes rc==0.
+    """
+
+    def _stub(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sup, "NIGHTLY_STATUS_PATH",
+                            tmp_path / "NIGHTLY_STATUS.json")
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+
+    def _status(self, tmp_path: Path, *, gen_age_h=0.5, session=None,
+                include_session_key: bool = True) -> None:
+        payload: dict = {
+            "generated_ms": int((time.time() - gen_age_h * 3600) * 1000),
+        }
+        if include_session_key:
+            payload["last_session"] = session
+        if session:
+            payload["reason"] = f"runner exit {session.get('returncode')}"
+        (tmp_path / "NIGHTLY_STATUS.json").write_text(json.dumps(payload))
+
+    def _failed_session(self, rc=1):
+        return {
+            "family": "iv_thresholds",
+            "started": "2026-12-19 05:00 UTC",
+            "duration_s": 1.0,
+            "returncode": rc,
+            "timed_out": False,
+            "log": "logs/overnight_nightly_x.log",
+            "verdicts": [],
+            "summary_tail": "",
+        }
+
+    def _fake_notifier(self, sent):
+        class _FakeNotifier:
+            async def send(self, msg, level="info", *, force=False):
+                sent.append((level, msg))
+        return _FakeNotifier()
+
+    def test_failed_session_alerts_despite_fresh_generated(
+        self, monkeypatch, tmp_path
+    ):
+        """The exact bots-01 blindness: fresh generated_ms, no last_ok_ms,
+        session rc=1 — must alert as failure, not stay green."""
+        shared = sup.fresh_state()
+        self._stub(monkeypatch, tmp_path)
+        self._status(tmp_path, session=self._failed_session(rc=1))
+        sent: list = []
+        monkeypatch.setattr(sup, "build_alert_notifier",
+                            lambda: self._fake_notifier(sent))
+        assert sup.check_overnight_stale(shared) is True
+        assert sent and sent[0][0] == "warning"
+        assert "exit 1" in sent[0][1]
+        assert "iv_thresholds" in sent[0][1]
+        assert shared["overnight_stale"]["fail_alerted_since_ms"] is not None
+        # failure, not staleness: the stale episode key stays empty
+        assert shared["overnight_stale"]["alerted_since_ms"] is None
+        run = shared["overnight_stale"]["runs"][-1]
+        assert run["kind"] == "session_failed"
+        assert run["returncode"] == 1
+
+    def test_failed_session_alerts_once_per_episode(
+        self, monkeypatch, tmp_path
+    ):
+        shared = sup.fresh_state()
+        self._stub(monkeypatch, tmp_path)
+        self._status(tmp_path, session=self._failed_session(rc=1))
+        sent: list = []
+        monkeypatch.setattr(sup, "build_alert_notifier",
+                            lambda: self._fake_notifier(sent))
+        assert sup.check_overnight_stale(shared) is True
+        # second pass, same episode -> quiet
+        assert sup.check_overnight_stale(shared) is False
+        assert len(sent) == 1
+
+    def test_rc0_session_closes_episode_with_recovery(
+        self, monkeypatch, tmp_path
+    ):
+        shared = sup.fresh_state()
+        self._stub(monkeypatch, tmp_path)
+        sent: list = []
+        monkeypatch.setattr(sup, "build_alert_notifier",
+                            lambda: self._fake_notifier(sent))
+        self._status(tmp_path, session=self._failed_session(rc=1))
+        assert sup.check_overnight_stale(shared) is True
+        ok = self._failed_session(rc=0)
+        self._status(tmp_path, session=ok)
+        assert sup.check_overnight_stale(shared) is False
+        assert sent[-1][0] == "info"
+        assert shared["overnight_stale"]["fail_alerted_since_ms"] is None
+
+    def test_timeout_counts_as_failure(self, monkeypatch, tmp_path):
+        shared = sup.fresh_state()
+        self._stub(monkeypatch, tmp_path)
+        sess = self._failed_session(rc=-1)
+        sess["timed_out"] = True
+        self._status(tmp_path, session=sess)
+        monkeypatch.setattr(sup, "build_alert_notifier", lambda: None)
+        assert sup.check_overnight_stale(shared) is True
+        assert shared["overnight_stale"]["runs"][-1]["timed_out"] is True
+
+    def test_missing_last_session_is_not_a_failure(
+        self, monkeypatch, tmp_path
+    ):
+        """nothing-READY nights write no session — the overnight is
+        healthy-but-idle, never a failure."""
+        shared = sup.fresh_state()
+        self._stub(monkeypatch, tmp_path)
+        self._status(tmp_path, session=None)
+        monkeypatch.setattr(sup, "build_alert_notifier", lambda: None)
+        assert sup.check_overnight_stale(shared) is False
+        assert shared["overnight_stale"]["fail_alerted_since_ms"] is None
+        assert shared["overnight_stale"]["runs"] == []
+
+    def test_null_session_closes_fail_episode_silently(
+        self, monkeypatch, tmp_path
+    ):
+        shared = sup.fresh_state()
+        self._stub(monkeypatch, tmp_path)
+        sent: list = []
+        monkeypatch.setattr(sup, "build_alert_notifier",
+                            lambda: self._fake_notifier(sent))
+        self._status(tmp_path, session=self._failed_session(rc=1))
+        assert sup.check_overnight_stale(shared) is True
+        self._status(tmp_path, session=None)
+        assert sup.check_overnight_stale(shared) is False
+        # no recovery note for a non-session night — silent close
+        assert all(level != "info" for level, _ in sent)
+        assert shared["overnight_stale"]["fail_alerted_since_ms"] is None
+
+    def test_stale_file_with_failed_session_is_staleness_not_failure(
+        self, monkeypatch, tmp_path
+    ):
+        """An old failed session in a stale file belongs to the staleness
+        episode — the failure signal only applies while the file is fresh."""
+        shared = sup.fresh_state()
+        self._stub(monkeypatch, tmp_path)
+        self._status(tmp_path, gen_age_h=30.0,
+                     session=self._failed_session(rc=1))
+        monkeypatch.setattr(sup, "build_alert_notifier", lambda: None)
+        assert sup.check_overnight_stale(shared) is True
+        assert shared["overnight_stale"]["alerted_since_ms"] is not None
+        assert shared["overnight_stale"]["fail_alerted_since_ms"] is None
+
+    def test_fail_state_key_survives_save_load(self, tmp_path):
+        p = tmp_path / "state.json"
+        state = sup.fresh_state()
+        state["overnight_stale"]["fail_alerted_since_ms"] = 12345
+        sup.save_shared_state(state, path=p)
+        loaded = sup.load_shared_state(path=p)
+        assert loaded["overnight_stale"]["fail_alerted_since_ms"] == 12345
+
+class TestOvernightIdle:
+    """Owner 2026-12-19: with zero READY entries the nightly exits rc=0 and
+    writes state="idle" — the healthy steady state, never a missed night."""
+
+    def _write(self, tmp_path: Path, *, gen_age_h: float, ok_age_h=None,
+               state="idle") -> None:
+        payload: dict = {
+            "generated_ms": int((time.time() - gen_age_h * 3600) * 1000),
+        }
+        if ok_age_h is not None:
+            payload["last_ok_ms"] = int((time.time() - ok_age_h * 3600) * 1000)
+        if state is not None:
+            payload["state"] = state
+        (tmp_path / "NIGHTLY_STATUS.json").write_text(json.dumps(payload))
+
+    def _stub(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sup, "NIGHTLY_STATUS_PATH",
+                            tmp_path / "NIGHTLY_STATUS.json")
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+
+    def test_fresh_idle_never_alerts_despite_ancient_last_ok(
+        self, monkeypatch, tmp_path
+    ):
+        """The exact contract: last_ok_ms can be months old (carried forward
+        from the last real session) — a fresh idle heartbeat is healthy."""
+        shared = sup.fresh_state()
+        self._stub(monkeypatch, tmp_path)
+        self._write(tmp_path, gen_age_h=0.5, ok_age_h=24 * 90)  # ~90d old
+        monkeypatch.setattr(sup, "build_alert_notifier", lambda: None)
+        assert sup.check_overnight_stale(shared) is False
+        assert shared["overnight_stale"]["alerted_since_ms"] is None
+        assert shared["overnight_stale"]["runs"] == []
+
+    def test_idle_without_last_ok_is_healthy(self, monkeypatch, tmp_path):
+        shared = sup.fresh_state()
+        self._stub(monkeypatch, tmp_path)
+        self._write(tmp_path, gen_age_h=1.0)
+        monkeypatch.setattr(sup, "build_alert_notifier", lambda: None)
+        assert sup.check_overnight_stale(shared) is False
+
+    def test_stale_idle_file_still_alerts(self, monkeypatch, tmp_path):
+        """Idle is not a silence pass: if the nightly dies, generated_ms
+        ages out and the staleness alert fires exactly as before."""
+        shared = sup.fresh_state()
+        self._stub(monkeypatch, tmp_path)
+        self._write(tmp_path, gen_age_h=30.0)
+        monkeypatch.setattr(sup, "build_alert_notifier", lambda: None)
+        assert sup.check_overnight_stale(shared) is True
+        assert shared["overnight_stale"]["alerted_since_ms"] is not None
+
+    def test_non_idle_state_uses_normal_rules(self, monkeypatch, tmp_path):
+        """No state token (older writers) — the ancient last_ok_ms still
+        governs, so nothing about the pre-idle behaviour changes."""
+        shared = sup.fresh_state()
+        self._stub(monkeypatch, tmp_path)
+        self._write(tmp_path, gen_age_h=0.5, ok_age_h=30.0, state=None)
+        monkeypatch.setattr(sup, "build_alert_notifier", lambda: None)
+        assert sup.check_overnight_stale(shared) is True

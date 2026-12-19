@@ -125,17 +125,13 @@ class TestPickReady:
         assert ready["cells"] == "0,1,2"
         assert ready["symbols"] == "BTC,ETH,SOL,HYPE"
 
-    def test_real_queue_first_ready(self):
-        # Live fact check: Q6 CLOSED 2026-09-11 (all cells DISCARD) — the
-        # first READY entry is now Night 3 (iv_thresholds), which stays
-        # coverage-gated on the dvol span (the runner derives K itself;
-        # count_windows cannot evaluate "dvol" so no floor check here).
-        ready = nw.pick_ready(nw.QUEUE_PATH)
-        assert ready is not None
-        assert ready["family"] == "iv_thresholds"
-        assert ready["window"] == {"span": "dvol", "split_days": 30}
-        assert ready["symbols"] == "BTC,ETH,SOL,HYPE"
-        assert ready["cells"] == "0,1,2"
+    def test_real_queue_has_no_ready_entries(self):
+        # Live fact check (owner 2026-12-19): every open entry was CLOSED
+        # with a dated reason and Q10 was PARKED — the queue carries ZERO
+        # READY sections, so the nightly exits 0 in the idle state and the
+        # watchdog stays quiet. If a future entry goes READY this test
+        # fails loudly — the idle contract must be re-visited then.
+        assert nw.pick_ready(nw.QUEUE_PATH) is None
 
 
     def test_coverage_gated_ready_reports_no_precomputed_k(self, tmp_path):
@@ -170,6 +166,8 @@ class TestMainPaths:
         d = json.loads(status_file.read_text(encoding="utf-8"))
         assert d["next_ready"] is None
         assert "nothing READY" in d["reason"]
+        # owner 2026-12-19 idle contract — the watchdog keys off this token
+        assert d["state"] == "idle"
 
     def test_ready_below_k_floor_is_refused_not_run(self, tmp_path,
                                                     status_file, monkeypatch):
