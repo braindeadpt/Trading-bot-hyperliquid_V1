@@ -1,6 +1,6 @@
 """Liquidate.Fun Phase 3 tests — models, freshness, units. No network.
 
-The S3 units test uses REAL probe values (data/liquidatefun/probe2/): the
+The S3 units test uses REAL probe values (tests/fixtures/liquidatefun/carry_rates_2026-12-18.json, extracted from the git-ignored probe2 carry responses): the
 frozen threshold 0,00005 is a fraction and the pipeline carries percent —
 the conversion is pinned here so a units regression can never silently
 make every cycle trigger.
@@ -24,7 +24,7 @@ from src.research.liquidatefun.models import (
 
 pytestmark = pytest.mark.unit
 
-PROBE2 = Path("data/liquidatefun/probe2")
+CARRY_FIXTURE = Path("tests/fixtures/liquidatefun/carry_rates_2026-12-18.json")
 
 
 class TestM1Rules:
@@ -93,16 +93,11 @@ class TestM3Units:
         below. If someone compares pct against the fraction threshold
         (0,00005), BTC at +0,003606 pct would falsely trigger — pinned."""
         def s3_of(coin):
-            payload = json.loads((PROBE2 / f"carry_{coin}.json").read_text(encoding="utf-8"))
-            payload = payload.get("payload", payload)
-            hl = [e for e in payload["exchanges"] if e.get("exchange") == "Hyperliquid"][0]
-            others = sorted(
-                e["rate_8h_pct"] for e in payload["exchanges"]
-                if e.get("exchange") != "Hyperliquid"
-                and isinstance(e.get("rate_8h_pct"), (int, float)))
+            row = json.loads(CARRY_FIXTURE.read_text(encoding="utf-8"))["coins"][coin]
+            others = sorted(row["others_rate_8h_pct"])
             n = len(others)
             med = others[n // 2] if n % 2 else (others[n // 2 - 1] + others[n // 2]) / 2
-            return hl["rate_8h_pct"] - med
+            return row["hl_rate_8h_pct"] - med
 
         sol_s3 = s3_of("SOL")
         btc_s3 = s3_of("BTC")
