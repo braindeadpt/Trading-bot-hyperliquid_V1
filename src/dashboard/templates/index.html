@@ -2056,9 +2056,19 @@ function renderLiquidateFun(d) {
     const keyTxt = d.access_until
         ? `${d.access_until} (${d.key_days_left != null ? Math.round(d.key_days_left) + "d" : "—"})`
         : "—";
+    const stg = d.storage || {};
+    const stgPct = stg.pct != null ? stg.pct : null;
+    const stgCls = stg.block_research || stg.alert ? "down" : "";
+    const stgMbDay = stg.mb_per_day != null ? stg.mb_per_day + " MB/dia (3d)" : "a medir";
+    const stgBadge = stg.block_research
+        ? '<span class="badge badge-red tiny">≥ 90% — investigação M5 parada</span>'
+        : (stg.alert ? '<span class="badge badge-yellow tiny">≥ 70% do tecto</span>' : "");
     const metaHtml = `<div class="lf-row">
         <div class="lf-cell"><span class="dim">disco</span><span class="num">${mbDay}</span><span class="tiny dim">db ${dbMb}${spanTxt} / alvo ≤ 20 MB/dia</span></div>
         <div class="lf-cell"><span class="dim">chave expira</span><span class="num ${keyCls}">${keyTxt}</span>${d.key_warn ? '<span class="badge badge-red tiny">&lt; 7 dias</span>' : ""}</div>
+    </div>
+    <div class="lf-row">
+        <div class="lf-cell"><span class="dim">data/liquidatefun</span><span class="num ${stgCls}">${stg.total_mb != null ? stg.total_mb + " MB" : "—"}</span><span class="tiny dim">${stgMbDay} · ${stgPct != null ? stgPct + "% do tecto 500 MB" : "—"}</span>${stgBadge}</div>
     </div>`;
     // live signals per coin with 24h sparklines
     const sigs = d.signals || {};
@@ -2181,6 +2191,62 @@ function renderLiquidateFunModels(d) {
                 `<span class="lfm-cause" title="${_lfmEsc(x.reason)}">${coin} ${_lfmEsc(x.action || "—")}${x.confidence != null ? " " + fmtNum(100 * x.confidence, 0) + "%" : ""}: ${_lfmEsc(x.reason)}</span>`).join("");
             agentReasons = reasons || '<span class="tiny dim">ainda sem razões escritas</span>';
         }
+        let m5Block = "";
+        if (r.model === "M5") {
+            const m5 = r.m5 || {};
+            const sp = m5.spec;
+            const specTxt = sp
+                ? `<span class="tiny"><b>${_lfmEsc(sp.name || "—")}</b> <span class="dim">${_lfmEsc(sp.sha_short || "")}</span>`
+                  + ` · ${(sp.coins || []).join("/")} a cada ${sp.cadence_minutes}m`
+                  + ` · SL ${sp.sl_pct}% TP ${sp.tp_pct}% hold ${sp.hold_hours}h`
+                  + (sp.long ? ` · long ${sp.long.map(_lfmEsc).join("")}` : "")
+                  + (sp.short ? ` · short ${sp.short.map(_lfmEsc).join("")}` : "")
+                  + `</span>`
+                : '<span class="tiny dim">sem spec — M5 flat até à primeira proposta válida (not_decided/no_spec)</span>';
+            const pendTxt = m5.pending
+                ? `<span class="tiny" title="entra em vigor no próximo ciclo">⏳ pendente: <b>${_lfmEsc(m5.pending.name || "—")}</b> — efetiva só no ciclo seguinte</span>`
+                : "";
+            const sess = m5.session || {};
+            const toolsTxt = Object.entries(sess.tools_used || {}).map(([t, n]) => `${t}×${n}`).join(" ") || "—";
+            const sessTxt = sess.kind
+                ? `<span class="tiny">${sess.kind} ${sess.status === "running" ? "A CORRER" : (sess.outcome || "—")}`
+                  + ` · ${sess.steps || 0} passos · ${toolsTxt}`
+                  + ` · $${fmtNum(sess.cost_usd || 0, 6)}</span>`
+                : '<span class="tiny dim">ainda sem sessões de investigação</span>';
+            const quota = m5.lf_quota;
+            const quotaTxt = quota
+                ? `LF m5 ${quota.m5_used}/${quota.m5_cap} hoje · total ${quota.total_used}/${quota.total_cap}`
+                : "quota LF —";
+            const bench = m5.benchmark;
+            const benchTxt = bench
+                ? `<span class="tiny">veredicto <b>${_lfmEsc(bench.verdict || "—")}</b>`
+                  + ` · PF real ${bench.real_pf != null ? fmtNum(bench.real_pf, 2) : "—"} vs p99 ${bench.p99 != null ? fmtNum(bench.p99, 2) : "—"}`
+                  + ` · percentil ${bench.percentile_of_real != null ? fmtNum(bench.percentile_of_real, 1) + "%" : "—"}`
+                  + ` (${bench.n_replicas || 0} réplicas)</span>`
+                : '<span class="tiny dim">benchmark aleatório calculado no fim da janela (Emenda 2)</span>';
+            const changes = (m5.changes || []).slice(0, 6).map(c => {
+                const srcs = (c.sources || []).map(s => {
+                    const esc = _lfmEsc(s);
+                    return /^https?:\/\//.test(s)
+                        ? `<a href="${esc}" target="_blank" rel="noopener noreferrer" class="lfm-link">${esc.length > 60 ? esc.slice(0, 57) + "…" : esc}</a>`
+                        : `<span class="tiny">${esc}</span>`;
+                }).join(" ");
+                return `<div class="lfm-change"><span class="tiny dim">${fmtDay(c.ts_ms)}</span>`
+                    + ` <b>${_lfmEsc(c.spec_name || "—")}</b>`
+                    + (c.pnl_usd_at_change != null ? ` <span class="num">${_fmtNet(c.pnl_usd_at_change, "usd")}</span>` : "")
+                    + (c.backtest_pf != null ? ` <span class="tiny">bt PF ${fmtNum(c.backtest_pf, 2)}/${c.backtest_n_trades || 0}t</span>` : "")
+                    + `<div class="tiny">${_lfmEsc(c.justification || "")}</div>`
+                    + (srcs ? `<div class="tiny dim">fontes: ${srcs}</div>` : "")
+                    + `</div>`;
+            }).join("");
+            const changesTxt = changes || '<span class="tiny dim">ainda sem mudanças de spec</span>';
+            m5Block = `<div class="lfm-sub"><span class="dim">spec vigente</span>${specTxt}${pendTxt}</div>`
+                + `<div class="lfm-sub"><span class="dim">investigação</span>${sessTxt}`
+                + `<span class="tiny">custo hoje $${fmtNum(m5.cost_today_usd || 0, 6)}/$${fmtNum(m5.cost_cap_usd || 0.2, 2)}`
+                + ` · total $${fmtNum(m5.cost_total_usd || 0, 6)} · ${quotaTxt}</span></div>`
+                + `<div class="lfm-sub"><span class="dim">benchmark</span>${benchTxt}</div>`
+                + `<div class="lfm-sub"><span class="dim">mudanças</span><div class="lfm-changes">${changesTxt}</div></div>`;
+        }
         return `<div class="lfm-row" onclick="openStratDetail('${r.id}')" role="button" tabindex="0"
                 onkeydown="if(event.key==='Enter')openStratDetail('${r.id}')">
             <div class="lfm-head">
@@ -2202,6 +2268,7 @@ function renderLiquidateFunModels(d) {
             <div class="lfm-sub"><span class="dim">${r.theta_unit === "llm" ? "parâmetros" : "θ"}</span>${thetas}</div>
             <div class="lfm-sub"><span class="dim">24h</span><span class="tiny">sinais ${dec.signals != null ? dec.signals : 0} · entradas ${dec.entries != null ? dec.entries : 0} · no-entry ${dec.no_entry != null ? dec.no_entry : 0} · não-decididos ${dec.not_decided != null ? dec.not_decided : 0}</span>${causesTxt}</div>
             ${r.model === "M4" ? `<div class="lfm-sub">${agentSummary}</div><div class="lfm-sub"><span class="dim">últimas razões</span>${agentReasons}</div>` : ""}
+            ${r.model === "M5" ? m5Block : ""}
             <div class="lfm-sub"><span class="dim">posições</span>${posTxt}</div>
             <div class="lfm-sub"><span class="dim">diagnósticos</span><span class="tiny">${diagTxt}</span></div>
         </div>`;

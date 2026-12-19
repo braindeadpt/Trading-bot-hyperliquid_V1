@@ -165,20 +165,69 @@ def theta_for(thetas: Optional[Dict[str, Dict[str, float]]],
 # experiment_start.json — the owner's start gate (prereg §4 calendar)
 # ---------------------------------------------------------------------------
 
+def parse_window_end_ms(value: Any) -> Optional[int]:
+    """ISO-UTC window_end → unix ms. Accepts a full datetime with explicit
+    UTC offset ("2027-02-07T00:00:00Z" or "+00:00") or a bare date
+    ("2027-02-07" = midnight UTC). Naive datetimes and unparseable values
+    refuse — the gate never guesses a timezone."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    from datetime import datetime, timezone
+    text = value.strip()
+    try:
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            dt = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        else:
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is None:
+                return None
+    except (ValueError, TypeError):
+        return None
+    return int(dt.timestamp() * 1000)
+
+
+def experiment_window_end_ms(path: Path = EXPERIMENT_START_PATH) -> Optional[int]:
+    """The window_end of the owner-written start file in unix ms, or None
+    when absent/unparseable — the single parse both gates share."""
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    return parse_window_end_ms(raw.get("window_end"))
+
+
 def experiment_started(path: Path = EXPERIMENT_START_PATH) -> bool:
-    """True only when the owner-written start file exists AND confirms the
-    annual plan. Without it the experiment runs dry: decisions are recorded,
-    no positions open, and the 90-day clock has not started."""
+    """True only when the owner-written start file exists AND carries a
+    valid ``window_end`` (ISO UTC). Without it the experiment runs dry:
+    decisions are recorded, no positions open, and the clock has not
+    started. (Owner directive 2026-12-19: ``window_end`` replaces the
+    pre-Emenda-2 ``annual_plan_active`` — there is no annual plan before
+    the verdict, so that key could never be written truthfully.)"""
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except Exception:
         return False
     if not isinstance(raw, dict):
         return False
-    if raw.get("annual_plan_active") is not True:
-        return False
     # the file must carry the date and the amendment commit — an empty
     # confirmation is not a confirmation
     if not raw.get("start_date") or not raw.get("amendment_commit"):
         return False
+    if parse_window_end_ms(raw.get("window_end")) is None:
+        return False
     return True
+
+
+def entries_open(path: Path = EXPERIMENT_START_PATH, now_ms: Optional[int] = None) -> bool:
+    """True while the experiment window is open for NEW positions: the
+    start file is valid AND now < window_end. After window_end M1–M5 open
+    nothing — open positions still close by the normal SL/TP/hold rules
+    (owner directive 2026-12-19; formal definition in Emenda 3)."""
+    import time as _time
+    now = int(now_ms) if now_ms is not None else int(_time.time() * 1000)
+    if not experiment_started(path):
+        return False
+    end = experiment_window_end_ms(path)
+    return end is not None and now < end

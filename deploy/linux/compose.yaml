@@ -182,6 +182,33 @@ services:
     container_name: hl-lf-agent
     command: python -u -X utf8 scripts/research/run_liquidatefun_agent.py
 
+  # Liquidate.Fun experiment Phase 6 (frozen prereg §M5 + Emenda 2): the
+  # autonomous learning agent. TWO LOOPS in one process: (1) deterministic
+  # trading — the active spec applied to recorded data through paper.py
+  # model='M5' every 5-min cycle, same frozen §3 costs and the
+  # experiment_start.json gate, dry without it; (2) research — Marin
+  # deepseek-v4.1-flash-1214 tool-calling sessions every 6 h, max 30
+  # steps, 0.20 USD/day ceiling enforced in code. Writes ONLY
+  # data/liquidatefun/m5/ (lf_m5_*/lf_agent_changes) plus the shared
+  # paper.db ledger rows with model='M5' through paper.py itself. Zero
+  # orders, no order-client import; the Liquidate.Fun client runs with
+  # consumer='m5' (150/day sub-cap inside the client). MARIN_API_KEY and
+  # LIQUIDATEFUN_API_KEY come from /etc/hyperliquid/bot.env via the base
+  # env_file.
+  #
+  # DEPLOY PREPARED, NOT EXECUTED — after lf-recorder/lf-paper are healthy:
+  #   docker compose -f deploy/linux/compose.yaml build lf-m5
+  #   docker compose -f deploy/linux/compose.yaml run --rm lf-m5 \
+  #     python -u -X utf8 scripts/research/run_liquidatefun_m5.py --once  # smoke, zero Marin calls
+  #   docker compose -f deploy/linux/compose.yaml up -d lf-m5
+  # The first research session (mandatory reading + first spec) fires at
+  # boot; until a valid spec activates, M5 records not_decided/no_spec and
+  # stays flat.
+  lf-m5:
+    <<: *base
+    container_name: hl-lf-m5
+    command: python -u -X utf8 scripts/research/run_liquidatefun_m5.py
+
   # pm2 cron jobs -> aligned sleep loops via src.utils.cron_loop
   # watchdogs = 45 */6 * * * | overnight = 0 5 * * * | backup-monthly ~30d (restic e o backup real)
   watchdogs:

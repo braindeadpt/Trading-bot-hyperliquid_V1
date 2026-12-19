@@ -149,10 +149,10 @@ def write_thetas(tmp_path, t1=0.01, t2=0.005):
         "theta2": {"BTC": t2, "ETH": t2, "SOL": t2}}), encoding="utf-8")
 
 
-def write_start(tmp_path):
+def write_start(tmp_path, end="2027-02-07T00:00:00Z"):
     (tmp_path / "experiment_start.json").write_text(json.dumps({
         "start_date": "2026-12-18", "amendment_commit": "abc",
-        "annual_plan_active": True}), encoding="utf-8")
+        "window_end": end}), encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -417,6 +417,58 @@ class TestEntriesDaemon:
         world.daemon.run_cycle(ms("2026-12-18T11:05:00Z"))
         pos = world.ledger.get_open_position("M3", "BTC")
         assert pos is not None and pos["side"] == "short"
+
+    def write_start_with_end(self, tmp_path, end_iso):
+        (tmp_path / "experiment_start.json").write_text(json.dumps({
+            "start_date": "2026-12-18", "amendment_commit": "abc",
+            "window_end": end_iso}), encoding="utf-8")
+
+    def test_window_end_blocks_new_entries(self, world):
+        """Owner directive 2026-12-19: past window_end the direction is still
+        recorded for the trail, but no position opens — cause window_end."""
+        write_thetas(world.tmp)
+        # window already closed before T0 (T0 = 2026-12-18T10:25 UTC)
+        self.write_start_with_end(world.tmp, "2026-12-18T10:00:00Z")
+        self.fresh_world(world)
+        world.daemon.run_cycle(T0)
+        assert world.ledger.get_open_position("M1", "BTC") is None
+        rows = world.ledger.connect().execute(
+            "SELECT * FROM lf_decisions WHERE model='M1' AND symbol='BTC'").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["decision"] == "long"
+        assert rows[0]["dry"] == 0  # the experiment is live — the window ended
+        assert rows[0]["cause"] == "window_end"
+
+    def test_window_end_positions_close_by_normal_rules(self, world):
+        """A position opened before window_end still exits by SL/TP/hold
+        after it — the end gates entries, never exits."""
+        write_thetas(world.tmp)
+        # end AFTER the entry cycle T0 but BEFORE the exit evaluation
+        end_ms = T0 + 2 * MINUTE_MS
+        from datetime import datetime, timezone
+        end_iso = datetime.fromtimestamp(end_ms / 1000, tz=timezone.utc).isoformat()
+        self.write_start_with_end(world.tmp, end_iso)
+        rec, bot, ledger, daemon = world.rec, world.bot, world.ledger, world.daemon
+        as_of = "2026-12-18T10:24:55Z"
+        insert_hl_orders(rec, "BTC", T0 - 5000, as_of, buy=25e6, sell=5e6)
+        insert_snapshot(rec, "BTC", T0 - 5000, as_of, oi_hl=1e9)
+        insert_carry(rec, "BTC", ms("2026-12-18T10:00:30Z"), "2026-12-18T10:00:20Z",
+                     hl_rate_8h=0.01)
+        insert_mid(rec, "BTC", T0 - 3000, 40000.0)
+        insert_health(rec, T0 - 60000)
+        daemon.run_cycle(T0)  # before end → entry opens
+        assert ledger.get_open_position("M1", "BTC") is not None
+        # TP hit evaluated after the end — must close normally
+        hit_minute = T0 + 5 * MINUTE_MS
+        insert_candle(bot, "BTC", hit_minute, high=40608.12, low=40010.0, close=40500.0)
+        insert_candle(bot, "BTC", T0, high=40050.0, low=39950.0, close=40020.0)
+        eval_t = hit_minute + 5 * MINUTE_MS
+        world.now["t"] = eval_t
+        daemon.run_cycle(eval_t)
+        assert ledger.get_open_position("M1", "BTC") is None
+        trades = ledger.closed_trades("M1")
+        assert len(trades) == 1
+        assert trades[0]["exit_reason"] == "tp"
 
     def test_dry_gate_records_but_never_opens(self, world):
         write_thetas(world.tmp)
@@ -750,7 +802,7 @@ class TestMaturityVerdicts:
     def test_sem_kill_verdict(self, world):
         ledger = world.ledger
         write_thetas(world.tmp)
-        write_start(world.tmp)
+        write_start(world.tmp, end="2027-08-01T00:00:00Z")
         insert_health(world.rec, T0 - 60000, access_until=self.FAR_KEY)
         self._independent_trades(ledger, 31)
         assert ledger.n_indep("M1") == 31
@@ -766,7 +818,7 @@ class TestMaturityVerdicts:
     def test_inconclusivo_low_n_indep(self, world):
         ledger = world.ledger
         write_thetas(world.tmp)
-        write_start(world.tmp)
+        write_start(world.tmp, end="2027-08-01T00:00:00Z")
         insert_health(world.rec, T0 - 60000, access_until=self.FAR_KEY)
         self._independent_trades(ledger, 10)  # < 30 → never conclusive
         ledger.set_state("M1", "running", "init", first_trade_ts_ms=T0)
@@ -780,7 +832,7 @@ class TestMaturityVerdicts:
     def test_kill_before_maturity_verdict_kill(self, world):
         ledger = world.ledger
         write_thetas(world.tmp)
-        write_start(world.tmp)
+        write_start(world.tmp, end="2027-08-01T00:00:00Z")
         insert_health(world.rec, T0 - 60000, access_until=self.FAR_KEY)
         for i in range(11):
             ts = T0 - (i + 1) * 8 * HOUR_MS
@@ -797,7 +849,7 @@ class TestMaturityVerdicts:
 
     def test_key_expired_verdict_inconclusivo(self, world):
         write_thetas(world.tmp)
-        write_start(world.tmp)
+        write_start(world.tmp, end="2027-08-01T00:00:00Z")
         insert_health(world.rec, T0 - 60000, access_until="2026-12-01")  # expired
         world.daemon.run_cycle(T0)
         st = world.ledger.get_state("M1")
@@ -807,7 +859,7 @@ class TestMaturityVerdicts:
     def test_entries_stop_after_maturity(self, world):
         ledger = world.ledger
         write_thetas(world.tmp)
-        write_start(world.tmp)
+        write_start(world.tmp, end="2027-08-01T00:00:00Z")
         insert_health(world.rec, T0 - 60000, access_until=self.FAR_KEY)
         ledger.set_state("M1", "running", "init", first_trade_ts_ms=T0)
         eval_t = T0 + MATURITY_MS + HOUR_MS
@@ -828,7 +880,7 @@ class TestMaturityVerdicts:
     def test_no_maturity_before_90d(self, world):
         ledger = world.ledger
         write_thetas(world.tmp)
-        write_start(world.tmp)
+        write_start(world.tmp, end="2027-08-01T00:00:00Z")
         insert_health(world.rec, T0 - 60000, access_until=self.FAR_KEY)
         ledger.set_state("M1", "running", "init", first_trade_ts_ms=T0)
         eval_t = T0 + MATURITY_MS - HOUR_MS  # one hour short of 90 days
@@ -847,7 +899,7 @@ class TestMaturityVerdicts:
         then the verdict is computed."""
         ledger = world.ledger
         write_thetas(world.tmp)
-        write_start(world.tmp)
+        write_start(world.tmp, end="2027-08-01T00:00:00Z")
         insert_health(world.rec, T0 - 60000, access_until=self.FAR_KEY)
         self._independent_trades(ledger, 31)
         ledger.set_state("M1", "running", "init", first_trade_ts_ms=T0)
@@ -887,7 +939,7 @@ class TestDataGap:
         """Open a long at T0, leave a hole of `hole_minutes` missing candles
         starting at T0+2min, then hit TP after the hole."""
         write_thetas(world.tmp)
-        write_start(world.tmp)
+        write_start(world.tmp, end="2027-08-01T00:00:00Z")
         insert_health(world.rec, T0 - 60000)
         insert_carry(world.rec, "BTC", ms("2026-12-18T10:00:30Z"),
                      "2026-12-18T10:00:20Z", hl_rate_8h=0.01)
@@ -937,7 +989,7 @@ class TestDataGap:
         lifetime count even after several evaluation cycles, not a per-cycle
         accumulation."""
         write_thetas(world.tmp)
-        write_start(world.tmp)
+        write_start(world.tmp, end="2027-08-01T00:00:00Z")
         insert_health(world.rec, T0 - 60000)
         insert_carry(world.rec, "BTC", ms("2026-12-18T10:00:30Z"),
                      "2026-12-18T10:00:20Z", hl_rate_8h=0.01)

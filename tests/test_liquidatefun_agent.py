@@ -187,7 +187,7 @@ def make_bot_db(path: Path) -> None:
 def write_start_gate(path: Path) -> None:
     path.write_text(json.dumps({"start_date": "2026-12-18",
                                 "amendment_commit": "abc",
-                                "annual_plan_active": True}), encoding="utf-8")
+                                "window_end": "2027-02-07T00:00:00Z"}), encoding="utf-8")
 
 
 def symbol_obj(action: str = "long", confidence: float = 0.72,

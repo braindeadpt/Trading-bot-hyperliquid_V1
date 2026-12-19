@@ -1350,7 +1350,7 @@ def build_trades_feed(limit: int = 60,
 # the freshest recorded HL mids, so open-position unrealized PnL is marked
 # from the same reproducible input the daemon uses — never from a live API.
 
-_LF_MODEL_ORDER: Tuple[str, ...] = ("M1", "M2", "M3", "M4")
+_LF_MODEL_ORDER: Tuple[str, ...] = ("M1", "M2", "M3", "M4", "M5")
 _LF_STALE_MS = 15 * 60_000
 
 
@@ -1821,8 +1821,185 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
                            for t in trades})
         agent["trade_versions"] = versions
         card["agent"] = agent
+    if model == "M5":
+        versions = sorted({str(t.get("agent_version") or "sem versão")[:12]
+                           for t in trades})
+        m5 = _lf_m5_stats(now_ms)
+        m5["trade_versions"] = versions
+        card["m5"] = m5
     _mark_apy_reliability(card)
     return card
+
+
+def _lf_m5_spec_readable(spec: Dict[str, Any], sha: str,
+                         effective_ts_ms: Optional[int]) -> Dict[str, Any]:
+    """Human-readable rendering of the declarative spec — the card shows
+    exactly what trades, in the owner's language, never raw JSON only."""
+    def _side(block: Optional[Dict[str, Any]]) -> Optional[List[str]]:
+        if not block:
+            return None
+        logic = block.get("logic", "all")
+        conds = [f"{c['feature']} {c['op']} {c['value']}"
+                 for c in block.get("conditions", [])]
+        return [f"({' E '.join(conds)})" if logic == "all" else f"({' OU '.join(conds)})"]
+    exits = spec.get("exit") or {}
+    return {
+        "name": spec.get("name"), "sha_short": sha[:12],
+        "effective_ts_ms": effective_ts_ms,
+        "coins": spec.get("coins"), "cadence_minutes": spec.get("cadence_minutes"),
+        "sl_pct": exits.get("sl_pct"), "tp_pct": exits.get("tp_pct"),
+        "hold_hours": exits.get("hold_hours"),
+        "long": _side((spec.get("entries") or {}).get("long")),
+        "short": _side((spec.get("entries") or {}).get("short")),
+    }
+
+
+def _lf_m5_stats(now_ms: int) -> Dict[str, Any]:
+    """Read-only M5 agent card fragment: active spec readable, change
+    timeline with clickable sources, current research session, Marin
+    cost/day, LF quota use, benchmark verdict. m5.db missing or partial
+    degrades per fragment — never raises into the dashboard."""
+    out: Dict[str, Any] = {
+        "available": False,
+        "spec": None, "pending": None, "changes": [],
+        "session": None, "cost_today_usd": 0.0, "cost_total_usd": 0.0,
+        "cost_cap_usd": 0.20,
+        "lf_quota": None, "benchmark": None, "n_specs": 0,
+    }
+    m5_path = _LF_DIR / "m5" / "m5.db"
+    con = _ro(m5_path)
+    if con is not None:
+        try:
+            active = con.execute(
+                "SELECT * FROM lf_m5_specs WHERE status='active'"
+                " ORDER BY effective_ts_ms DESC LIMIT 1").fetchone()
+            if active:
+                try:
+                    spec = json.loads(active["spec_json"])
+                    out["spec"] = _lf_m5_spec_readable(
+                        spec, active["sha256"], active["effective_ts_ms"])
+                except Exception:
+                    pass
+            pending = con.execute(
+                "SELECT * FROM lf_m5_specs WHERE status='pending'"
+                " ORDER BY proposed_ts_ms DESC LIMIT 1").fetchone()
+            if pending:
+                try:
+                    pspec = json.loads(pending["spec_json"])
+                    out["pending"] = _lf_m5_spec_readable(
+                        pspec, pending["sha256"], None)
+                except Exception:
+                    pass
+            try:
+                out["n_specs"] = int(con.execute(
+                    "SELECT COUNT(*) FROM lf_m5_specs WHERE status IN"
+                    " ('active','superseded','pending')").fetchone()[0])
+            except sqlite3.Error:
+                pass
+            changes: List[Dict[str, Any]] = []
+            for row in con.execute(
+                    "SELECT * FROM lf_agent_changes ORDER BY ts_ms DESC LIMIT 20").fetchall():
+                sources: List[str] = []
+                try:
+                    sources = list(json.loads(row["sources_json"] or "[]"))
+                except Exception:
+                    pass
+                bt: Dict[str, Any] = {}
+                try:
+                    bt = json.loads(row["backtest_json"] or "{}")
+                except Exception:
+                    pass
+                metrics = bt.get("metrics") or {}
+                changes.append({
+                    "ts_ms": int(row["ts_ms"]),
+                    "spec_name": row["spec_name"],
+                    "new_sha_short": str(row["new_sha256"] or "")[:12],
+                    "old_sha_short": str(row["old_sha256"] or "")[:12] or None,
+                    "justification": row["justification"],
+                    "sources": sources,
+                    "pnl_usd_at_change": row["pnl_usd_at_change"],
+                    "nav_at_change": row["nav_at_change"],
+                    "backtest_pf": metrics.get("pf_net"),
+                    "backtest_n_trades": metrics.get("n_trades"),
+                })
+            out["changes"] = changes
+            # latest session + tool usage
+            sess = con.execute(
+                "SELECT * FROM lf_m5_sessions ORDER BY start_ts_ms DESC LIMIT 1").fetchone()
+            if sess:
+                tools_used: Dict[str, int] = {}
+                try:
+                    for trow in con.execute(
+                            "SELECT tool_name, COUNT(*) n FROM lf_m5_steps"
+                            " WHERE session_uuid=? AND tool_name IS NOT NULL"
+                            " GROUP BY tool_name", (sess["session_uuid"],)).fetchall():
+                        tools_used[str(trow["tool_name"])] = int(trow["n"])
+                except sqlite3.Error:
+                    pass
+                out["session"] = {
+                    "kind": sess["kind"], "status": sess["status"],
+                    "outcome": sess["outcome"],
+                    "start_ts_ms": int(sess["start_ts_ms"]),
+                    "end_ts_ms": sess["end_ts_ms"],
+                    "steps": int(sess["steps"] or 0),
+                    "cost_usd": round(float(sess["cost_usd"] or 0.0), 8),
+                    "tokens_in": int(sess["tokens_in"] or 0),
+                    "tokens_out": int(sess["tokens_out"] or 0),
+                    "tools_used": tools_used,
+                    "cause": sess["cause"],
+                }
+            day = datetime.fromtimestamp(now_ms / 1000, timezone.utc).strftime("%Y-%m-%d")
+            try:
+                row = con.execute(
+                    "SELECT COALESCE(SUM(cost_usd),0) c FROM lf_m5_steps"
+                    " WHERE cost_usd IS NOT NULL"
+                    " AND date(ts_ms/1000, 'unixepoch') = ?", (day,)).fetchone()
+                out["cost_today_usd"] = round(float(row["c"] or 0.0), 8)
+            except sqlite3.Error:
+                pass
+            try:
+                row = con.execute(
+                    "SELECT COALESCE(SUM(cost_usd),0) c FROM lf_m5_steps"
+                    " WHERE cost_usd IS NOT NULL").fetchone()
+                out["cost_total_usd"] = round(float(row["c"] or 0.0), 8)
+            except sqlite3.Error:
+                pass
+            try:
+                meta = con.execute(
+                    "SELECT value FROM lf_m5_meta WHERE key='final_benchmark'").fetchone()
+                if meta:
+                    bench = json.loads(meta["value"])
+                    out["benchmark"] = {
+                        "verdict": bench.get("verdict"),
+                        "cause": bench.get("cause"),
+                        "real_pf": bench.get("real_pf"),
+                        "p99": bench.get("p99"),
+                        "percentile_of_real": bench.get("percentile_of_real"),
+                        "n_replicas": bench.get("n_replicas"),
+                        "n_indep": bench.get("n_indep"),
+                    }
+            except (sqlite3.Error, json.JSONDecodeError):
+                pass
+            out["available"] = True
+        except sqlite3.Error as exc:
+            logger.warning("m5 stats degraded: %s", type(exc).__name__)
+        finally:
+            con.close()
+    # LF quota — the shared budget file, read-only best effort
+    budget_path = _LF_DIR / "api_budget.json"
+    try:
+        raw = json.loads(budget_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and "by_consumer" in raw:
+            out["lf_quota"] = {
+                "date": raw.get("date"),
+                "m5_used": int((raw.get("by_consumer") or {}).get("m5", 0)),
+                "m5_cap": 150,
+                "total_used": int(raw.get("total", 0)),
+                "total_cap": 1000,
+            }
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return out
 
 
 def build_liquidatefun_models_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -1992,6 +2169,27 @@ def _lf_budget_today() -> Dict[str, Any]:
     return out
 
 
+def _lf_storage(now_ms: int) -> Dict[str, Any]:
+    """Owner directive 2026-12-19 (data diet): whole-directory footprint
+    against the 500 MB cap, measured 3-day MB/day, alert/block flags.
+    Read-only: measurements are written by the recorder's retention job,
+    never from the dashboard."""
+    from src.research.liquidatefun.retention import mb_per_day, storage_state
+    state = storage_state(_LF_DIR, now_ms)
+    rate = None
+    con = _ro(_LF_DIR / "recorder.db", timeout=2.0)
+    if con is not None:
+        try:
+            rate = mb_per_day(con, now_ms)
+        except Exception:  # noqa: BLE001 — missing table on a young db is 'a medir'
+            rate = None
+        finally:
+            con.close()
+    state["mb_per_day"] = rate
+    state["mb_per_day_state"] = "medido" if rate is not None else "a medir"
+    return state
+
+
 def build_liquidatefun_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
     """Card payload for the 'Liquidate.Fun · recolha' panel.
 
@@ -2009,6 +2207,7 @@ def build_liquidatefun_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
         "est_mb_per_day_state": "a medir", "measurement_span_h": None,
         "thetas": {"theta1": {}, "theta2": {}},
         "access_until": None, "key_days_left": None, "key_warn": False,
+        "storage": _lf_storage(now),
     }
     db_path = _LF_DIR / "recorder.db"
     db_size_bytes = _lf_db_disk_bytes(db_path)

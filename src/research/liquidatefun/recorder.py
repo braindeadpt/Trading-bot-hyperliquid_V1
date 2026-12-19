@@ -37,6 +37,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .client import LiquidateFunClient, LiquidateFunError
 from .freshness import feed_freshness
+from .retention import RetentionScheduler
 from .agent_input import (
     canonical_json,
     extract_carry_agent_fragment,
@@ -226,6 +227,11 @@ class Recorder:
         self._mids_fetcher = mids_fetcher
         self._con: Optional[sqlite3.Connection] = None
         self._last_run: Dict[str, float] = {}
+        # the data diet lives HERE and nowhere else — one place sweeps raw
+        # samples / old steps, measures growth, vacuums (owner 2026-12-19)
+        lf_dir = self.db_path.parent
+        self.retention = RetentionScheduler(
+            self.db_path, lf_dir, lf_dir / "m5" / "m5.db", now_ms=self._now_ms)
 
     # -- db -------------------------------------------------------------------
 
@@ -526,4 +532,9 @@ class Recorder:
                 self.run_once()
             except Exception as exc:  # noqa: BLE001
                 logger.error("run_once crashed: %s: %s", type(exc).__name__, exc)
+            try:
+                self.retention.maybe_measure()
+                self.retention.maybe_run_daily()
+            except Exception as exc:  # noqa: BLE001 — the diet never kills collection
+                logger.error("retention hooks crashed: %s: %s", type(exc).__name__, exc)
             self._sleep(30.0)

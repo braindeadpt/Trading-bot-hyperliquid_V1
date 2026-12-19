@@ -17,7 +17,9 @@ from src.research.liquidatefun.models import (
     decide_m1,
     decide_m2,
     decide_m3,
+    entries_open,
     experiment_started,
+    experiment_window_end_ms,
     load_thetas,
     theta_for,
 )
@@ -159,18 +161,56 @@ class TestExperimentStartGate:
     def test_valid_file_started(self, tmp_path):
         p = self.write(tmp_path, {"start_date": "2026-12-20",
                                   "amendment_commit": "abc123",
-                                  "annual_plan_active": True})
+                                  "window_end": "2027-02-07T00:00:00Z"})
         assert experiment_started(p) is True
 
-    def test_plan_inactive_not_started(self, tmp_path):
+    def test_missing_window_end_not_started(self, tmp_path):
+        """Owner directive 2026-12-19: window_end replaces annual_plan_active —
+        a file without it is dry, even with every other key present."""
         p = self.write(tmp_path, {"start_date": "2026-12-20",
-                                  "amendment_commit": "abc123",
-                                  "annual_plan_active": False})
+                                  "amendment_commit": "abc123"})
         assert experiment_started(p) is False
 
-    def test_missing_keys_not_started(self, tmp_path):
-        p = self.write(tmp_path, {"annual_plan_active": True})
+    def test_legacy_annual_plan_key_alone_not_started(self, tmp_path):
+        """The retired key is NOT a fallback — annual_plan_active without
+        window_end stays dry (there is no annual plan before the verdict)."""
+        p = self.write(tmp_path, {"start_date": "2026-12-20",
+                                  "amendment_commit": "abc123",
+                                  "annual_plan_active": True})
         assert experiment_started(p) is False
+
+    def test_naive_window_end_not_started(self, tmp_path):
+        """A timezone-less datetime never guesses — dry."""
+        p = self.write(tmp_path, {"start_date": "2026-12-20",
+                                  "amendment_commit": "abc123",
+                                  "window_end": "2027-02-07T00:00:00"})
+        assert experiment_started(p) is False
+
+    def test_bare_date_window_end_is_midnight_utc(self, tmp_path):
+        p = self.write(tmp_path, {"start_date": "2026-12-20",
+                                  "amendment_commit": "abc123",
+                                  "window_end": "2027-02-07"})
+        assert experiment_started(p) is True
+        end = experiment_window_end_ms(p)
+        from datetime import datetime, timezone
+        expect = int(datetime(2027, 2, 7, tzinfo=timezone.utc).timestamp() * 1000)
+        assert end == expect
+
+    def test_missing_keys_not_started(self, tmp_path):
+        p = self.write(tmp_path, {"window_end": "2027-02-07T00:00:00Z"})
+        assert experiment_started(p) is False
+
+    def test_entries_open_requires_now_before_window_end(self, tmp_path):
+        p = self.write(tmp_path, {"start_date": "2026-12-20",
+                                  "amendment_commit": "abc123",
+                                  "window_end": "2027-02-07T00:00:00Z"})
+        end = experiment_window_end_ms(p)
+        assert entries_open(p, end - 1) is True
+        assert entries_open(p, end) is False
+        assert entries_open(p, end + 3_600_000) is False
+
+    def test_entries_open_false_without_valid_file(self, tmp_path):
+        assert entries_open(tmp_path / "nope.json", 0) is False
 
     def test_corrupt_not_started(self, tmp_path):
         p = tmp_path / "experiment_start.json"

@@ -165,13 +165,15 @@ def exit_fill_price(level: float, side: str) -> float:
     return level * (1.0 - slip) if side == "long" else level * (1.0 + slip)
 
 
-def stop_price(entry_price: float, side: str) -> float:
-    sl = STOP_LOSS_PCT / 100.0
+def stop_price(entry_price: float, side: str,
+               sl_pct: float = STOP_LOSS_PCT) -> float:
+    sl = sl_pct / 100.0
     return entry_price * (1.0 - sl) if side == "long" else entry_price * (1.0 + sl)
 
 
-def take_profit_price(entry_price: float, side: str) -> float:
-    tp = TAKE_PROFIT_PCT / 100.0
+def take_profit_price(entry_price: float, side: str,
+                      tp_pct: float = TAKE_PROFIT_PCT) -> float:
+    tp = tp_pct / 100.0
     return entry_price * (1.0 + tp) if side == "long" else entry_price * (1.0 - tp)
 
 
@@ -221,7 +223,13 @@ def scan_exit(position: Dict[str, Any],
     sl = float(position["sl_price"])
     tp = float(position["tp_price"])
     first_minute = (entry_ts // MINUTE_MS) * MINUTE_MS  # entry minute IS post-entry
-    deadline_ms = entry_ts + int(TIME_EXIT_H * HOUR_MS)
+    # M5 positions carry their own spec-written hold; M1–M4 rows predate the
+    # column or leave it NULL and keep the frozen 4h. Per-position storage
+    # means a spec change NEVER moves the exits of an already-open trade.
+    hold_ms = position.get("hold_ms")
+    if hold_ms is None or int(hold_ms) <= 0:
+        hold_ms = int(TIME_EXIT_H * HOUR_MS)
+    deadline_ms = entry_ts + int(hold_ms)
     missing = 0
     max_gap = 0
     scanned = 0
@@ -298,6 +306,7 @@ class PaperLedger:
         phase-3.1 audit fixes. Never drops or rewrites anything."""
         adds = {
             "lf_positions": [("max_gap_min", "INTEGER NOT NULL DEFAULT 0"),
+                              ("hold_ms", "INTEGER"),
                               ("agent_version", "TEXT")],
             "lf_trades": [("data_gap", "INTEGER NOT NULL DEFAULT 0"),
                           ("data_gap_min", "INTEGER NOT NULL DEFAULT 0"),
@@ -320,23 +329,36 @@ class PaperLedger:
 
     def open_position(self, model: str, symbol: str, side: str,
                       entry_ts_ms: int, mid: float,
-                      agent_version: Optional[str] = None) -> Optional[int]:
+                      agent_version: Optional[str] = None,
+                      sl_pct: Optional[float] = None,
+                      tp_pct: Optional[float] = None,
+                      hold_hours: Optional[float] = None) -> Optional[int]:
         """Open one paper position at the recorded mid. Enforces the frozen
-        one-position-per-model/symbol rule: returns None when one is open."""
+        one-position-per-model/symbol rule: returns None when one is open.
+
+        ``sl_pct``/``tp_pct``/``hold_hours`` default to the frozen prereg §3
+        constants (M1–M4). M5 passes its spec-validated overrides, which are
+        frozen INTO the position row — a later spec change never retroactively
+        moves an open trade's exits (forward-only, prereg §M5)."""
         if self.get_open_position(model, symbol) is not None:
             logger.warning("open_position refused: %s %s already open", model, symbol)
             return None
+        eff_sl = float(sl_pct) if sl_pct is not None else STOP_LOSS_PCT
+        eff_tp = float(tp_pct) if tp_pct is not None else TAKE_PROFIT_PCT
+        eff_hold_ms = (int(float(hold_hours) * HOUR_MS) if hold_hours is not None
+                       else int(TIME_EXIT_H * HOUR_MS))
         fill = entry_fill_price(mid, side)
         qty = NOTIONAL_USD / fill
         row = {
             "model": model, "symbol": symbol, "side": side, "qty": qty,
             "notional_usd": NOTIONAL_USD, "entry_ts_ms": entry_ts_ms,
             "entry_mid": mid, "entry_price": fill,
-            "sl_price": stop_price(fill, side),
-            "tp_price": take_profit_price(fill, side),
+            "sl_price": stop_price(fill, side, eff_sl),
+            "tp_price": take_profit_price(fill, side, eff_tp),
             "entry_fee_usd": fee_usd(NOTIONAL_USD),
             "funding_usd": 0.0, "funding_events_json": "[]",
             "last_eval_ts_ms": entry_ts_ms, "missing_candles": 0,
+            "hold_ms": eff_hold_ms,
             "agent_version": agent_version, "status": "open",
         }
         con = self.connect()
@@ -344,8 +366,8 @@ class PaperLedger:
             "INSERT INTO lf_positions (model, symbol, side, qty, notional_usd,"
             " entry_ts_ms, entry_mid, entry_price, sl_price, tp_price,"
             " entry_fee_usd, funding_usd, funding_events_json, last_eval_ts_ms,"
-            " missing_candles, agent_version, status)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " missing_candles, hold_ms, agent_version, status)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             tuple(row.values()))
         con.commit()
         return int(cur.lastrowid)

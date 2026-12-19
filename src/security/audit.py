@@ -179,6 +179,16 @@ ACCEPTED_HIGH_BASELINE: FrozenSet[Tuple[str, str]] = frozenset({
     # host api.hyperliquid.xyz is itself allowlisted; the Request is built
     # from module constants only.
     ("AUDIT-003", "research/liquidatefun/hl_mids.py"),
+    # research/liquidatefun/m5/tools.py — the M5 research web_fetch tool.
+    # Unlike the entries above the URL is caller-controlled (the research
+    # LLM picks it), so the acceptance rests on the fail-closed gauntlet
+    # in host_allowed(): https-only, no userinfo, no IP literals, exact-or-
+    # subdomain match against the frozen owner-directive allowlist
+    # (arxiv.org, github.com, raw.githubusercontent.com, ssrn.com,
+    # hyperliquid.gitbook.io, docs.liquidate.fun), validation strictly
+    # before any traffic, 200 KB cap, content wrapped as untrusted data.
+    # Pinned by tests/test_liquidatefun_m5.py::TestTools.
+    ("AUDIT-003", "research/liquidatefun/m5/tools.py"),
 })
 
 
@@ -240,6 +250,16 @@ _ALLOWED_DOMAINS: Tuple[str, ...] = (
     # env, never settings.yaml; EXPERIMENT class, paper-only.
     "mcp.liquidate.fun",
     "fabric.marin.io",
+    # the M5 research agent's web_fetch allowlist — owner directive
+    # 2026-12-19 item 3, exactly these six domains, GET-only, 200 KB/page,
+    # no search engine; content re-enters the Marin conversation wrapped
+    # as UNTRUSTED DATA (src/research/liquidatefun/m5/tools.py).
+    "arxiv.org",
+    "github.com",
+    "raw.githubusercontent.com",
+    "ssrn.com",
+    "hyperliquid.gitbook.io",
+    "docs.liquidate.fun",
     "127.0.0.1",
     "localhost",
 )
