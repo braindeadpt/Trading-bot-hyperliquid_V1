@@ -289,6 +289,14 @@ class BorosShadowDaemon:
             "entries": self.ledger.count("boros_trades"),
         }))
 
+    async def run_once(self) -> None:
+        """One forced snapshot pass, then return — deploy smoke test
+        behind the runner's --once flag (added 2026-12-19). Forced on
+        purpose: a due-respecting smoke would be a no-op outside the
+        window; the pass itself is the same pipeline the loop runs."""
+        await self.boot()
+        self._snapshot_pass(_now_ms())
+
     async def boot(self) -> None:
         self.ledger.meta_incr("restart_count")
         self._heartbeat()
