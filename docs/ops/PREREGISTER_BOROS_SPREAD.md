@@ -224,7 +224,7 @@ Medição fixada ex ante; a produção tinha 0 entradas quando escrito.
   passou a responder 404 em todos os endpoints). O daemon
   `hl-boros-shadow` manteve-se vivo mas sem escrever dados de mercado
   desde esse instante — falha silenciosa detetada apenas a 2026-12-18.
-  **Buraco 2026-12-03 07:05 UTC → <hora do restart da migração> sem
+  **Buraco 2026-12-03 07:05 UTC → 2026-12-19 01:37 UTC (primeiro passe com escrita real, mark id 1942; buraco de 15 d 18 h 32 min) sem
   marcação, irrecuperável** (snapshots Boros são stream-only) e
   declarado como tal no readout. O trade 4 (HYPE, short HL / long
   Bybit, maturidade 2026-12-25) fecha pela regra de maturidade com o
