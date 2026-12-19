@@ -1,0 +1,72 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit — revisão automática dos PRs deste repositório.
+# Os PRs vão para feat/post-cutover (não para main), por isso o ramo tem de
+# estar listado em base_branches; sem isto o CodeRabbit salta a revisão.
+language: pt-PT
+
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "^feat/post-cutover$"
+      - "^main$"
+
+  path_filters:
+    - "!data/**"
+    - "!logs/**"
+    - "!archive/**"
+    - "!**/*.db"
+    - "!notes/**/*.png"
+    - "!notes/**/*.html"
+
+  path_instructions:
+    - path: "**/*.py"
+      instructions: |
+        Projecto de trading em paper (Hyperliquid). Regras duras (AGENTS.md §6/§8):
+        - Proibido eval, exec, compile, pickle.loads, __import__ dinâmico,
+          os.system ou subprocess em código core (AUDIT-001/005/006/007).
+        - Nunca segredos no código: chaves só por vault ou variáveis de
+          ambiente (LIQUIDATEFUN_API_KEY, MARIN_API_KEY, etc.).
+        - Escritas de ficheiros só dentro do projecto (validate_safe_path).
+        - Sem `except:` nu; erros não podem ser engolidos em silêncio — uma
+          falha de feed/daemon tem de ficar visível (log >= warning ou alerta).
+        - Sem look-ahead: decisões em t só usam dados com timestamp <= t e
+          velas já fechadas.
+        - Execução de ordens reais é proibida fora de mainnet explícito;
+          código de investigação é paper-only.
+    - path: "src/research/liquidatefun/**"
+      instructions: |
+        Experimento EXPERIMENT paper-only regido pela pré-registação congelada
+        notes/liquidatefun-experiment-prereg-2026-11-27.md. Verifica que o
+        código segue a prereg à letra: limiares, unidades (S3 em pp/8h vs
+        fracção), frescura por fonte, slippage 0,020 %, taker 0,045 %, SL 1 % /
+        TP 1,5 % / 4 h, SL ganha empate no mesmo minuto, orçamento de API
+        (collect 850 / m5 150 por dia), nunca PASS como veredicto.
+    - path: "src/boros_shadow/**"
+      instructions: |
+        Regido por docs/ops/PREREGISTER_BOROS_SPREAD.md. Regras e constantes
+        são congeladas; mudanças só por emenda datada no fim do documento.
+    - path: "config/settings.yaml"
+      instructions: |
+        Qualquer alteração muda o config_hash congelado da Fase 10 e exige
+        re-registo. Assinala sempre.
+    - path: "notes/*prereg*.md"
+      instructions: |
+        Pré-registações congeladas: o corpo não pode ser editado depois da
+        linha "Registado:"; só emendas datadas acrescentadas no fim.
+    - path: "docs/ops/PREREGISTER_*.md"
+      instructions: |
+        Pré-registações congeladas: o corpo não pode ser editado; só emendas
+        datadas acrescentadas no fim.
+    - path: "tests/**"
+      instructions: |
+        Testes não podem depender de ficheiros git-ignored (data/**, probes,
+        DBs locais) — usar fixtures em tests/fixtures/.
+
+chat:
+  auto_reply: true
