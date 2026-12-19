@@ -1094,3 +1094,81 @@ class TestDashboardM5:
         assert frag["available"] is False
         assert frag["spec"] is None
         assert frag["changes"] == []
+
+
+class TestThreadedDaemonConnections:
+    """Regression for the production incident 2026-12-19: the daemon shared
+    one M5Store/PaperLedger across the trading and research threads and the
+    research thread died instantly with sqlite3.ProgrammingError. The fix is
+    per-thread instances — this test proves two threads with their own
+    instances can write concurrently to the same database files."""
+
+    def test_two_threads_own_stores_same_db_file(self, tmp_path):
+        import threading
+        from src.research.liquidatefun.m5.store import M5Store
+
+        db = tmp_path / "liquidatefun" / "m5" / "m5.db"
+        # mirror the runner: schema DDL runs once in the main thread before
+        # the workers spawn — concurrent DDL at first use races and locks
+        pre = M5Store(db_path=db)
+        pre.connect()
+        pre.close()
+        errors = []
+
+        def worker(tag: str) -> None:
+            try:
+                store = M5Store(db_path=db)
+                for i in range(10):
+                    store.insert_step(
+                        session_uuid=f"sess-{tag}", step_n=i, kind="tool",
+                        tool_name="sql_query", tool_result_excerpt=f"{tag}-{i}",
+                        cost_usd=0.0, ts_ms=1700000000000 + i)
+                store.close()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{tag}: {type(exc).__name__}: {exc}")
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in ("a", "b")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30.0)
+        assert not errors, errors
+
+        check = M5Store(db_path=db)
+        try:
+            rows = check.connect().execute("SELECT COUNT(*) c FROM lf_m5_steps").fetchone()
+            assert rows["c"] == 20
+        finally:
+            check.close()
+
+    def test_shared_instance_across_threads_is_the_bug_we_removed(self, tmp_path):
+        """Pins the failure mode so nobody reintroduces it: ONE store object
+        first used in thread A must refuse use in thread B. If this test ever
+        fails because sqlite became shareable, revisit the runner design."""
+        import sqlite3
+        import threading
+        from src.research.liquidatefun.m5.store import M5Store
+
+        db = tmp_path / "liquidatefun" / "m5" / "m5.db"
+        store = M5Store(db_path=db)
+        store.insert_step(session_uuid="s", step_n=0, kind="tool",
+                          tool_name="sql_query", tool_result_excerpt="i",
+                          cost_usd=0.0, ts_ms=1700000000000)
+        outcome = []
+
+        def other_thread() -> None:
+            try:
+                store.insert_step(session_uuid="s", step_n=1, kind="tool",
+                                  tool_name="sql_query", tool_result_excerpt="o",
+                                  cost_usd=0.0, ts_ms=1700000000001)
+                outcome.append("no-error")
+            except sqlite3.ProgrammingError:
+                outcome.append("ProgrammingError")
+            except Exception as exc:  # noqa: BLE001
+                outcome.append(f"other:{type(exc).__name__}")
+
+        t = threading.Thread(target=other_thread)
+        t.start()
+        t.join(timeout=15.0)
+        store.close()
+        assert outcome == ["ProgrammingError"], outcome
