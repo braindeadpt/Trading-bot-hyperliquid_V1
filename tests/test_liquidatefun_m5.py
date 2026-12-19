@@ -1172,3 +1172,68 @@ class TestThreadedDaemonConnections:
         t.join(timeout=15.0)
         store.close()
         assert outcome == ["ProgrammingError"], outcome
+
+
+class TestStartupDoneDerivation:
+    """startup_done must derive mandatory-reading completion from the steps
+    audit trail — sessions run against a broken environment never count."""
+
+    def _loop(self, store):
+        from src.research.liquidatefun.m5.research import ResearchLoop
+        return ResearchLoop.__new__(ResearchLoop)  # only startup_done needs store
+
+    def _make(self, store):
+        from src.research.liquidatefun.m5.research import ResearchLoop
+        loop = ResearchLoop.__new__(ResearchLoop)
+        loop.store = store
+        return loop
+
+    def _seed_session(self, store, uuid, reading_ok: bool) -> None:
+        store.insert_session(uuid, "startup", 1700000000000)
+        docs = ("strategy_audit", "research_backlog", "agents_md", "prereg")
+        for i, name in enumerate(docs):
+            ok = "true" if reading_ok else "false"
+            cause = "" if reading_ok else ', "cause": "doc_missing"'
+            store.insert_step(
+                session_uuid=uuid, step_n=1 + i, kind="tool", tool_name="read_doc",
+                tool_args_json=json.dumps({"name": name}),
+                tool_result_excerpt='{"ok": %s%s, "doc": "%s"}' % (ok, cause, name),
+                ts_ms=1700000000000 + i)
+        for j, page in enumerate(("pitfalls", "checklist")):
+            ok = "true" if reading_ok else "false"
+            store.insert_step(
+                session_uuid=uuid, step_n=10 + j, kind="tool", tool_name="web_fetch",
+                tool_args_json=json.dumps({"url": f"https://raw.githubusercontent.com/RitOnchain/x/{page}.md"}),
+                tool_result_excerpt='{"ok": %s, "url": "u"}' % ok,
+                ts_ms=1700000000100 + j)
+
+    def test_no_sessions_not_done(self, tmp_path):
+        from src.research.liquidatefun.m5.store import M5Store
+        store = M5Store(db_path=tmp_path / "liquidatefun" / "m5" / "m5.db")
+        assert self._make(store).startup_done() is False
+        store.close()
+
+    def test_session_with_failed_reading_not_done(self, tmp_path):
+        """The 2026-12-19 production incident: docs missing from the image —
+        every read_doc failed. Must NOT count as done."""
+        from src.research.liquidatefun.m5.store import M5Store
+        store = M5Store(db_path=tmp_path / "liquidatefun" / "m5" / "m5.db")
+        self._seed_session(store, "broken-session", reading_ok=False)
+        assert self._make(store).startup_done() is False
+        store.close()
+
+    def test_session_with_complete_reading_done(self, tmp_path):
+        from src.research.liquidatefun.m5.store import M5Store
+        store = M5Store(db_path=tmp_path / "liquidatefun" / "m5" / "m5.db")
+        self._seed_session(store, "good-session", reading_ok=True)
+        assert self._make(store).startup_done() is True
+        store.close()
+
+    def test_broken_then_good_done(self, tmp_path):
+        from src.research.liquidatefun.m5.store import M5Store
+        store = M5Store(db_path=tmp_path / "liquidatefun" / "m5" / "m5.db")
+        self._seed_session(store, "broken", reading_ok=False)
+        assert self._make(store).startup_done() is False
+        self._seed_session(store, "good", reading_ok=True)
+        assert self._make(store).startup_done() is True
+        store.close()
