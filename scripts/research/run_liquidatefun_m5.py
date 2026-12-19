@@ -75,43 +75,66 @@ def main() -> int:
     from src.research.liquidatefun.m5.engine import M5TradingEngine  # noqa: PLC0415
     from src.research.liquidatefun.m5.store import M5Store  # noqa: PLC0415
 
-    ledger = PaperLedger(db_path=Path(args.db))
-    store = M5Store(db_path=Path(args.m5_db))
-    engine = M5TradingEngine(
-        ledger, store,
-        recorder_db=Path(args.recorder_db),
-        bot_db=Path(args.bot_db))
+    if args.benchmark or args.once:
+        ledger = PaperLedger(db_path=Path(args.db))
+        store = M5Store(db_path=Path(args.m5_db))
+        engine = M5TradingEngine(
+            ledger, store,
+            recorder_db=Path(args.recorder_db),
+            bot_db=Path(args.bot_db))
+        try:
+            if args.benchmark:
+                result = engine._run_benchmark()
+                print(result)
+                return 0 if result is not None else 1
+            summary = engine.run_cycle()
+            logger.info("--once M5 cycle done: %s", summary)
+            print(summary)
+            return 0
+        finally:
+            engine.close()
+            store.close()
+            ledger.close()
 
-    if args.benchmark:
-        result = engine._run_benchmark()
-        print(result)
-        engine.close()
-        store.close()
-        ledger.close()
-        return 0 if result is not None else 1
-
-    if args.once:
-        summary = engine.run_cycle()
-        logger.info("--once M5 cycle done: %s", summary)
-        print(summary)
-        engine.close()
-        store.close()
-        ledger.close()
-        return 0
+    # sqlite3 connections are thread-affine (check_same_thread) — a connection
+    # created in one thread cannot be used in another. Each thread therefore
+    # builds its OWN ledger/store/engine objects; the threads coordinate
+    # through the database files themselves (WAL mode serialises concurrent
+    # access across connections), never through shared Python objects.
+    #
+    # The schemas are created once HERE in the main thread: two threads
+    # running the DDL concurrently at first use race and raise
+    # OperationalError "database is locked" (reproduced 2026-12-19).
+    for cls, path in ((PaperLedger, Path(args.db)), (M5Store, Path(args.m5_db))):
+        bootstrap = cls(db_path=path)
+        bootstrap.connect()
+        bootstrap.close()
 
     stop = threading.Event()
 
     def trading_thread() -> None:
+        ledger = PaperLedger(db_path=Path(args.db))
+        store = M5Store(db_path=Path(args.m5_db))
+        engine = M5TradingEngine(
+            ledger, store,
+            recorder_db=Path(args.recorder_db),
+            bot_db=Path(args.bot_db))
         try:
             engine.run_forever(stop_flag=stop.is_set)
         except Exception as exc:  # noqa: BLE001
             logger.error("M5 trading thread died: %s: %s", type(exc).__name__, exc)
             stop.set()
+        finally:
+            engine.close()
+            store.close()
+            ledger.close()
 
     def research_thread() -> None:
         if args.no_research:
             logger.info("M5 research loop disabled (--no-research)")
             return
+        ledger = PaperLedger(db_path=Path(args.db))
+        store = M5Store(db_path=Path(args.m5_db))
         try:
             from src.research.liquidatefun.marin_client import MarinClient  # noqa: PLC0415
             from src.research.liquidatefun.client import LiquidateFunClient  # noqa: PLC0415
@@ -125,6 +148,9 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001 — research dying NEVER stops trading
             logger.error("M5 research thread died (trading continues): %s: %s",
                          type(exc).__name__, exc)
+        finally:
+            store.close()
+            ledger.close()
 
     t_trade = threading.Thread(target=trading_thread, name="m5-trading", daemon=True)
     t_research = threading.Thread(target=research_thread, name="m5-research", daemon=True)
@@ -139,9 +165,6 @@ def main() -> int:
     finally:
         stop.set()
         t_trade.join(timeout=15.0)
-        engine.close()
-        store.close()
-        ledger.close()
     return 0
 
 
