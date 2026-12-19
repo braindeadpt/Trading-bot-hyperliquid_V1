@@ -1,17 +1,17 @@
 """Liquidate.Fun random benchmarks B1/B2 + Emenda 2/3 verdicts.
 
 B1 (direction control): each replica copies the real trades one-for-one —
-same symbol, entry timestamp, entry mid and duration — but flips a fair coin
-for the direction. It isolates directional selection.
+same symbol, entry timestamp and entry mid — but flips a fair coin for the
+direction. It isolates directional selection.
 
-B2 (timing control): each replica keeps every trade's symbol, side and
-duration, but draws the entry instant at random inside the experiment window
+B2 (timing control): each replica keeps every trade's symbol, side and exit
+parameters, but draws the entry instant at random inside the experiment window
 on the model's valid cadence grid. The long/short mixture is therefore exactly
 the real book's mixture; what changes is WHEN those same trades are taken.
-Entry/exit prices are market closes of the relevant closed minute, with the
-same slippage, taker fees and real funding as the paper ledger. Durations are
-preserved one-for-one, so the replica never inherits the real trade's SL/TP
-level — the same conservative reading already frozen for B1.
+Both benchmarks replay SL/TP intrabar and the maximum hold from the replica's
+own entry through the paper ledger's shared ``scan_exit`` — SL wins same-minute
+ties — with the same slippage, taker fees and real funding as the paper ledger.
+M5 uses the SL/TP/hold frozen into each trade by the spec active at entry.
 
 Verdict (owner directive 2026-12-19; formal text due in Emenda 3):
 CANDIDATO requires net PF strictly above B1 p99 AND strictly above B2 p95,
@@ -28,6 +28,7 @@ import bisect
 import hashlib
 import json
 import logging
+import math
 import random
 import sqlite3
 import time
@@ -38,10 +39,21 @@ from .models import (
     COINS,
     EXPERIMENT_START_PATH,
     NOTIONAL_USD,
+    STOP_LOSS_PCT,
+    TAKE_PROFIT_PCT,
+    TIME_EXIT_H,
     experiment_window_end_ms,
     parse_window_end_ms,
 )
-from .paper import PaperLedger, entry_fill_price, exit_fill_price, fee_usd, gross_pnl
+from .paper import (
+    PaperLedger,
+    entry_fill_price,
+    fee_usd,
+    gross_pnl,
+    scan_exit,
+    stop_price,
+    take_profit_price,
+)
 from .m5.backtest import _funding_usd
 from .m5.features import MemoryFeatureSource, _parse_iso_ms
 
@@ -125,6 +137,50 @@ def valid_entry_slots(model: str, start_ms: int, end_ms: int,
     return out
 
 
+def _exit_reason_counts() -> Dict[str, int]:
+    return {"sl": 0, "tp": 0, "time": 0, "unresolved": 0, "no_entry_price": 0}
+
+
+def _trade_exit_params(trade: Dict[str, Any]) -> Tuple[float, float, int]:
+    """(sl_pct, tp_pct, hold_ms) frozen into the real trade at entry.
+
+    The ledger stores absolute SL/TP prices plus the hold. The percentages are
+    recovered against the trade's own entry fill and then re-applied to each
+    replica's entry fill; missing legacy rows fall back to frozen §3 M1–M4
+    constants. M5 rows carry the spec-validated values copied at close.
+    """
+    side = str(trade.get("side") or "long")
+    try:
+        entry = float(trade.get("entry_price") or 0.0)
+    except (TypeError, ValueError):
+        entry = 0.0
+    sl_pct = float(STOP_LOSS_PCT)
+    tp_pct = float(TAKE_PROFIT_PCT)
+    if entry > 0:
+        try:
+            sl_price = float(trade["sl_price"]) if trade.get("sl_price") is not None else None
+            tp_price = float(trade["tp_price"]) if trade.get("tp_price") is not None else None
+        except (TypeError, ValueError):
+            sl_price = tp_price = None
+        if sl_price is not None:
+            pct = ((1.0 - sl_price / entry) if side == "long"
+                   else (sl_price / entry - 1.0)) * 100.0
+            if math.isfinite(pct) and pct > 0:
+                sl_pct = pct
+        if tp_price is not None:
+            pct = ((tp_price / entry - 1.0) if side == "long"
+                   else (1.0 - tp_price / entry)) * 100.0
+            if math.isfinite(pct) and pct > 0:
+                tp_pct = pct
+    try:
+        hold_ms = int(trade.get("hold_ms") or 0)
+    except (TypeError, ValueError):
+        hold_ms = 0
+    if hold_ms <= 0:
+        hold_ms = int(TIME_EXIT_H * HOUR_MS)
+    return sl_pct, tp_pct, hold_ms
+
+
 def _empty_side() -> Dict[str, Any]:
     return {"p99": None, "p95": None, "percentile_of_real": None,
             "n_replicas": 0, "seed": None, "method": None}
@@ -157,9 +213,9 @@ class RandomBenchmark:
     # -- data access ---------------------------------------------------------
 
     def _candles_index(self, symbols: List[str], from_ms: int, to_ms: int
-                       ) -> Dict[str, Tuple[List[int], List[float]]]:
-        """symbol -> (sorted minute ts, closes) covering the benchmark window."""
-        out: Dict[str, Tuple[List[int], List[float]]] = {}
+                       ) -> Dict[str, Tuple[List[int], List[float], List[float], List[float]]]:
+        """symbol -> (sorted minute ts, highs, lows, closes) for exit replay."""
+        out: Dict[str, Tuple[List[int], List[float], List[float], List[float]]] = {}
         if not self.bot_db.exists():
             return out
         try:
@@ -170,13 +226,15 @@ class RandomBenchmark:
             for sym in symbols:
                 try:
                     rows = con.execute(
-                        "SELECT timestamp_ms, close FROM candles_1m"
+                        "SELECT timestamp_ms, high, low, close FROM candles_1m"
                         " WHERE symbol=? AND timestamp_ms>=? AND timestamp_ms<=?"
                         " ORDER BY timestamp_ms", (sym, from_ms, to_ms)).fetchall()
                     out[sym] = ([int(r[0]) for r in rows],
-                                [float(r[1]) for r in rows])
+                                [float(r[1]) for r in rows],
+                                [float(r[2]) for r in rows],
+                                [float(r[3]) for r in rows])
                 except sqlite3.Error:
-                    out[sym] = ([], [])
+                    out[sym] = ([], [], [], [])
         finally:
             con.close()
         return out
@@ -196,6 +254,73 @@ class RandomBenchmark:
 
     # Backwards-compatible name used by the original M5 benchmark tests.
     _exit_close = _minute_close
+
+    @staticmethod
+    def _scan_candles(series: Tuple[List[int], List[float], List[float], List[float]],
+                      entry_ts_ms: int):
+        """Closed-minute rows from the entry minute forward for ``scan_exit``.
+
+        The generator is lazy: ``scan_exit`` stops consuming at the SL/TP/hold
+        hit, so no post-exit candle is materialized or inspected.
+        """
+        ts_index, highs, lows, closes = series
+        first_minute = (int(entry_ts_ms) // MINUTE_MS) * MINUTE_MS
+        start = bisect.bisect_left(ts_index, first_minute)
+        return (
+            (ts_index[i], highs[i], lows[i], closes[i])
+            for i in range(start, len(ts_index))
+        )
+
+    def _replica_pnl(self, trade: Dict[str, Any], side: str, entry_ts: int,
+                     entry_mid: Optional[float],
+                     series: Tuple[List[int], List[float], List[float], List[float]],
+                     entry_price_fallback: bool = False
+                     ) -> Tuple[Optional[float], Dict[str, Any]]:
+        """Replay one replica trade through the ledger's own exit function.
+
+        Entry costs/slippage and funding match the paper accounting. The exit
+        price returned by ``scan_exit`` is already slippage-adjusted exactly
+        like the live ledger fill.
+        """
+        diag = {"reason": "no_entry_price",
+                "entry_price_fallback": bool(entry_price_fallback),
+                "unresolved": False}
+        if entry_mid is None or not math.isfinite(float(entry_mid)) or float(entry_mid) <= 0:
+            return None, diag
+        entry_fill = entry_fill_price(float(entry_mid), side)
+        qty = NOTIONAL_USD / entry_fill
+        sl_pct, tp_pct, hold_ms = _trade_exit_params(trade)
+        scan_position = {
+            "entry_ts_ms": int(entry_ts),
+            "side": side,
+            "sl_price": stop_price(entry_fill, side, sl_pct),
+            "tp_price": take_profit_price(entry_fill, side, tp_pct),
+            "hold_ms": hold_ms,
+        }
+        # ``now`` only needs to be beyond the maximum possible close minute;
+        # the scan itself stops at SL/TP or at the hold deadline.
+        event, _missing, _max_gap = scan_exit(
+            scan_position,
+            self._scan_candles(series, int(entry_ts)),
+            int(entry_ts) + hold_ms + MINUTE_MS,
+        )
+        if event is None:
+            # Data ended before the replay could close. Keep the trade as a
+            # transparent cost-only zero move rather than inventing market PnL;
+            # the count is exported in the evidence payload.
+            exit_ts = int(entry_ts) + hold_ms
+            exit_fill = entry_fill
+            diag["reason"] = "unresolved"
+            diag["unresolved"] = True
+        else:
+            exit_ts = int(event.ts_ms) + MINUTE_MS
+            exit_fill = float(event.price)
+            diag["reason"] = event.reason
+        funding, _n = _funding_usd(self.funding_source, trade["symbol"],
+                                   side, int(entry_ts), exit_ts)
+        pnl = (gross_pnl(side, qty, entry_fill, exit_fill)
+               - fee_usd(NOTIONAL_USD) - fee_usd(qty * exit_fill) - funding)
+        return pnl, diag
 
     def _m5_cadence_map(self) -> Dict[str, int]:
         if self._m5_cadences is not None:
@@ -235,110 +360,106 @@ class RandomBenchmark:
     # -- replica constructors -------------------------------------------------
 
     def _b1_replicas(self, trades: List[Dict[str, Any]],
-                     candles: Dict[str, Tuple[List[int], List[float]]],
-                     seed: int, n_replicas: int) -> Tuple[List[float], int]:
+                     candles: Dict[str, Tuple[List[int], List[float], List[float], List[float]]],
+                     seed: int, n_replicas: int) -> Tuple[List[float], Dict[str, Any]]:
         replica_pfs: List[float] = []
-        n_price_fallback = 0
+        diag = {"n_entry_price_fallback": 0, "n_unresolved_replays": 0,
+                "exit_reasons": _exit_reason_counts()}
         for replica_i in range(n_replicas):
             rng = random.Random(seed + replica_i)
             pnls: List[float] = []
             for t in trades:
                 side = rng.choice(("long", "short"))
-                entry_mid = float(t["entry_mid"])
-                if entry_mid <= 0:
-                    continue
-                entry_fill = entry_fill_price(entry_mid, side)
-                qty = NOTIONAL_USD / entry_fill
-                ts_index, closes = candles.get(t["symbol"], ([], []))
-                close, _back = self._minute_close(ts_index, closes,
-                                                  int(t["exit_ts_ms"]))
-                if close is None or close <= 0:
-                    close = entry_fill  # conservative zero-move fallback
-                    n_price_fallback += 1
-                exit_fill = exit_fill_price(close, side)
-                funding, _n = _funding_usd(self.funding_source, t["symbol"],
-                                           side, int(t["entry_ts_ms"]),
-                                           int(t["exit_ts_ms"]))
-                pnl = (gross_pnl(side, qty, entry_fill, exit_fill)
-                       - fee_usd(NOTIONAL_USD) - fee_usd(qty * exit_fill) - funding)
-                pnls.append(pnl)
+                try:
+                    entry_mid: Optional[float] = float(t.get("entry_mid") or 0.0)
+                except (TypeError, ValueError):
+                    entry_mid = None
+                series = candles.get(t["symbol"], ([], [], [], []))
+                pnl, d = self._replica_pnl(
+                    t, side, int(t["entry_ts_ms"]), entry_mid, series)
+                if d["entry_price_fallback"]:
+                    diag["n_entry_price_fallback"] += 1
+                if d["unresolved"]:
+                    diag["n_unresolved_replays"] += 1
+                diag["exit_reasons"][d["reason"]] += 1
+                if pnl is not None:
+                    pnls.append(pnl)
             pf = _pf(pnls)
             if pf is not None:
                 replica_pfs.append(pf)
-        return replica_pfs, n_price_fallback
+        return replica_pfs, diag
 
     def _b2_slot_options(self, model: str, trades: List[Dict[str, Any]],
                          window_start: int, window_end: int
                          ) -> Tuple[List[Tuple[List[int], int]], int]:
         """Precompute per-trade valid entry slots. Each tuple is
-        (slot choices, duration_ms). Fallback to the real entry only when the
-        window is degenerate — counted and declared in the output."""
+        (slot choices, hold_ms). The last valid slot is window_end minus the
+        trade's maximum hold — never its realized duration, which may have
+        ended early on SL/TP. Fallback to the real entry only when the window
+        is degenerate — counted and declared in the output."""
         options: List[Tuple[List[int], int]] = []
         n_fallback = 0
         for t in trades:
             entry = int(t["entry_ts_ms"])
-            duration = max(MINUTE_MS, int(t["exit_ts_ms"]) - entry)
-            latest_start = int(window_end) - duration
+            _sl_pct, _tp_pct, hold_ms = _trade_exit_params(t)
+            latest_start = int(window_end) - hold_ms
             cadence = self._cadence_minutes(model, t)
             slots = valid_entry_slots(model, window_start, latest_start,
                                       cadence_minutes=cadence)
             if not slots:
                 slots = [entry]
                 n_fallback += 1
-            options.append((slots, duration))
+            options.append((slots, hold_ms))
         return options, n_fallback
 
     def _b2_replicas(self, model: str, trades: List[Dict[str, Any]],
-                     candles: Dict[str, Tuple[List[int], List[float]]],
+                     candles: Dict[str, Tuple[List[int], List[float], List[float], List[float]]],
                      window_start: int, window_end: int,
-                     seed: int, n_replicas: int) -> Tuple[List[float], Dict[str, int]]:
+                     seed: int, n_replicas: int) -> Tuple[List[float], Dict[str, Any]]:
         slot_options, n_slot_fallback = self._b2_slot_options(
             model, trades, window_start, window_end)
         replica_pfs: List[float] = []
-        n_price_fallback = 0
+        diag = {"n_entry_price_fallback": 0, "n_unresolved_replays": 0,
+                "n_slot_fallback": n_slot_fallback,
+                "exit_reasons": _exit_reason_counts()}
         for replica_i in range(n_replicas):
             rng = random.Random(seed + replica_i)
             pnls: List[float] = []
-            for t, (slots, duration) in zip(trades, slot_options):
+            for t, (slots, _hold_ms) in zip(trades, slot_options):
                 side = str(t["side"])
                 entry_ts = rng.choice(slots)
-                exit_ts = entry_ts + duration
-                ts_index, closes = candles.get(t["symbol"], ([], []))
+                series = candles.get(t["symbol"], ([], [], [], []))
+                ts_index, _highs, _lows, closes = series
                 entry_close, _ = self._minute_close(ts_index, closes, entry_ts)
-                exit_close, _ = self._minute_close(ts_index, closes, exit_ts)
+                entry_price_fallback = False
                 if entry_close is not None and entry_close <= 0:
                     entry_close = None
-                if exit_close is not None and exit_close <= 0:
-                    exit_close = None
-                if entry_close is None and exit_close is None:
-                    # Degenerate data hole: keep the trade but make it a
-                    # cost-only zero-move using the real entry scale — never
-                    # invented profit either way.
-                    base = float(t["entry_mid"] or 0.0)
-                    if base <= 0:
-                        continue
-                    entry_close = exit_close = base
-                    n_price_fallback += 1
-                elif entry_close is None:
-                    entry_close = exit_close
-                    n_price_fallback += 1
-                elif exit_close is None:
-                    exit_close = entry_close
-                    n_price_fallback += 1
-                assert entry_close is not None and exit_close is not None
-                entry_fill = entry_fill_price(entry_close, side)
-                qty = NOTIONAL_USD / entry_fill
-                exit_fill = exit_fill_price(exit_close, side)
-                funding, _n = _funding_usd(self.funding_source, t["symbol"],
-                                           side, entry_ts, exit_ts)
-                pnl = (gross_pnl(side, qty, entry_fill, exit_fill)
-                       - fee_usd(NOTIONAL_USD) - fee_usd(qty * exit_fill) - funding)
-                pnls.append(pnl)
+                if entry_close is None:
+                    # Degenerate entry-price hole: use the real entry scale so
+                    # the exit rules can still replay; never invent market PnL
+                    # direction from a missing print. Counted in the evidence.
+                    try:
+                        base = float(t.get("entry_mid") or 0.0)
+                    except (TypeError, ValueError):
+                        base = 0.0
+                    entry_mid: Optional[float] = base if base > 0 else None
+                    entry_price_fallback = True
+                else:
+                    entry_mid = entry_close
+                pnl, d = self._replica_pnl(
+                    t, side, entry_ts, entry_mid, series,
+                    entry_price_fallback=entry_price_fallback)
+                if d["entry_price_fallback"]:
+                    diag["n_entry_price_fallback"] += 1
+                if d["unresolved"]:
+                    diag["n_unresolved_replays"] += 1
+                diag["exit_reasons"][d["reason"]] += 1
+                if pnl is not None:
+                    pnls.append(pnl)
             pf = _pf(pnls)
             if pf is not None:
                 replica_pfs.append(pf)
-        return replica_pfs, {"n_entry_price_fallback": n_price_fallback,
-                             "n_slot_fallback": n_slot_fallback}
+        return replica_pfs, diag
 
     # -- the benchmark ---------------------------------------------------------
 
@@ -361,8 +482,12 @@ class RandomBenchmark:
         if window_end < window_start:
             window_start, window_end = real_start, real_end
 
+        max_replay_end = max(
+            int(t["entry_ts_ms"]) + _trade_exit_params(t)[2]
+            for t in trades
+        )
         from_ms = min(real_start, window_start) - MINUTE_MS
-        to_ms = max(real_end, window_end) + MINUTE_MS
+        to_ms = max(real_end, window_end, max_replay_end) + MINUTE_MS
         symbols = sorted({t["symbol"] for t in trades})
         candles = self._candles_index(symbols, from_ms - 10 * MINUTE_MS, to_ms)
 
@@ -376,7 +501,7 @@ class RandomBenchmark:
         seed_b1 = int(hashlib.sha256((seed_material + ":B1").encode()).hexdigest()[:16], 16)
         seed_b2 = int(hashlib.sha256((seed_material + ":B2").encode()).hexdigest()[:16], 16)
 
-        b1_pfs, b1_fallbacks = self._b1_replicas(trades, candles, seed_b1, n_replicas)
+        b1_pfs, b1_diag = self._b1_replicas(trades, candles, seed_b1, n_replicas)
         b2_pfs, b2_diag = self._b2_replicas(
             model, trades, candles, window_start, window_end, seed_b2, n_replicas)
 
@@ -385,11 +510,14 @@ class RandomBenchmark:
             "p95": _nearest_rank_pct(b1_pfs, 95),
             "percentile_of_real": _percentile_of(real_pf, b1_pfs),
             "n_replicas": len(b1_pfs), "seed": seed_b1,
-            "n_exit_price_fallback": b1_fallbacks,
-            "method": "B1 — same trades/symbols/entry mids/entry instants/"
-                      "durations; random direction per trade; exit at the"
-                      " market close of the real exit minute; frozen §3"
-                      " costs + real funding recomputed per replica",
+            "n_exit_price_fallback": b1_diag["n_entry_price_fallback"],
+            "n_unresolved_replays": b1_diag["n_unresolved_replays"],
+            "exit_reasons": b1_diag["exit_reasons"],
+            "method": "B1 — same trades/symbols/entry mids/entry instants;"
+                      " random direction per trade; SL/TP/hold replayed from"
+                      " the replica entry through the paper ledger scan_exit"
+                      " (SL wins same-minute ties); frozen §3 costs + real"
+                      " funding recomputed per replica",
         }
         b2 = {
             "p99": _nearest_rank_pct(b2_pfs, 99),
@@ -397,15 +525,18 @@ class RandomBenchmark:
             "percentile_of_real": _percentile_of(real_pf, b2_pfs),
             "n_replicas": len(b2_pfs), "seed": seed_b2,
             "n_entry_price_fallback": b2_diag["n_entry_price_fallback"],
+            "n_unresolved_replays": b2_diag["n_unresolved_replays"],
             "n_slot_fallback": b2_diag["n_slot_fallback"],
+            "exit_reasons": b2_diag["exit_reasons"],
             "window_start_ms": window_start, "window_end_ms": window_end,
             "method": "B2 — random entry instants on the model cadence grid,"
-                      " uniform over the experiment-window instants whose"
-                      " full preserved duration still fits inside the window;"
-                      " per-trade symbol, side and duration preserved (same"
-                      " long/short mixture); entry/exit at market closes of"
-                      " closed minutes; frozen §3 costs + real funding"
-                      " recomputed per replica",
+                      " uniform over instants whose full maximum hold fits"
+                      " inside the experiment window (last slot = window_end"
+                      " − hold); per-trade symbol and side preserved (same"
+                      " long/short mixture); SL/TP/hold replayed from the"
+                      " replica entry through the paper ledger scan_exit"
+                      " (SL wins same-minute ties); frozen §3 costs + real"
+                      " funding recomputed per replica",
         }
 
         # -- Emenda 2/3 verdict tree ------------------------------------------
@@ -427,6 +558,7 @@ class RandomBenchmark:
             "percentile_of_real": b1["percentile_of_real"],
             "n_replicas": b1["n_replicas"],
             "n_exit_price_fallback": b1["n_exit_price_fallback"],
+            "n_unresolved_replays": b1["n_unresolved_replays"],
             "seed": seed_base,
             "method": b1["method"],
             "b1": b1, "b2": b2,

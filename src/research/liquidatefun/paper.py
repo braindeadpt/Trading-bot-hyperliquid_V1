@@ -37,7 +37,7 @@ import math
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .models import (
     CAPITAL_PER_MODEL_USD,
@@ -97,6 +97,9 @@ CREATE TABLE IF NOT EXISTS lf_trades (
     entry_ts_ms INTEGER NOT NULL,
     entry_mid REAL NOT NULL,
     entry_price REAL NOT NULL,
+    sl_price REAL,
+    tp_price REAL,
+    hold_ms INTEGER,
     exit_ts_ms INTEGER NOT NULL,
     exit_price REAL NOT NULL,
     exit_reason TEXT NOT NULL,
@@ -239,7 +242,7 @@ class ExitEvent:
 
 
 def scan_exit(position: Dict[str, Any],
-              candles: List[Tuple[int, float, float, float]],
+              candles: Iterable[Tuple[int, float, float, float]],
               now_ms: int) -> Tuple[Optional[ExitEvent], int]:
     """Scan closed 1m candles for the position's exit.
 
@@ -345,6 +348,9 @@ class PaperLedger:
                               ("agent_version", "TEXT")],
             "lf_trades": [("data_gap", "INTEGER NOT NULL DEFAULT 0"),
                           ("data_gap_min", "INTEGER NOT NULL DEFAULT 0"),
+                          ("sl_price", "REAL"),
+                          ("tp_price", "REAL"),
+                          ("hold_ms", "INTEGER"),
                           ("agent_version", "TEXT")],
             "lf_model_state": [("verdict", "TEXT")],
             "lf_decisions": [("agent_version", "TEXT")],
@@ -354,6 +360,13 @@ class PaperLedger:
             for name, decl in cols:
                 if name not in have:
                     self._con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        for col in ("sl_price", "tp_price", "hold_ms"):
+            self._con.execute(
+                f"UPDATE lf_trades SET {col}=("
+                f" SELECT {col} FROM lf_positions"
+                f" WHERE lf_positions.id=lf_trades.position_id)"
+                f" WHERE {col} IS NULL AND position_id IN (SELECT id FROM lf_positions)"
+            )
 
     def close(self) -> None:
         if self._con is not None:
@@ -442,14 +455,17 @@ class PaperLedger:
         con = self.connect()
         cur = con.execute(
             "INSERT INTO lf_trades (position_id, model, symbol, side, qty,"
-            " notional_usd, entry_ts_ms, entry_mid, entry_price, exit_ts_ms,"
+            " notional_usd, entry_ts_ms, entry_mid, entry_price, sl_price,"
+            " tp_price, hold_ms, exit_ts_ms,"
             " exit_price, exit_reason, entry_fee_usd, exit_fee_usd, funding_usd,"
             " pnl_gross_usd, pnl_net_usd, missing_candles, data_gap, data_gap_min,"
             " dry, agent_version, detail_json)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (position["id"], position["model"], position["symbol"], side, qty,
              NOTIONAL_USD, position["entry_ts_ms"], position["entry_mid"],
-             position["entry_price"], exit_ts_ms, exit_price, exit_reason,
+             position["entry_price"], position.get("sl_price"),
+             position.get("tp_price"), position.get("hold_ms"),
+             exit_ts_ms, exit_price, exit_reason,
              position["entry_fee_usd"], exit_fee, funding_usd, pnl_gross,
              pnl_net, missing_candles,
              1 if data_gap_min > DATA_GAP_FLAG_MINUTES else 0, int(data_gap_min),

@@ -2150,8 +2150,8 @@ function _lfmBenchmarkHtml(bench) {
     return `<span class="tiny">veredicto <b>${_lfmEsc(bench.verdict || "—")}</b>`
         + ` · PF real ${_lfmBenchVal(bench.real_pf)} · n_indep ${bench.n_indep != null ? bench.n_indep : "—"}</span>`
         + `<span class="lfm-bench-grid">`
-        + `<span class="lfm-bench" title="B1 — direção aleatória; timing real fixo"><b>B1</b> direção · p99 ${_lfmBenchVal(b1.p99)} · percentil ${b1Pct} · ${b1.n_replicas || 0} réplicas</span>`
-        + `<span class="lfm-bench" title="B2 — timing aleatório; lado, símbolo e duração reais fixos"><b>B2</b> timing · p95 ${_lfmBenchVal(b2.p95)} · percentil ${b2Pct} · ${b2.n_replicas || 0} réplicas</span>`
+        + `<span class="lfm-bench" title="B1 — direção aleatória; timing real fixo; SL/TP/hold replayed pelas velas 1m"><b>B1</b> direção · p99 ${_lfmBenchVal(b1.p99)} · percentil ${b1Pct} · ${b1.n_replicas || 0} réplicas</span>`
+        + `<span class="lfm-bench" title="B2 — timing aleatório; lado, símbolo e SL/TP/hold da trade fixos"><b>B2</b> timing · p95 ${_lfmBenchVal(b2.p95)} · percentil ${b2Pct} · ${b2.n_replicas || 0} réplicas</span>`
         + `</span>`;
 }
 

@@ -1,10 +1,11 @@
 """Liquidate.Fun B1/B2 benchmark tests — owner directive 2026-12-19.
 
 B1 holds timing fixed and randomises direction. B2 holds the per-trade
-symbol/side/duration fixed and randomises entry timing on the model's valid
-cadence. The mandated control: an always-short book in a falling market can
-clear B1 on direction alone, but must NOT clear B2 because random shorts in
-the same falling tape benefit from the same drift.
+symbol/side/exit parameters fixed and randomises entry timing on the model's
+valid cadence. Both replay SL/TP/hold through the ledger's shared exit scan.
+The mandated control: an always-short book in a falling market can clear B1
+on direction alone, but must NOT clear B2 because random shorts in the same
+falling tape benefit from the same drift.
 """
 from __future__ import annotations
 
@@ -124,9 +125,9 @@ def test_always_short_in_falling_market_passes_b1_but_fails_b2(tmp_path):
     from src.research.liquidatefun.benchmark import RandomBenchmark
 
     bot = make_bot_db(tmp_path / "bot.db")
-    # Strongly falling tape: every randomly-timed short with the same 2h
-    # duration wins, so the B2 p95 is itself infinite. B1 still mixes in
-    # random longs and keeps a finite p99, which the lossless real book beats.
+    # Strongly falling tape: every randomly-timed short replaying the same
+    # SL/TP/hold rules wins, so the B2 p95 is itself infinite. B1 still mixes
+    # in random longs and keeps a finite p99, which the lossless real book beats.
     insert_candles(bot, "BTC", T0 - 2 * HOUR_MS, 12 * 24 * 60, drift=-0.001)
     bot.close()
     ledger = PaperLedger(db_path=tmp_path / "paper.db")
@@ -142,6 +143,206 @@ def test_always_short_in_falling_market_passes_b1_but_fails_b2(tmp_path):
     assert not out["real_pf"] > out["b2"]["p95"]  # B2 does not pass
     assert out["verdict"] == "FAIL"
     assert "B2" in out["cause"]
+
+
+def write_one_real_trade(ledger: PaperLedger, model: str = "M1",
+                         side: str = "long", entry: int = T0,
+                         duration_ms: int = 4 * HOUR_MS,
+                         exit_price: float = 85.0,
+                         **open_kwargs) -> None:
+    assert ledger.open_position(model, "BTC", side, entry, 100.0,
+                                **open_kwargs) is not None
+    pos = ledger.get_open_position(model, "BTC")
+    assert pos is not None
+    ledger.close_position(pos, entry + duration_ms, exit_price, "time",
+                          0.0, [], 0)
+
+
+def insert_entry_proxy_candle(bot: sqlite3.Connection, entry: int = T0) -> None:
+    """Close of the minute before entry — the B2 entry-price proxy."""
+    ts = entry - MINUTE_MS
+    bot.execute(
+        "INSERT OR REPLACE INTO candles_1m"
+        " (symbol, timestamp_ms, open, high, low, close, volume)"
+        " VALUES (?,?,?,?,?,?,?)",
+        ("BTC", ts, 100.0, 100.1, 99.9, 100.0, 10.0))
+    bot.commit()
+
+
+def fill_neutral_tail(bot: sqlite3.Connection, start_ms: int, minutes: int) -> None:
+    for i in range(minutes):
+        ts = start_ms + i * MINUTE_MS
+        bot.execute(
+            "INSERT OR REPLACE INTO candles_1m"
+            " (symbol, timestamp_ms, open, high, low, close, volume)"
+            " VALUES (?,?,?,?,?,?,?)",
+            ("BTC", ts, 85.0, 85.2, 84.8, 85.0, 10.0))
+    bot.commit()
+
+
+def test_replica_hitting_tp_exits_at_tp_not_fixed_duration(tmp_path, monkeypatch):
+    """A TP touched intrabars ends the replica there; the old fixed-duration
+    close would instead hold this long into the 85.0 tail and lose."""
+    import random
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    def choose_long_or_first(self, seq):
+        vals = tuple(seq)
+        return "long" if vals == ("long", "short") else vals[0]
+
+    monkeypatch.setattr(random.Random, "choice", choose_long_or_first)
+
+    bot = make_bot_db(tmp_path / "bot.db")
+    insert_entry_proxy_candle(bot, T0)
+    # Entry fill is 100.02 for a long at mid 100; TP 1.5% is ~101.52 and
+    # this first post-entry candle touches it without touching the ~99.02 SL.
+    bot.execute(
+        "INSERT OR REPLACE INTO candles_1m"
+        " (symbol, timestamp_ms, open, high, low, close, volume)"
+        " VALUES (?,?,?,?,?,?,?)",
+        ("BTC", T0, 100.0, 102.0, 99.5, 101.8, 10.0))
+    fill_neutral_tail(bot, T0 + MINUTE_MS, 4 * 60)
+    bot.close()
+    ledger = PaperLedger(db_path=tmp_path / "paper.db")
+    write_one_real_trade(ledger, "M1", side="long", duration_ms=4 * HOUR_MS)
+
+    out = RandomBenchmark(
+        ledger, tmp_path / "bot.db",
+        window_start_ms=T0, window_end_ms=T0 + 4 * HOUR_MS,
+    ).run("M1", n_replicas=3)
+
+    assert out["b1"]["exit_reasons"]["tp"] == 3
+    assert out["b1"]["exit_reasons"]["time"] == 0
+    assert out["b1"]["p95"] == math.inf
+    assert out["b2"]["exit_reasons"]["tp"] == 3
+    assert out["b2"]["exit_reasons"]["time"] == 0
+    assert out["b2"]["p95"] == math.inf  # one positive TP trade per replica
+
+
+def test_b2_replica_sl_and_tp_same_candle_counts_sl(tmp_path):
+    """The replica inherits the ledger's conservative intrabar tie-break."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    bot = make_bot_db(tmp_path / "bot.db")
+    insert_entry_proxy_candle(bot, T0)
+    # Both the ~99.02 SL and the ~101.52 TP are inside this one candle; the
+    # close is high so a fixed-duration/close-based implementation would not
+    # expose the tie-break.
+    bot.execute(
+        "INSERT OR REPLACE INTO candles_1m"
+        " (symbol, timestamp_ms, open, high, low, close, volume)"
+        " VALUES (?,?,?,?,?,?,?)",
+        ("BTC", T0, 100.0, 102.0, 98.0, 101.8, 10.0))
+    fill_neutral_tail(bot, T0 + MINUTE_MS, 4 * 60)
+    bot.close()
+    ledger = PaperLedger(db_path=tmp_path / "paper.db")
+    write_one_real_trade(ledger, "M1", side="long", duration_ms=4 * HOUR_MS)
+
+    out = RandomBenchmark(
+        ledger, tmp_path / "bot.db",
+        window_start_ms=T0, window_end_ms=T0 + 4 * HOUR_MS,
+    ).run("M1", n_replicas=3)
+
+    assert out["b2"]["exit_reasons"]["sl"] == 3
+    assert out["b2"]["exit_reasons"]["tp"] == 0
+    assert out["b2"]["p95"] == 0.0  # the single trade is a loss in every replica
+
+
+def test_b2_replay_uses_m5_spec_exit_parameters(tmp_path):
+    """A 0.5% M5 spec TP fires even though the M1–M4 default 1.5% TP would
+    not; the source is the immutable trade row, not the mutable spec store."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    bot = make_bot_db(tmp_path / "bot.db")
+    insert_entry_proxy_candle(bot, T0)
+    bot.execute(
+        "INSERT OR REPLACE INTO candles_1m"
+        " (symbol, timestamp_ms, open, high, low, close, volume)"
+        " VALUES (?,?,?,?,?,?,?)",
+        ("BTC", T0, 100.0, 100.65, 99.8, 100.5, 10.0))
+    fill_neutral_tail(bot, T0 + MINUTE_MS, 90)
+    bot.close()
+    ledger = PaperLedger(db_path=tmp_path / "paper.db")
+    write_one_real_trade(
+        ledger, "M5", side="long", duration_ms=45 * MINUTE_MS,
+        sl_pct=0.5, tp_pct=0.5, hold_hours=1.5,
+        agent_version="spec-sha")
+
+    out = RandomBenchmark(
+        ledger, tmp_path / "bot.db",
+        window_start_ms=T0, window_end_ms=T0 + int(1.5 * HOUR_MS),
+    ).run("M5", n_replicas=2)
+
+    assert out["b2"]["exit_reasons"]["tp"] == 2
+    assert out["b2"]["exit_reasons"]["time"] == 0
+    ledger.close()
+
+
+def test_legacy_closed_trade_exit_parameters_are_backfilled(tmp_path):
+    """Rows closed before the explicit trade columns existed inherit the
+    immutable values already present on their position row."""
+    ledger = PaperLedger(db_path=tmp_path / "paper.db")
+    write_one_real_trade(
+        ledger, "M5", side="long", duration_ms=45 * MINUTE_MS,
+        sl_pct=0.5, tp_pct=0.7, hold_hours=1.25,
+        agent_version="spec-sha")
+    con = ledger.connect()
+    con.execute("UPDATE lf_trades SET sl_price=NULL, tp_price=NULL, hold_ms=NULL")
+    con.commit()
+    ledger.close()
+
+    reopened = PaperLedger(db_path=tmp_path / "paper.db")
+    tr = reopened.closed_trades("M5")[0]
+    assert tr["sl_price"] is not None
+    assert tr["tp_price"] is not None
+    assert tr["hold_ms"] == int(1.25 * HOUR_MS)
+    reopened.close()
+
+
+def test_b2_last_slot_uses_max_hold_not_realized_duration(tmp_path):
+    """A real trade that exited after 30m still carries a 4h maximum hold;
+    B2 may therefore choose entries only up to window_end − 4h."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(db_path=tmp_path / "paper.db")
+    trade = {
+        "entry_ts_ms": T0,
+        "exit_ts_ms": T0 + 30 * MINUTE_MS,
+        "hold_ms": 4 * HOUR_MS,
+        "agent_version": None,
+    }
+    bench = RandomBenchmark(ledger, tmp_path / "bot.db")
+    window_end = T0 + 4 * HOUR_MS + 30 * MINUTE_MS
+
+    options, n_fallback = bench._b2_slot_options(
+        "M1", [trade], T0, window_end)
+
+    assert n_fallback == 0
+    slots, hold_ms = options[0]
+    assert hold_ms == 4 * HOUR_MS
+    assert slots[-1] == T0 + 30 * MINUTE_MS
+    assert slots[-1] + hold_ms == window_end
+    ledger.close()
+
+
+def test_m5_spec_exit_parameters_are_stored_on_the_closed_trade(tmp_path):
+    """The benchmark must not reconstruct M5 exits from the mutable spec store:
+    the trade itself carries the SL/TP/hold frozen at entry."""
+    ledger = PaperLedger(db_path=tmp_path / "paper.db")
+    write_one_real_trade(
+        ledger, "M5", side="long", duration_ms=45 * MINUTE_MS,
+        sl_pct=0.5, tp_pct=0.7, hold_hours=1.25,
+        agent_version="spec-sha")
+
+    tr = ledger.closed_trades("M5")[0]
+    assert tr["agent_version"] == "spec-sha"
+    assert tr["sl_price"] is not None
+    assert tr["tp_price"] is not None
+    assert tr["hold_ms"] == int(1.25 * HOUR_MS)
+    entry = float(tr["entry_price"])
+    assert float(tr["sl_price"]) == pytest.approx(entry * 0.995)
+    assert float(tr["tp_price"]) == pytest.approx(entry * 1.007)
+    ledger.close()
 
 
 def test_run_and_persist_benchmarks_covers_m1_to_m5(tmp_path):
