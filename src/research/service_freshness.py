@@ -102,6 +102,11 @@ PROBES: Tuple[ServiceProbe, ...] = (
         threshold_sec=1 * 3600.0,          # models evaluated every 5 min
         open_sql="SELECT COUNT(*) FROM lf_positions WHERE status='open'",
         cadence="avaliações 5min"),
+    ServiceProbe(
+        "lf-agent", "data/liquidatefun/paper.db",
+        "SELECT MAX(ts_ms) FROM lf_agent_decisions",
+        threshold_sec=1 * 3600.0,          # fixed Marin decision every 15 min
+        cadence="decisões 15min"),
 )
 
 

@@ -22,3 +22,7 @@ data/backtests/fundcarry/DECISIONS_FROZEN.txt text eol=lf
 *.gif binary
 *.webp binary
 *.lz4 binary
+
+# Frozen LLM prompts: sha256 is part of agent_version — pin LF so the hash is
+# identical on Windows and Linux checkouts.
+prompts/*.md text eol=lf

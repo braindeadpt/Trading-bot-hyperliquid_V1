@@ -661,3 +661,8 @@ Pedido do dono: dividir a chave 1 000/1 000 entre o bot e o CLAREZA.
   M4/M5 usam-no também em trades; o dono garante nova conta Marin antes da
   expiração (mesmo model ID = mesma `agent_version`); falhas = `not_decided`.
 
+## Emenda 1 — 2026-12-19 (antes de qualquer decisão M4)
+
+Pacote `lf_agent_input_v1`: o bloco `carry` aceita idade ≤ 70 min (1 recolha
+horária + 10 min de margem). M3 mantém ≤ 10 min. Razão: com 10 min o M4 só
+decidiria 1 de 4 slots/hora; o funding é lento. Zero chamadas extra.

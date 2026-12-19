@@ -37,6 +37,12 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .client import LiquidateFunClient, LiquidateFunError
 from .freshness import feed_freshness
+from .agent_input import (
+    canonical_json,
+    extract_carry_agent_fragment,
+    extract_hl_orders_agent_fragment,
+    extract_snapshot_agent_fragment,
+)
 from .signals import (
     extract_hl_orders_fields,
     extract_snapshot_fields,
@@ -77,7 +83,8 @@ CREATE TABLE IF NOT EXISTS snapshot_cycles (
     funding_pct REAL,
     accounts_long_pct REAL,
     depth_bid_usd REAL,
-    depth_ask_usd REAL
+    depth_ask_usd REAL,
+    agent_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_snapshot_coin_ts ON snapshot_cycles(coin, ts_fetch_ms);
 CREATE TABLE IF NOT EXISTS hl_orders_cycles (
@@ -94,7 +101,8 @@ CREATE TABLE IF NOT EXISTS hl_orders_cycles (
     buy_triggers_usd REAL,
     sell_triggers_usd REAL,
     resting_bids_usd REAL,
-    resting_asks_usd REAL
+    resting_asks_usd REAL,
+    agent_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_hl_orders_coin_ts ON hl_orders_cycles(coin, ts_fetch_ms);
 CREATE TABLE IF NOT EXISTS carry_cycles (
@@ -110,7 +118,8 @@ CREATE TABLE IF NOT EXISTS carry_cycles (
     median_others_8h_pct REAL,
     n_venues INTEGER,
     n_excluded INTEGER,
-    excluded_json TEXT
+    excluded_json TEXT,
+    agent_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_carry_coin_ts ON carry_cycles(coin, ts_fetch_ms);
 CREATE TABLE IF NOT EXISTS health_cycles (
@@ -162,6 +171,14 @@ CREATE TABLE IF NOT EXISTS raw_samples (
     UNIQUE(day, endpoint, coin)
 );
 """
+
+
+def _ensure_agent_columns(con: sqlite3.Connection) -> None:
+    """Additive migration for recorder DBs created before Phase 5."""
+    for table in ("snapshot_cycles", "hl_orders_cycles", "carry_cycles"):
+        cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        if "agent_json" not in cols:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN agent_json TEXT")
 
 
 def _utc_day(ts_ms: int) -> str:
@@ -220,6 +237,7 @@ class Recorder:
             self._con.execute("PRAGMA journal_mode=WAL")
             self._con.execute("PRAGMA synchronous=NORMAL")
             self._con.executescript(_SCHEMA)
+            _ensure_agent_columns(self._con)
             self._con.commit()
         return self._con
 
@@ -277,7 +295,7 @@ class Recorder:
             self._insert("snapshot_cycles", {**row, **{k: None for k in (
                 "price_last", "long_liq_1h_usd", "short_liq_1h_usd", "oi_all_usd",
                 "oi_hl_usd", "funding_pct", "accounts_long_pct", "depth_bid_usd",
-                "depth_ask_usd")}})
+                "depth_ask_usd", "agent_json")}})
             logger.warning("snapshot %s not_decided: %s", coin, cause)
             return row
         fields = extract_snapshot_fields(resp.payload)
@@ -289,6 +307,7 @@ class Recorder:
         if missing:
             cause = (cause + "+" if cause else "") + "missing_fields"
         row = self._base_row(coin, resp, ts_ms, ok=cause is None, cause=cause)
+        fields["agent_json"] = canonical_json(extract_snapshot_agent_fragment(resp.payload))
         self._insert("snapshot_cycles", {**row, **fields})
         self._maybe_raw_sample("snapshot", coin, resp.payload, ts_ms)
         self._record_signal(coin, ts_ms, "snapshot",
@@ -307,7 +326,7 @@ class Recorder:
             row = self._base_row(coin, None, ts_ms, ok=False, cause=cause)
             self._insert("hl_orders_cycles", {**row, **{k: None for k in (
                 "ref_price", "band_pct", "buy_triggers_usd", "sell_triggers_usd",
-                "resting_bids_usd", "resting_asks_usd")}})
+                "resting_bids_usd", "resting_asks_usd", "agent_json")}})
             logger.warning("hl_orders %s not_decided: %s", coin, cause)
             return row
         fields = extract_hl_orders_fields(resp.payload)
@@ -317,6 +336,7 @@ class Recorder:
         if fields["buy_triggers_usd"] is None or fields["sell_triggers_usd"] is None:
             cause = (cause + "+" if cause else "") + "missing_fields"
         row = self._base_row(coin, resp, ts_ms, ok=cause is None, cause=cause)
+        fields["agent_json"] = canonical_json(extract_hl_orders_agent_fragment(resp.payload))
         self._insert("hl_orders_cycles", {**row, **fields})
         self._maybe_raw_sample("hl_orders", coin, resp.payload, ts_ms)
         oi_hl = self._latest_oi_hl(coin, ts_ms)
@@ -337,7 +357,7 @@ class Recorder:
             row = self._base_row(coin, None, ts_ms, ok=False, cause=cause)
             self._insert("carry_cycles", {**row, **{k: None for k in (
                 "hl_rate_8h_pct", "median_others_8h_pct", "n_venues",
-                "n_excluded", "excluded_json")}})
+                "n_excluded", "excluded_json", "agent_json")}})
             logger.warning("carry %s not_decided: %s", coin, cause)
             return row
         s3 = s3_funding_dispersion(resp.payload.get("exchanges"))
@@ -354,6 +374,7 @@ class Recorder:
             "n_excluded": len(s3.excluded),
             "excluded_json": json.dumps(list(s3.excluded)),
         })
+        row["agent_json"] = canonical_json(extract_carry_agent_fragment(resp.payload))
         self._insert("carry_cycles", row)
         self._maybe_raw_sample("carry", coin, resp.payload, ts_ms)
         self._record_signal(coin, ts_ms, "carry", s3=s3.value,

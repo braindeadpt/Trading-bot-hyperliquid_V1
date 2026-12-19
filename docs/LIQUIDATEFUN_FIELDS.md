@@ -165,3 +165,62 @@ servidor no fim: `total 7, by_consumer {collect: 7, m5: 0}`, endpoints
 no scratch do probe (apagado no fim) — a persistência real entre processos
 só entra em produção com o recorder da Fase 2; os testes de concorrência
 (multiprocessing) provam a exactidão do mecanismo.
+
+## `lf_agent_input_v1` — fixed M4 package (Phase 5)
+
+The recorder stores three compact `agent_json` fragments per successful
+collection row (snapshot, hl_orders, carry). At each aligned 15-minute cycle
+the M4 agent assembles those fragments into the fixed input package. Every
+field below is copied from the documented real response path; no feature is
+invented and no extra Liquidate.Fun endpoint/call exists.
+
+Package envelope (not market data): `input_version`, `ts_ms`,
+`freshness_limits_ms`, and per-fragment `meta.as_of`, `meta.alerts`,
+`age_ms_at_decision`. `degraded_causes` appears only when input assembly is
+degraded; in that case Marin is not called.
+
+### `/v1/snapshot` fragment → `coins.<COIN>.snapshot`
+
+| Package path | Real response path |
+|---|---|
+| `price.last/at/chg_1h/chg_24h/low_24h/high_24h` | same names under `price` |
+| `liquidations.1h.long_usd/long_n/short_usd/short_n/largest_usd` | same names under `liquidations.1h` |
+| `liquidations.24h.long_usd/long_n/short_usd/short_n/largest_usd` | same names under `liquidations.24h` |
+| `taker_flow.5m.perp_buy_usd/perp_sell_usd/perp_net_usd/perp_buy_share/spot_net_usd/coinbase_premium_bps` | same names under `flow.5m` |
+| `taker_flow.1h.perp_buy_usd/perp_sell_usd/perp_net_usd/perp_buy_share/spot_net_usd/coinbase_premium_bps` | same names under `flow.1h` |
+| `open_interest.all_exchanges_usd/all_exchanges_at/chg_1h/chg_24h/direct_exchanges_usd/direct_chg_1h/direct_chg_24h` | same names under `open_interest` |
+| `open_interest.venues[].venue/usd/chg_1h` | same names in `open_interest.venues[]` |
+| `funding_pct` | top-level `funding_pct` |
+| `accounts_long_pct` | top-level `accounts_long_pct` |
+| `depth_within_50bp.bid_usd/ask_usd` | same names under `depth_within_50bp` |
+| `depth_within_50bp.venues[].venue/bid_usd/ask_usd` | same names in `depth_within_50bp.venues[]` |
+| `depth_within_50bp.not_counted` | `depth_within_50bp.not_counted` |
+| `walls[].side/price/dist_bps/usd/venue/market` | same names in top-level `walls[]`, sorted by `usd` descending and capped at 10 entries for size |
+| `options.dvol/front_atm_iv/gamma_flip/max_pain_front/front_expiry/max_pain_week/week_expiry` | same names under `options`; individual values may legitimately be null (real probe: SOL `dvol` is null) |
+| `liquidation_map.band_pct/shorts_above_usd/longs_below_usd` | same names under `liquidation_map` |
+| `liquidation_map.bands[].band_pct/shorts_above_usd/longs_below_usd/tilt/site/thin` | same names in `liquidation_map.bands[]`, restricted to bands `<= 5%` near price |
+| `liquidation_map.cluster_above/cluster_below` objects | same object names, retaining `price/low/high/side/dist_pct/in_range_usd/site_label_usd/cluster/swept/lookback/crossed_days/cover/resting_usd` |
+| `liquidation_map.level_above/level_below` | same names under `liquidation_map` (may be null) |
+| `liquidation_map.moves_spans[].over/hours/median_pct/p90_pct/band_pct/cases` | same names in `liquidation_map.moves.spans[]` |
+
+### `/v1/hl_orders` fragment → `coins.<COIN>.hl_orders`
+
+| Package path | Real response path |
+|---|---|
+| `band_pct`, `ref_price`, `snapshot` | same top-level names |
+| `forced_flow_within_band.buy_triggers_usd/sell_triggers_usd/resting_bids_usd/resting_asks_usd` | same names under `forced_flow_within_band` |
+| `large_triggers.standing/standing_usd/placed_last_hour/gone_last_hour` | same names under `large_triggers` |
+| `maps[].kind/side/intent/orders/wallets/usd/within_band_usd/orders_within_band` | same names in `maps[]` (aggregate summary only; per-shelf detail intentionally excluded for size) |
+
+### `/v1/carry` fragment → `coins.<COIN>.carry`
+
+| Package path | Real response path |
+|---|---|
+| `summary.coin/exchanges/highest/lowest/gap_8h_pct/gap_a_year_pct/median_8h_pct` | same names in `coins[0]` for the requested coin |
+| `exchanges[].exchange/t/rate_8h_pct/rate_pct/interval_h/next_funding` | same names in `exchanges[]` |
+
+Freshness/lookahead semantics are not payload fields: a fragment participates
+only when its row is `ok=1`, `meta.alerts` is empty, `meta.as_of <= ts_ms`,
+and the applicable age limits pass (snapshot 15 min, hl_orders 30 min, carry
+within 70 min of its hourly collection for the M4 package under Emenda 1 —
+2026-12-19; M3 separately keeps the frozen 10-minute rule).
