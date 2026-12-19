@@ -174,6 +174,11 @@ ACCEPTED_HIGH_BASELINE: FrozenSet[Tuple[str, str]] = frozenset({
     # caller-controlled; keys arrive via env/vault, never settings.yaml.
     ("AUDIT-003", "research/liquidatefun/client.py"),
     ("AUDIT-003", "research/liquidatefun/marin_client.py"),
+    # research/liquidatefun/hl_mids.py — the public Hyperliquid allMids
+    # endpoint (frozen prereg §2: mid HL source for paper entries). The
+    # host api.hyperliquid.xyz is itself allowlisted; the Request is built
+    # from module constants only.
+    ("AUDIT-003", "research/liquidatefun/hl_mids.py"),
 })
 
 

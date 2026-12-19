@@ -34,6 +34,10 @@ data/research/overnight_experiments/*
 # (it is the schema reference the prereg version-pins, not market data).
 data/liquidatefun/*
 !data/liquidatefun/openapi-*.json
+# thetas.json is VERSIONED on purpose (prereg §1/§7.3): it is the frozen
+# calibration output + owner amendment, not market data. experiment_start.json
+# stays ignored — it is written by the owner on the server, never committed.
+!data/liquidatefun/thetas.json
 data/backtests/
 data/backups/
 # scratch config overrides for parity runs
