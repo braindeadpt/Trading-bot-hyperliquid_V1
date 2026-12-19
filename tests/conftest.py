@@ -23,6 +23,25 @@ def _no_real_alert_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(AlertNotifier, "_send_discord", _noop)
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _no_dashboard_emitter_threads():
+    """Keep dashboard tests synchronous and isolated on Windows.
+
+    ``create_app`` starts a daemon ``DashboardEmitter`` thread for production.
+    In pytest those threads outlive their test module, keep following the
+    global ``web._engine`` into later fixtures, and can hold thread-local
+    SQLite handles open inside temporary directories (WinError 32 on
+    cleanup). No dashboard test asserts the background push loop itself —
+    endpoint/socket tests drive the app explicitly — so the autouse fixture
+    disables only the thread start, leaving the emitter object and its emit
+    methods intact for direct unit tests.
+    """
+    from unittest.mock import patch
+
+    with patch("src.dashboard.web.DashboardEmitter.start", lambda self: None):
+        yield
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list) -> None:
     """Fail collection if any test item lacks a required suite marker.
 

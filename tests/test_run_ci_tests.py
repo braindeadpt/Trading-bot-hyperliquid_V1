@@ -159,6 +159,28 @@ def test_skip_flags_remove_stages(monkeypatch) -> None:
     assert calls == ["pytest"], calls
 
 
+def test_pytest_stage_propagates_utf8_mode(monkeypatch) -> None:
+    """Windows determinism: pytest runs in UTF-8 mode AND child interpreters
+    inherit PYTHONUTF8 — otherwise test-spawned CLIs emit cp1252 while the
+    pytest process decodes UTF-8 (feed_cadence_diagnostic regression)."""
+    runner = _load_runner()
+    calls: list = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return _FakeResult(0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        sys, "argv", ["run_ci_tests.py", "--skip-audit", "--skip-hash"],
+    )
+
+    assert runner.main() == 0
+    cmd, kwargs = calls[0]
+    assert cmd[:3] == [sys.executable, "-X", "utf8"]
+    assert kwargs["env"]["PYTHONUTF8"] == "1"
+
+
 # ---------------------------------------------------------------------------
 # 3. A drifted settings.yaml makes the runner exit 1
 # ---------------------------------------------------------------------------

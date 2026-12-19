@@ -83,6 +83,12 @@ def main() -> int:
     env = {
         **os.environ,
         "PYTHONPATH": f"{ROOT}{sep}{ROOT / 'src'}",
+        # UTF-8 mode must propagate to Python subprocesses spawned by the
+        # tests: ``-X utf8`` applies only to the pytest process, while the
+        # inherited PYTHONUTF8 makes child interpreters emit UTF-8 too.
+        # Without both halves Windows cp1252 output can be decoded as UTF-8
+        # (or vice versa) and the battery fails in subprocess capture code.
+        "PYTHONUTF8": "1",
     }
 
     # Stage 1: pytest battery
@@ -94,7 +100,7 @@ def main() -> int:
 
     print(f">>> Running pytest -m \"{marker_expr}\"")
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-m", marker_expr, "-v"],
+        [sys.executable, "-X", "utf8", "-m", "pytest", "-m", marker_expr, "-v"],
         cwd=str(ROOT),
         env=env,
         check=False,
