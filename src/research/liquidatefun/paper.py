@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import time
 from pathlib import Path
@@ -145,6 +146,21 @@ CREATE TABLE IF NOT EXISTS lf_model_state (
     first_trade_ts_ms INTEGER,
     verdict TEXT
 );
+CREATE TABLE IF NOT EXISTS lf_benchmarks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    verdict TEXT,
+    cause TEXT,
+    real_pf REAL,
+    n_indep INTEGER,
+    n_replicas INTEGER,
+    p99 REAL,
+    p95 REAL,
+    percentile_of_real REAL,
+    result_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lf_benchmarks ON lf_benchmarks(model, ts_ms);
 """
 
 
@@ -184,6 +200,25 @@ def fee_usd(notional: float) -> float:
 def gross_pnl(side: str, qty: float, entry_price: float, exit_price: float) -> float:
     diff = exit_price - entry_price if side == "long" else entry_price - exit_price
     return qty * diff
+
+
+
+def _strict_json_nonfinite(value: Any) -> Any:
+    """Represent non-finite floats explicitly before writing JSON evidence.
+
+    PF = +inf is meaningful (lossless book), but RFC JSON has no Infinity
+    literal. Evidence rows therefore store the explicit string ``"inf"``
+    instead of relying on Python's non-standard extension.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "nan"
+        return "inf" if value > 0 else "-inf"
+    if isinstance(value, dict):
+        return {k: _strict_json_nonfinite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_strict_json_nonfinite(v) for v in value]
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +540,46 @@ class PaperLedger:
         if n < MIN_N_INDEP_CONCLUSIVE:
             return "INCONCLUSIVO"
         return "SEM_KILL"
+
+    # -- benchmark evidence ------------------------------------------------------
+
+    def record_benchmark(self, model: str, ts_ms: int,
+                         result: Dict[str, Any]) -> int:
+        """Append one B1/B2 benchmark computation as immutable evidence.
+
+        The flat columns keep the legacy B1 view queryable; ``result_json``
+        is the full typed payload including both nested benchmark blocks.
+        Append-only by design — corrections are new rows, never rewrites.
+        """
+        con = self.connect()
+        cur = con.execute(
+            "INSERT INTO lf_benchmarks (ts_ms, model, verdict, cause, real_pf,"
+            " n_indep, n_replicas, p99, p95, percentile_of_real, result_json)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (int(ts_ms), model, result.get("verdict"), result.get("cause"),
+             result.get("real_pf"), result.get("n_indep"),
+             result.get("n_replicas"), result.get("p99"), result.get("p95"),
+             result.get("percentile_of_real"),
+             json.dumps(_strict_json_nonfinite(result), ensure_ascii=False,
+                        default=str, allow_nan=False)))
+        con.commit()
+        return int(cur.lastrowid)
+
+    def latest_benchmark(self, model: str) -> Optional[Dict[str, Any]]:
+        """Newest benchmark result payload for one model, or None."""
+        try:
+            row = self.connect().execute(
+                "SELECT result_json FROM lf_benchmarks WHERE model=?"
+                " ORDER BY ts_ms DESC, id DESC LIMIT 1", (model,)).fetchone()
+        except sqlite3.Error:
+            return None
+        if row is None:
+            return None
+        try:
+            out = json.loads(row["result_json"])
+        except Exception:
+            return None
+        return out if isinstance(out, dict) else None
 
     # -- accounting / kill evaluation --------------------------------------------
 

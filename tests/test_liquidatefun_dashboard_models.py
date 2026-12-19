@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 import src.research.paper_trades as pt
-from src.research.liquidatefun.paper import _SCHEMA, entry_fill_price
+from src.research.liquidatefun.paper import _SCHEMA, PaperLedger, entry_fill_price
 
 pytestmark = pytest.mark.unit
 
@@ -171,6 +171,10 @@ def test_models_card_dry_and_awaiting_are_visible_with_decision_causes(
     p = pt.build_liquidatefun_models_payload(NOW)
     rows = {r["model"]: r for r in p["rows"]}
     assert rows["M1"]["state"] == "dry"
+    assert "à espera de experiment_start.json" in rows["M1"]["state_detail"]
+    assert "gate do plano anual" not in rows["M1"]["state_detail"]
+    assert rows["M1"]["window_label"] == "janela por fixar"
+    assert rows["M1"]["window_end_ms"] is None
     assert rows["M1"]["awaiting_calibration"] is True
     assert rows["M2"]["awaiting_calibration"] is True
     assert rows["M3"]["awaiting_calibration"] is False
@@ -182,6 +186,70 @@ def test_models_card_dry_and_awaiting_are_visible_with_decision_causes(
     assert d24["causes"]["stale_snapshot"] == 1
     assert d24["causes"]["awaiting_calibration"] == 1
     assert rows["M1"]["thetas"]["BTC"] is None
+
+
+def test_models_card_uses_emenda2_window_not_the_90d_clock(tmp_path, monkeypatch):
+    paper = tmp_path / "paper.db"
+    con = mk_paper_db(paper)
+    seed_three_states(con)
+    insert_state(con, "M1", first_trade_ts_ms=NOW - 10 * DAY_MS)
+    con.close()
+    write_start_gate(tmp_path / "experiment_start.json")
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+
+    row = {r["model"]: r for r in pt.build_liquidatefun_models_payload(NOW)["rows"]}["M1"]
+    end_ms = ms("2027-02-07T00:00:00Z")
+    assert row["window_label"] == "2026-12-18 → 2027-02-07"
+    assert row["window_start_ms"] == ms("2026-12-18T00:00:00Z")
+    assert row["window_end_ms"] == end_ms
+    assert row["readout_ms"] == end_ms
+    assert row["clock_total_days"] == 51
+    assert row["clock_total_days"] != 90
+
+
+def test_models_card_exposes_b1_and_b2_benchmark_side_by_side(tmp_path, monkeypatch):
+    paper = tmp_path / "paper.db"
+    ledger = PaperLedger(db_path=paper)
+    seed_three_states(ledger.connect())
+    ledger.record_benchmark("M1", NOW, {
+        "verdict": "FAIL", "cause": "test", "real_pf": 1.4, "n_indep": 30,
+        "b1": {"p99": 1.1, "p95": 0.9, "percentile_of_real": 97.0,
+               "n_replicas": 1000},
+        "b2": {"p95": 1.5, "p99": 1.8, "percentile_of_real": 82.0,
+               "n_replicas": 1000},
+    })
+    ledger.close()
+    write_start_gate(tmp_path / "experiment_start.json")
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+
+    row = {r["model"]: r for r in pt.build_liquidatefun_models_payload(NOW)["rows"]}["M1"]
+    bench = row["benchmark"]
+    assert bench["real_pf"] == pytest.approx(1.4)
+    assert bench["b1"]["p99"] == pytest.approx(1.1)
+    assert bench["b1"]["percentile_of_real"] == pytest.approx(97.0)
+    assert bench["b2"]["p95"] == pytest.approx(1.5)
+    assert bench["b2"]["percentile_of_real"] == pytest.approx(82.0)
+
+
+def test_benchmark_payload_makes_infinite_pf_browser_safe(tmp_path, monkeypatch):
+    paper = tmp_path / "paper.db"
+    ledger = PaperLedger(db_path=paper)
+    seed_three_states(ledger.connect())
+    ledger.record_benchmark("M1", NOW, {
+        "verdict": "FAIL", "cause": "control", "real_pf": float("inf"),
+        "n_indep": 30,
+        "b1": {"p99": 1.1, "p95": 0.9, "percentile_of_real": 100.0,
+               "n_replicas": 1000},
+        "b2": {"p95": float("inf"), "p99": float("inf"),
+               "percentile_of_real": 0.0, "n_replicas": 1000},
+    })
+    ledger.close()
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+
+    row = {r["model"]: r for r in pt.build_liquidatefun_models_payload(NOW)["rows"]}["M1"]
+    assert row["benchmark"]["real_pf"] == "inf"
+    assert row["benchmark"]["b2"]["p95"] == "inf"
+    json.dumps(row["benchmark"], allow_nan=False)  # strict browser-safe JSON
 
 
 def test_models_card_running_with_positions_metrics_thetas_and_diagnostics(
@@ -219,7 +287,7 @@ def test_models_card_running_with_positions_metrics_thetas_and_diagnostics(
     assert row["dd_pct"] == pytest.approx(-0.2)
     assert row["dd_limit_pct"] == pytest.approx(-25.0)
     assert row["clock_days"] == pytest.approx(10.0)
-    assert row["clock_total_days"] == 90
+    assert row["clock_total_days"] == 51
     assert row["thetas"]["BTC"] == pytest.approx(0.01)
     assert row["thetas"]["ETH"] == pytest.approx(0.012)
     assert row["positions"][0]["symbol"] == "BTC"
@@ -423,10 +491,13 @@ def test_lf_template_has_models_card_route_experiment_badge_and_s3_units():
     assert "EXPERIMENT — sem evidência" in html
     assert "/api/liquidatefun_models" in html
     assert "renderLiquidateFunModels" in html
+    assert "B1" in html and "B2" in html
+    assert "janela" in html
+    assert "relógio" not in html
     assert "pp/8h" in html
     assert "±0.005" in html
     assert "theta1" in html and "theta2" in html
-    assert "dashboard.css?v=15" in html
+    assert "dashboard.css?v=16" in html
 
 
 def test_liquidatefun_models_endpoint_registered():

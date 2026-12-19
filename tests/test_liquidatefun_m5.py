@@ -400,6 +400,12 @@ class TestWindowEnd:
         trades = harness["ledger"].closed_trades("M5")
         assert len(trades) == 1
         assert trades[0]["exit_reason"] in ("time", "sl", "tp")
+        bench_rows = harness["ledger"].connect().execute(
+            "SELECT result_json FROM lf_benchmarks WHERE model='M5'").fetchall()
+        assert len(bench_rows) == 1
+        bench = json.loads(bench_rows[0]["result_json"])
+        assert bench["b1"]["n_replicas"] == 1000
+        assert bench["b2"]["n_replicas"] == 1000
 
 
 # ---------------------------------------------------------------------------
