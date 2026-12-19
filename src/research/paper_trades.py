@@ -1350,7 +1350,7 @@ def build_trades_feed(limit: int = 60,
 # the freshest recorded HL mids, so open-position unrealized PnL is marked
 # from the same reproducible input the daemon uses — never from a live API.
 
-_LF_MODEL_ORDER: Tuple[str, ...] = ("M1", "M2", "M3")
+_LF_MODEL_ORDER: Tuple[str, ...] = ("M1", "M2", "M3", "M4")
 _LF_STALE_MS = 15 * 60_000
 
 
@@ -1501,6 +1501,118 @@ def _lf_decisions_24h(rows: List[sqlite3.Row]) -> Dict[str, Any]:
     return out
 
 
+def _lf_agent_stats(con: sqlite3.Connection, now_ms: int) -> Dict[str, Any]:
+    """Read-only M4 Marin accounting for the model card.
+
+    Percent wait is computed over rows where Marin actually returned a valid
+    decision; transport/input failures are reported separately as
+    not_decided, so the two percentages are not forced to sum to 100.
+    """
+    out: Dict[str, Any] = {
+        "available": False, "rows_24h": 0, "not_decided_24h": 0,
+        "not_decided_pct": None, "wait_pct": None,
+        "confidence_distribution": {"0.0-0.2": 0, "0.2-0.4": 0,
+                                     "0.4-0.6": 0, "0.6-0.8": 0,
+                                     "0.8-1.0": 0, "n": 0},
+        "agent_version": None, "agent_version_short": None,
+        "cost_today_usd": 0.0, "cost_total_usd": 0.0,
+        "tokens_in_24h": 0, "tokens_out_24h": 0,
+        "last_decision_ms": None, "last_reasons": {},
+        "failure_causes_24h": {}, "avg_input_compressed_bytes": None,
+    }
+    try:
+        rows = [dict(r) for r in con.execute(
+            "SELECT * FROM lf_agent_decisions WHERE ts_ms>=?"
+            " ORDER BY ts_ms DESC", (now_ms - _MS_DAY,)).fetchall()]
+    except sqlite3.Error:
+        return out
+    try:
+        total_row = con.execute(
+            "SELECT COALESCE(SUM(cost_usd),0) AS c FROM lf_agent_decisions").fetchone()
+        out["cost_total_usd"] = round(float(total_row["c"] or 0.0), 8)
+        day = datetime.fromtimestamp(now_ms / 1000, timezone.utc).strftime("%Y-%m-%d")
+        day_row = con.execute(
+            "SELECT COALESCE(SUM(cost_usd),0) AS c FROM lf_agent_decisions WHERE day=?",
+            (day,)).fetchone()
+        out["cost_today_usd"] = round(float(day_row["c"] or 0.0), 8)
+    except sqlite3.Error:
+        pass
+    if not rows:
+        return out
+
+    out["available"] = True
+    out["rows_24h"] = len(rows)
+    out["not_decided_24h"] = sum(1 for r in rows if r["decision_status"] == "not_decided")
+    out["not_decided_pct"] = round(100.0 * out["not_decided_24h"] / len(rows), 1)
+    out["last_decision_ms"] = int(rows[0]["ts_ms"])
+    out["agent_version"] = rows[0]["agent_version"]
+    out["agent_version_short"] = str(rows[0]["agent_version"])[:12]
+    comp = [int(r["input_zlib"] is not None and len(r["input_zlib"]) or 0) for r in rows]
+    if comp:
+        out["avg_input_compressed_bytes"] = round(sum(comp) / len(comp), 1)
+    out["tokens_in_24h"] = sum(int(r["tokens_in"] or 0) for r in rows)
+    out["tokens_out_24h"] = sum(int(r["tokens_out"] or 0) for r in rows)
+
+    causes: Dict[str, int] = {}
+    decided_actions = 0
+    waits = 0
+    dist = out["confidence_distribution"]
+    last_reasons: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        if r["decision_status"] == "not_decided":
+            key = str(r["cause"] or "not_decided").split(":", 1)[0]
+            causes[key] = causes.get(key, 0) + 1
+        try:
+            actions = json.loads(r["final_actions_json"] or "{}")
+        except Exception:
+            actions = {}
+        if not isinstance(actions, dict):
+            continue
+        if r["decision_status"] == "decided":
+            decided_actions += len(actions)
+        for coin in _LF_COIN_ORDER:
+            item = actions.get(coin)
+            if not isinstance(item, dict):
+                continue
+            if r["decision_status"] == "decided" and item.get("action") == "wait":
+                waits += 1
+            conf = item.get("model_confidence")
+            if not isinstance(conf, (int, float)):
+                conf = item.get("confidence")
+            if r["decision_status"] == "decided" and isinstance(conf, (int, float)):
+                c = max(0.0, min(1.0, float(conf)))
+                if c < 0.2:
+                    bucket = "0.0-0.2"
+                elif c < 0.4:
+                    bucket = "0.2-0.4"
+                elif c < 0.6:
+                    bucket = "0.4-0.6"
+                elif c < 0.8:
+                    bucket = "0.6-0.8"
+                else:
+                    bucket = "0.8-1.0"
+                dist[bucket] += 1
+                dist["n"] += 1
+            reason_text = item.get("reason")
+            is_model_written = (
+                r["decision_status"] == "decided"
+                and isinstance(reason_text, str)
+                and reason_text.strip()
+                and not reason_text.startswith("wait forced by validation:"))
+            if coin not in last_reasons and is_model_written:
+                last_reasons[coin] = {
+                    "reason": reason_text,
+                    "action": item.get("action"),
+                    "confidence": item.get("confidence"),
+                    "ts_ms": int(r["ts_ms"]),
+                }
+    if decided_actions:
+        out["wait_pct"] = round(100.0 * waits / decided_actions, 1)
+    out["failure_causes_24h"] = causes
+    out["last_reasons"] = last_reasons
+    return out
+
+
 def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
                   thetas: Optional[Dict[str, Dict[str, float]]],
                   dry_gate: bool, marks: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
@@ -1610,9 +1722,12 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
         theta_map = {c: (thetas or {}).get("theta2", {}).get(c)
                      for c in _LF_COIN_ORDER}
         theta_unit = "frac"
-    else:
+    elif model == "M3":
         theta_map = {c: M3_THRESHOLD_PCT for c in _LF_COIN_ORDER}
         theta_unit = "pp_8h"
+    else:
+        theta_map = {c: None for c in _LF_COIN_ORDER}
+        theta_unit = "llm"
     missing_theta = [c for c, v in theta_map.items() if v is None]
     awaiting = model in ("M1", "M2") and len(missing_theta) == len(_LF_COIN_ORDER)
 
@@ -1700,12 +1815,18 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
         "diagnostics": diagnostics,
         "last_write_ms": last_write,
     }
+    if model == "M4":
+        agent = _lf_agent_stats(con, now_ms)
+        versions = sorted({str(t.get("agent_version") or "sem versão")
+                           for t in trades})
+        agent["trade_versions"] = versions
+        card["agent"] = agent
     _mark_apy_reliability(card)
     return card
 
 
 def build_liquidatefun_models_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
-    """Phase 4 card payload for Liquidate.Fun paper models M1–M3.
+    """Phase 4/5 card payload for Liquidate.Fun paper models M1–M4.
 
     Missing paper.db is an explicit error with no fabricated rows/zeros. A
     present DB degrades per fragment and never raises into the dashboard.

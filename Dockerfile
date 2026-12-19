@@ -17,6 +17,7 @@ COPY main.py ./
 COPY src/ ./src/
 COPY scripts/ ./scripts/
 COPY config/ ./config/
+COPY prompts/ ./prompts/
 COPY audit_all.py ./
 # dashboard serves socket.io.min.js locally — 404 without this
 COPY socket.io.min.js ./

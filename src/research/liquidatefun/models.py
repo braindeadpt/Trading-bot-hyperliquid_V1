@@ -46,7 +46,11 @@ M3_MIN_OTHER_VENUES: int = 2
 #: Freshness windows per source (prereg §2, Revisão 3), milliseconds.
 FRESHNESS_HL_ORDERS_MS: int = 30 * 60 * 1000   # 30 min — endpoint+collect cadence
 FRESHNESS_SNAPSHOT_MS: int = 15 * 60 * 1000    # 15 min — collect 10 + 5 margin
-FRESHNESS_CARRY_MS: int = 10 * 60 * 1000       # 10 min after the hourly collection
+FRESHNESS_CARRY_MS: int = 10 * 60 * 1000       # M3: 10 min after the hourly collection
+# Emenda 1 — 2026-12-19: M4's fixed lf_agent_input_v1 package accepts one
+# hourly carry collection plus 10 minutes of margin. M3 keeps the 10-minute
+# rule above; this constant is not used by M1–M3.
+FRESHNESS_CARRY_AGENT_MS: int = 70 * 60 * 1000
 FRESHNESS_MID_MS: int = 60 * 1000              # 60 s at decision time
 
 #: Execution constants (prereg §3) — shared by the ledger, pinned here once.

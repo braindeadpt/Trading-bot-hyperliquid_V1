@@ -137,7 +137,7 @@ def mk_recorder_with_mid(path: Path, coin: str = "BTC", mid: float = 40_400.0,
 
 
 def seed_three_states(con, ts_ms: int = NOW - 5 * 60_000) -> None:
-    for model in ("M1", "M2", "M3"):
+    for model in ("M1", "M2", "M3", "M4"):
         insert_state(con, model)
         insert_nav(con, model, ts_ms, 10_000.0)
 

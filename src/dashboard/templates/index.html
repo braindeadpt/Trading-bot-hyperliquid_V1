@@ -2114,6 +2114,12 @@ function _lfmStateMeta(state) {
     };
     return table[state] || ["badge-red", state || "error"];
 }
+function _lfmEsc(x) {
+    return String(x == null ? "" : x).replace(/[&<>"']/g, ch => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[ch]));
+}
+
 function renderLiquidateFunModels(d) {
     const body = document.getElementById("lfm-body");
     const stateEl = document.getElementById("lfm-state");
@@ -2139,13 +2145,13 @@ function renderLiquidateFunModels(d) {
             : "não começou";
         const thetas = Object.entries(r.thetas || {}).map(([coin, v]) => {
             const txt = v == null
-                ? "por calibrar"
+                ? (r.theta_unit === "llm" ? "fixo §7.7" : "por calibrar")
                 : (r.theta_unit === "pp_8h" ? `${v} pp/8h` : _lfSig(v));
             return `<span class="lfm-theta">${coin} <b>${txt}</b></span>`;
         }).join("");
         const dec = r.decisions_24h || {};
         const causes = Object.entries(dec.causes || {}).map(([cause, n]) =>
-            `<span class="lfm-cause" title="causa das não-decisões/entradas bloqueadas">${cause}: ${n}</span>`).join("");
+            `<span class="lfm-cause" title="causa das não-decisões/entradas bloqueadas">${_lfmEsc(cause)}: ${n}</span>`).join("");
         const causesTxt = causes || '<span class="tiny dim">sem causas bloqueantes 24h</span>';
         const positions = (r.positions || []).map(p => {
             const uCls = p.unreal_usd == null ? "" : (p.unreal_usd >= 0 ? "up" : "down");
@@ -2158,6 +2164,23 @@ function renderLiquidateFunModels(d) {
         const diagTxt = `data_gap ${dg.trades_with_data_gap != null ? dg.trades_with_data_gap : "—"}/${dg.total_trades != null ? dg.total_trades : "—"}`
             + ` · máx ${dg.max_gap_min != null ? dg.max_gap_min : "—"}m`
             + ` · clusters ${cl.trades_in_clusters != null ? cl.trades_in_clusters : "—"} trades/${cl.clusters != null ? cl.clusters : "—"}`;
+        let agentSummary = "";
+        let agentReasons = "";
+        if (r.model === "M4") {
+            const ag = r.agent || {};
+            const dist = ag.confidence_distribution || {};
+            const distTxt = dist.n
+                ? `conf ${dist["0.0-0.2"] || 0}/${dist["0.2-0.4"] || 0}/${dist["0.4-0.6"] || 0}/${dist["0.6-0.8"] || 0}/${dist["0.8-1.0"] || 0}`
+                : "conf —";
+            agentSummary = `<span class="dim">agente</span><span class="tiny">v ${_lfmEsc(ag.agent_version_short || "—")}`
+                + ` · wait ${ag.wait_pct != null ? fmtNum(ag.wait_pct, 1) + "%" : "—"}`
+                + ` · not_decided ${ag.not_decided_pct != null ? fmtNum(ag.not_decided_pct, 1) + "%" : "—"}`
+                + ` · ${distTxt}`
+                + ` · custo hoje $${fmtNum(ag.cost_today_usd || 0, 6)} / total $${fmtNum(ag.cost_total_usd || 0, 6)}</span>`;
+            const reasons = Object.entries(ag.last_reasons || {}).map(([coin, x]) =>
+                `<span class="lfm-cause" title="${_lfmEsc(x.reason)}">${coin} ${_lfmEsc(x.action || "—")}${x.confidence != null ? " " + fmtNum(100 * x.confidence, 0) + "%" : ""}: ${_lfmEsc(x.reason)}</span>`).join("");
+            agentReasons = reasons || '<span class="tiny dim">ainda sem razões escritas</span>';
+        }
         return `<div class="lfm-row" onclick="openStratDetail('${r.id}')" role="button" tabindex="0"
                 onkeydown="if(event.key==='Enter')openStratDetail('${r.id}')">
             <div class="lfm-head">
@@ -2176,8 +2199,9 @@ function renderLiquidateFunModels(d) {
                     <div class="sc-row"><span class="dim">Open</span><span class="num">${r.n_open || 0}${r.open_unreal_usd != null ? ' (' + _fmtNet(r.open_unreal_usd, "usd") + ')' : ''}</span></div>
                 </div>
             </div>
-            <div class="lfm-sub"><span class="dim">θ</span>${thetas}</div>
+            <div class="lfm-sub"><span class="dim">${r.theta_unit === "llm" ? "parâmetros" : "θ"}</span>${thetas}</div>
             <div class="lfm-sub"><span class="dim">24h</span><span class="tiny">sinais ${dec.signals != null ? dec.signals : 0} · entradas ${dec.entries != null ? dec.entries : 0} · no-entry ${dec.no_entry != null ? dec.no_entry : 0} · não-decididos ${dec.not_decided != null ? dec.not_decided : 0}</span>${causesTxt}</div>
+            ${r.model === "M4" ? `<div class="lfm-sub">${agentSummary}</div><div class="lfm-sub"><span class="dim">últimas razões</span>${agentReasons}</div>` : ""}
             <div class="lfm-sub"><span class="dim">posições</span>${posTxt}</div>
             <div class="lfm-sub"><span class="dim">diagnósticos</span><span class="tiny">${diagTxt}</span></div>
         </div>`;

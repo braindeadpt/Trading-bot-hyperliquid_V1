@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS lf_positions (
     last_eval_ts_ms INTEGER,
     missing_candles INTEGER NOT NULL DEFAULT 0,
     max_gap_min INTEGER NOT NULL DEFAULT 0,
+    agent_version TEXT,
     status TEXT NOT NULL DEFAULT 'open'
 );
 CREATE INDEX IF NOT EXISTS idx_lf_pos_open ON lf_positions(model, symbol, status);
@@ -107,6 +108,7 @@ CREATE TABLE IF NOT EXISTS lf_trades (
     data_gap INTEGER NOT NULL DEFAULT 0,
     data_gap_min INTEGER NOT NULL DEFAULT 0,
     dry INTEGER NOT NULL DEFAULT 0,
+    agent_version TEXT,
     detail_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_lf_trades_model ON lf_trades(model, symbol, entry_ts_ms);
@@ -130,6 +132,7 @@ CREATE TABLE IF NOT EXISTS lf_decisions (
     theta REAL,
     dry INTEGER NOT NULL DEFAULT 0,
     cause TEXT,
+    agent_version TEXT,
     detail_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_lf_decisions ON lf_decisions(model, symbol, ts_ms);
@@ -294,10 +297,13 @@ class PaperLedger:
         """Additive-only migrations for paper.db files created before the
         phase-3.1 audit fixes. Never drops or rewrites anything."""
         adds = {
-            "lf_positions": [("max_gap_min", "INTEGER NOT NULL DEFAULT 0")],
+            "lf_positions": [("max_gap_min", "INTEGER NOT NULL DEFAULT 0"),
+                              ("agent_version", "TEXT")],
             "lf_trades": [("data_gap", "INTEGER NOT NULL DEFAULT 0"),
-                          ("data_gap_min", "INTEGER NOT NULL DEFAULT 0")],
+                          ("data_gap_min", "INTEGER NOT NULL DEFAULT 0"),
+                          ("agent_version", "TEXT")],
             "lf_model_state": [("verdict", "TEXT")],
+            "lf_decisions": [("agent_version", "TEXT")],
         }
         for table, cols in adds.items():
             have = {r[1] for r in self._con.execute(f"PRAGMA table_info({table})")}
@@ -313,7 +319,8 @@ class PaperLedger:
     # -- positions ------------------------------------------------------------
 
     def open_position(self, model: str, symbol: str, side: str,
-                      entry_ts_ms: int, mid: float) -> Optional[int]:
+                      entry_ts_ms: int, mid: float,
+                      agent_version: Optional[str] = None) -> Optional[int]:
         """Open one paper position at the recorded mid. Enforces the frozen
         one-position-per-model/symbol rule: returns None when one is open."""
         if self.get_open_position(model, symbol) is not None:
@@ -330,14 +337,15 @@ class PaperLedger:
             "entry_fee_usd": fee_usd(NOTIONAL_USD),
             "funding_usd": 0.0, "funding_events_json": "[]",
             "last_eval_ts_ms": entry_ts_ms, "missing_candles": 0,
-            "status": "open",
+            "agent_version": agent_version, "status": "open",
         }
         con = self.connect()
         cur = con.execute(
             "INSERT INTO lf_positions (model, symbol, side, qty, notional_usd,"
             " entry_ts_ms, entry_mid, entry_price, sl_price, tp_price,"
             " entry_fee_usd, funding_usd, funding_events_json, last_eval_ts_ms,"
-            " missing_candles, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " missing_candles, agent_version, status)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             tuple(row.values()))
         con.commit()
         return int(cur.lastrowid)
@@ -380,15 +388,15 @@ class PaperLedger:
             " notional_usd, entry_ts_ms, entry_mid, entry_price, exit_ts_ms,"
             " exit_price, exit_reason, entry_fee_usd, exit_fee_usd, funding_usd,"
             " pnl_gross_usd, pnl_net_usd, missing_candles, data_gap, data_gap_min,"
-            " dry, detail_json)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " dry, agent_version, detail_json)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (position["id"], position["model"], position["symbol"], side, qty,
              NOTIONAL_USD, position["entry_ts_ms"], position["entry_mid"],
              position["entry_price"], exit_ts_ms, exit_price, exit_reason,
              position["entry_fee_usd"], exit_fee, funding_usd, pnl_gross,
              pnl_net, missing_candles,
              1 if data_gap_min > DATA_GAP_FLAG_MINUTES else 0, int(data_gap_min),
-             1 if dry else 0,
+             1 if dry else 0, position.get("agent_version"),
              json.dumps(detail or {}, default=str)))
         con.execute("UPDATE lf_positions SET status='closed' WHERE id=?",
                     (position["id"],))
@@ -416,12 +424,14 @@ class PaperLedger:
                         decision: str, signal: Optional[float] = None,
                         theta: Optional[float] = None, dry: bool = False,
                         cause: Optional[str] = None,
-                        detail: Optional[Dict[str, Any]] = None) -> None:
+                        detail: Optional[Dict[str, Any]] = None,
+                        agent_version: Optional[str] = None) -> None:
         self.connect().execute(
             "INSERT INTO lf_decisions (ts_ms, model, symbol, decision, signal,"
-            " theta, dry, cause, detail_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            " theta, dry, cause, agent_version, detail_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (ts_ms, model, symbol, decision, signal, theta,
-             1 if dry else 0, cause, json.dumps(detail or {}, default=str)))
+             1 if dry else 0, cause, agent_version,
+             json.dumps(detail or {}, default=str)))
         self.connect().commit()
 
     def record_nav(self, ts_ms: int, model: str, nav: float, realized: float,

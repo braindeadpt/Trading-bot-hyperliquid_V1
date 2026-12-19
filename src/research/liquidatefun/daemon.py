@@ -1,4 +1,4 @@
-"""Liquidate.Fun paper daemon — orchestrates M1–M3 over recorded data.
+"""Liquidate.Fun paper daemon — orchestrates M1–M4 over recorded data.
 
 Reads recorder.db + bot.db in SQLite ``mode=ro`` (never writes them),
 writes only paper.db through the PaperLedger. Zero orders, zero exchange
@@ -14,9 +14,11 @@ Cycle contract (frozen prereg §2/§3/§4):
   documented in the phase report.
 - No look-ahead: rows enter a decision only when ``ts_fetch_ms <= t``
   (they existed at t) and candles only when the minute is fully closed.
-- Freshness per source exactly §2: hl_orders 30 min, snapshot 15 min,
-  carry 10 min since collection, mid 60 s — ages measured at decision
-  time; rows with ok=0 (alerts/missing/degraded) never decide.
+- Freshness per source exactly §2 for M1–M3: hl_orders 30 min, snapshot
+  15 min, carry 10 min since collection, mid 60 s — ages measured at
+  decision time; rows with ok=0 (alerts/missing/degraded) never decide.
+  M4's input package applies the owner-approved 70-minute carry amendment
+  in agent_input.py, while M3 keeps the 10-minute rule here.
 - GATE: without a valid data/liquidatefun/experiment_start.json the
   experiment runs dry — decisions recorded, positions never open. The
   90-day clock starts at the first non-dry valid trade.
@@ -65,6 +67,7 @@ from .signals import s1_order_imbalance, s2_liquidation_imbalance
 logger = logging.getLogger(__name__)
 
 CYCLE_MS = 5 * MINUTE_MS
+AGENT_DECISION_PERIOD_MS = 15 * MINUTE_MS
 DEFAULT_RECORDER_DB = Path("data/liquidatefun/recorder.db")
 DEFAULT_BOT_DB = Path("data/live/bot.db")
 
@@ -364,65 +367,143 @@ class PaperDaemon:
             return None, "insufficient_venues", detail
         return float(hl_rate) - float(med), None, detail
 
+    def _assemble_m4_decision(self, coin: str, cycle_ts_ms: int
+                              ) -> Tuple[Optional[float], Optional[str], Dict[str, Any]]:
+        """Latest fixed-cycle M4 LLM decision for coin, read from paper.db.
+
+        Entry evaluation happens only on the decision's own 15-minute cycle;
+        reusing an older row would silently turn one LLM decision into repeated
+        entries after an exit, which the frozen design does not allow.
+        """
+        detail: Dict[str, Any] = {}
+        try:
+            row = self.ledger.connect().execute(
+                "SELECT * FROM lf_agent_decisions WHERE cycle_ts_ms<=?"
+                " ORDER BY cycle_ts_ms DESC LIMIT 1", (int(cycle_ts_ms),)).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is None:
+            return None, "no_agent_decision", detail
+        detail["agent_version"] = row["agent_version"]
+        detail["agent_cycle_ts_ms"] = int(row["cycle_ts_ms"])
+        detail["input_hash"] = row["input_hash"]
+        if int(row["cycle_ts_ms"]) != int(cycle_ts_ms):
+            return None, "stale_agent_decision", detail
+        if row["decision_status"] != "decided":
+            detail["agent_cause"] = row["cause"]
+            return None, "agent_not_decided", detail
+        try:
+            actions = json.loads(row["final_actions_json"] or "{}")
+        except Exception:
+            return None, "invalid_agent_decision_payload", detail
+        item = actions.get(coin) if isinstance(actions, dict) else None
+        if not isinstance(item, dict):
+            return None, "missing_agent_symbol", detail
+        action = item.get("action")
+        conf = item.get("confidence")
+        detail.update(agent_action=action, agent_reason=item.get("reason"),
+                      agent_confidence=conf,
+                      agent_validation_cause=item.get("cause"))
+        if action in ("long", "short"):
+            detail["direction"] = action
+        try:
+            confidence = float(conf) if conf is not None else None
+        except (TypeError, ValueError):
+            confidence = None
+        return confidence, None, detail
+
     def evaluate_entry(self, model: str, coin: str, t_ms: int,
-                       thetas, dry: bool) -> None:
+                       thetas, dry: bool,
+                       agent_cycle_ts_ms: Optional[int] = None,
+                       m4_entries_enabled: bool = True) -> None:
         """One model+coin decision cycle — EVERY outcome is a lf_decisions row."""
         led = self.ledger
         # M3 evaluates once per hour at the :05 cycle only (see module docstring)
         if model == "M3" and (t_ms // MINUTE_MS) % 60 != 5:
             return  # not an evaluation cycle for M3 — nothing to record
+        # M4 entries are keyed to the agent decision slot, while t_ms remains
+        # the real evaluation instant used for mid freshness and fills. The
+        # dedicated runner passes the slot explicitly; legacy exact-grid tests
+        # derive it from t. A restarted/duplicate runner pass must not reuse
+        # one LLM decision for another entry.
+        m4_cycle: Optional[int] = None
+        if model == "M4":
+            if not m4_entries_enabled:
+                return
+            if agent_cycle_ts_ms is not None:
+                m4_cycle = int(agent_cycle_ts_ms)
+            elif int(t_ms) % AGENT_DECISION_PERIOD_MS == 0:
+                m4_cycle = int(t_ms)
+            else:
+                return
         pos = led.get_open_position(model, coin)
-        signal, cause, detail = self._assemble_signal(model, coin, t_ms)
+        if model == "M4":
+            assert m4_cycle is not None
+            signal, cause, detail = self._assemble_m4_decision(coin, m4_cycle)
+        else:
+            signal, cause, detail = self._assemble_signal(model, coin, t_ms)
         theta = theta_for(thetas, model, coin) if model in ("M1", "M2") else None
+        agent_version = detail.get("agent_version") if model == "M4" else None
 
         if cause is not None:
             led.record_decision(t_ms, model, coin, "not_decided", signal=signal,
-                                theta=theta, dry=dry, cause=cause, detail=detail)
+                                theta=theta, dry=dry, cause=cause, detail=detail,
+                                agent_version=agent_version)
             return
 
         if model == "M1":
             direction = decide_m1(signal, theta)
         elif model == "M2":
             direction = decide_m2(signal, theta)
+        elif model == "M4":
+            direction = detail.get("direction")
         else:
             direction = decide_m3(signal)
 
         if pos is not None:
             led.record_decision(t_ms, model, coin, "hold", signal=signal,
-                                theta=theta, dry=dry, cause=None, detail=detail)
+                                theta=theta, dry=dry, cause=None, detail=detail,
+                                agent_version=agent_version)
             return
         if direction is None:
             cause_out = "no_signal"
             if model in ("M1", "M2") and theta is None:
                 cause_out = "awaiting_calibration"
+            if model == "M4" and detail.get("agent_action") == "wait":
+                cause_out = "agent_wait"
             led.record_decision(t_ms, model, coin, "no_entry", signal=signal,
-                                theta=theta, dry=dry, cause=cause_out, detail=detail)
+                                theta=theta, dry=dry, cause=cause_out, detail=detail,
+                                agent_version=agent_version)
             return
 
         # direction triggers — entry requires a fresh recorded mid (§3)
         mid, mid_cause = self.fresh_mid_price(coin, t_ms)
         if mid is None:
             led.record_decision(t_ms, model, coin, "not_decided", signal=signal,
-                                theta=theta, dry=dry, cause=mid_cause, detail=detail)
+                                theta=theta, dry=dry, cause=mid_cause, detail=detail,
+                                agent_version=agent_version)
             return
         detail["mid"] = mid
         detail["direction"] = direction
         if dry:
             led.record_decision(t_ms, model, coin, direction, signal=signal,
-                                theta=theta, dry=True, cause="dry_gate", detail=detail)
+                                theta=theta, dry=True, cause="dry_gate", detail=detail,
+                                agent_version=agent_version)
             return
-        pos_id = led.open_position(model, coin, direction, t_ms, mid)
+        pos_id = led.open_position(model, coin, direction, t_ms, mid,
+                                    agent_version=agent_version)
         if pos_id is None:
             led.record_decision(t_ms, model, coin, "no_entry", signal=signal,
                                 theta=theta, dry=dry, cause="position_exists",
-                                detail=detail)
+                                detail=detail, agent_version=agent_version)
             return
         st = led.get_state(model)
         if not st.get("first_trade_ts_ms"):
             led.set_state(model, st["state"], st.get("cause"),
                           first_trade_ts_ms=t_ms)  # the 90-day clock starts here
         led.record_decision(t_ms, model, coin, direction, signal=signal,
-                            theta=theta, dry=False, cause=None, detail=detail)
+                            theta=theta, dry=False, cause=None, detail=detail,
+                            agent_version=agent_version)
 
     # -- kill / close-out ---------------------------------------------------------
 
@@ -455,11 +536,17 @@ class PaperDaemon:
 
     # -- the cycle -------------------------------------------------------------------
 
-    def run_cycle(self, t_ms: Optional[int] = None) -> Dict[str, Any]:
-        """One evaluation cycle. t is floored to the 5-min boundary — the
-        reference instant for entries, freshness and look-ahead discipline."""
+    def run_cycle(self, t_ms: Optional[int] = None, *,
+                  floor_to_cycle: bool = True,
+                  agent_cycle_ts_ms: Optional[int] = None,
+                  m4_entries_enabled: bool = True) -> Dict[str, Any]:
+        """One evaluation cycle. By default t is floored to the 5-min boundary
+        (legacy M1–M3 behaviour). The dedicated M4 runner passes the real
+        decision/evaluation instant with ``floor_to_cycle=False`` plus the
+        stable agent slot id, because recorder rows are collected seconds
+        after boundaries and the anti-look-ahead instant is the real now."""
         now = t_ms if t_ms is not None else self._now_ms()
-        t = (now // CYCLE_MS) * CYCLE_MS
+        t = (now // CYCLE_MS) * CYCLE_MS if floor_to_cycle else int(now)
         summary: Dict[str, Any] = {"ts_ms": t, "models": {}}
         started = experiment_started(self.start_path)
         dry = not started
@@ -545,7 +632,9 @@ class PaperDaemon:
             # entries only while running
             if state == "running":
                 for coin in self.coins:
-                    self.evaluate_entry(model, coin, t, thetas, dry)
+                    self.evaluate_entry(model, coin, t, thetas, dry,
+                                        agent_cycle_ts_ms=agent_cycle_ts_ms,
+                                        m4_entries_enabled=m4_entries_enabled)
 
             msum["state_out"] = led.get_state(model)["state"]
             msum["nav"] = round(nav, 4)
