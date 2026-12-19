@@ -666,3 +666,51 @@ Pedido do dono: dividir a chave 1 000/1 000 entre o bot e o CLAREZA.
 Pacote `lf_agent_input_v1`: o bloco `carry` aceita idade ≤ 70 min (1 recolha
 horária + 10 min de margem). M3 mantém ≤ 10 min. Razão: com 10 min o M4 só
 decidiria 1 de 4 slots/hora; o funding é lento. Zero chamadas extra.
+
+## Emenda 2 — 2026-12-19 (antes de qualquer trade; decisão do dono)
+
+Motivo: o dono não financia o plano anual sem evidência e recusa prazos de 90
+dias. O experimento passa a ser um **teste curto com veredicto duro**, dentro
+de **dois planos mensais** da chave Liquidate.Fun (o actual, até 2027-01-09, e
+uma renovação contígua). Substitui, para este experimento, o calendário da
+chave e o relógio de 90 dias do §4. Tudo o resto mantém-se.
+
+1. **Chave:** plano mensal actual + **uma** renovação mensal feita pelo dono
+   antes de 2027-01-09. Não há terceira renovação nem plano anual antes do
+   veredicto. Falha de renovação → ciclos `not_decided` com causa; o fim da
+   janela não se desloca.
+2. **Calibração (§7.3):** janela de aquecimento `W` = dias UTC completos
+   **2026-12-19, 20 e 21** (o mínimo de 3 dias já previsto). Mesma regra de
+   dia utilizável (≥ 80 %), mesmos candidatos, mesmo alvo ~1,5/moeda/dia,
+   empate → θ maior, sem retornos. Se algum destes dias não for utilizável,
+   acrescenta-se o dia seguinte até haver 3 utilizáveis e o início desliza.
+   Os θ resultantes entram numa emenda datada antes da primeira trade.
+3. **Janela de decisão:** da primeira trade válida após
+   `experiment_start.json` (alvo 2026-12-22 00:00 UTC) até **ao dia anterior
+   ao `access_until` da renovação** (≈ 2027-02-07). ≈ 47 dias. Sem
+   prolongamento.
+4. **Modelos em teste:** M1, M2, M3, M4 e **M5**. O M5 arranca já (dry até
+   `experiment_start.json`), com o desenho e os limites da Fase 6 do plano;
+   unidade de avaliação = o agente inteiro, NAV contínua desde a sua primeira
+   trade válida.
+5. **Veredicto por modelo no fim da janela** (substitui o readout de 90 dias):
+   - **CANDIDATO** ⇔ (a) PF líquido acima do **p99** de 1 000 réplicas com
+     **direcção aleatória** nos mesmos instantes de entrada e mesmas regras de
+     saída/custos (M5: aleatória com o mesmo número de trades e distribuição
+     de durações), **e** (b) `n_indep ≥ 30`, **e** (c) PF líquido > 1.
+     p99 e não p95: cinco modelos em paralelo; com p95 a probabilidade de
+     pelo menos um passar por acaso seria ~23 %.
+   - **FAIL** se `n_indep ≥ 30` e falhar (a) ou (c).
+   - **INCONCLUSIVO** se `n_indep < 30`.
+   - Kills do §4 (DD ≤ −25 %; `n_indep ≥ 100` e PF ≤ 1) mantêm-se durante a
+     janela. Nunca PASS: CANDIDATO é apenas o critério de compra abaixo.
+6. **Regra de compra do plano anual (fixada antes dos dados):** o dono compra
+   o anual **só se pelo menos um modelo terminar CANDIDATO**. Nesse caso, o
+   período seguinte serve de confirmação fora da amostra com regras
+   inalteradas. Sem nenhum CANDIDATO, a chave expira e o experimento fecha.
+7. **Sem decisões a meio:** o dashboard mostra tudo em tempo real, mas nenhum
+   resultado intermédio antecipa o fim, muda regras/limiares de M1–M4 ou
+   altera a regra de compra. O M5 altera a sua própria spec por desenho.
+8. **Limitação declarada:** ~47 dias só detectam vantagens grandes; uma
+   vantagem pequena e real pode sair FAIL/INCONCLUSIVO. É aceite pelo dono
+   como critério de compra, não como prova de ausência de vantagem.
