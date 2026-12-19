@@ -238,7 +238,7 @@ def build_nightly_status(ran: Optional[Dict[str, Any]] = None,
         "next_ready": None,
         "last_session": ran,
         "recent_sessions": _recent_sessions(),
-        "ledger_path": "docs/ops/OVERNIGHT_RESEARCH_LOG.md",
+        "ledger_path": "data/research/OVERNIGHT_RESEARCH_LOG.md",
         # Relative display path when inside the repo; absolute otherwise
         # (tests point this at tmp_path).
         "status_path": (str(STATUS_PATH.relative_to(ROOT))
@@ -371,6 +371,10 @@ def main() -> int:
         if sel is None:
             payload = build_nightly_status(reason="nothing READY in queue",
                                            queue_path=queue_path)
+            # Explicit idle contract (owner 2026-12-19): with zero READY
+            # entries the nightly exiting 0 IS the healthy state — the
+            # watchdog reads ``state`` and never treats it as a missed night.
+            payload["state"] = "idle"
             _write_status(payload)
             print("overnight: nothing READY in queue — status written, exiting 0")
             return 0
