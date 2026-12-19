@@ -6,7 +6,7 @@
 <title>Hyperliquid Trading Bot Dashboard</title>
 <script src="socket.io.min.js"></script>
 <script src="static/lightweight-charts.standalone.production.js"></script>
-<link rel="stylesheet" href="static/dashboard.css?v=15">
+<link rel="stylesheet" href="static/dashboard.css?v=16">
 <style>
 /* Inline fallback — guaranteed to apply */
 :root {
@@ -2130,6 +2130,31 @@ function _lfmEsc(x) {
     }[ch]));
 }
 
+function _lfmBenchVal(v) {
+    if (v == null) return "—";
+    if (!isFinite(Number(v))) return "∞";
+    return fmtNum(v, 2);
+}
+function _lfmBenchmarkHtml(bench) {
+    if (!bench) {
+        return '<span class="tiny dim">benchmarks B1/B2 calculados no fim da janela (Emenda 2/3)</span>';
+    }
+    const b1 = bench.b1 || {
+        p99: bench.p99, p95: bench.p95,
+        percentile_of_real: bench.percentile_of_real,
+        n_replicas: bench.n_replicas
+    };
+    const b2 = bench.b2 || {};
+    const b1Pct = b1.percentile_of_real != null ? fmtNum(b1.percentile_of_real, 1) + "%" : "—";
+    const b2Pct = b2.percentile_of_real != null ? fmtNum(b2.percentile_of_real, 1) + "%" : "—";
+    return `<span class="tiny">veredicto <b>${_lfmEsc(bench.verdict || "—")}</b>`
+        + ` · PF real ${_lfmBenchVal(bench.real_pf)} · n_indep ${bench.n_indep != null ? bench.n_indep : "—"}</span>`
+        + `<span class="lfm-bench-grid">`
+        + `<span class="lfm-bench" title="B1 — direção aleatória; timing real fixo; SL/TP/hold replayed pelas velas 1m"><b>B1</b> direção · p99 ${_lfmBenchVal(b1.p99)} · percentil ${b1Pct} · ${b1.n_replicas || 0} réplicas</span>`
+        + `<span class="lfm-bench" title="B2 — timing aleatório; lado, símbolo e SL/TP/hold da trade fixos"><b>B2</b> timing · p95 ${_lfmBenchVal(b2.p95)} · percentil ${b2Pct} · ${b2.n_replicas || 0} réplicas</span>`
+        + `</span>`;
+}
+
 function renderLiquidateFunModels(d) {
     const body = document.getElementById("lfm-body");
     const stateEl = document.getElementById("lfm-state");
@@ -2150,9 +2175,9 @@ function renderLiquidateFunModels(d) {
         const netCls = r.net == null ? "" : (r.net >= 0 ? "up" : "down");
         const nTxt = `${r.n_indep != null ? r.n_indep : "—"}/${r.kill_n || 100} kill · mín ${r.min_n || 30}`;
         const ddTxt = `${r.dd_pct != null ? fmtNum(r.dd_pct, 1) : "—"}% / ${r.dd_limit_pct != null ? fmtNum(r.dd_limit_pct, 0) : "−25"}%`;
-        const clockTxt = r.clock_started
-            ? `${r.clock_days != null ? fmtNum(r.clock_days, 1) : "—"}/${r.clock_total_days || 90}d`
-            : "não começou";
+        const clockTxt = r.window_label || "janela por fixar";
+        const benchmarkTxt = _lfmBenchmarkHtml(
+            r.benchmark || (r.model === "M5" ? ((r.m5 || {}).benchmark || null) : null));
         const thetas = Object.entries(r.thetas || {}).map(([coin, v]) => {
             const txt = v == null
                 ? (r.theta_unit === "llm" ? "fixo §7.7" : "por calibrar")
@@ -2217,13 +2242,6 @@ function renderLiquidateFunModels(d) {
             const quotaTxt = quota
                 ? `LF m5 ${quota.m5_used}/${quota.m5_cap} hoje · total ${quota.total_used}/${quota.total_cap}`
                 : "quota LF —";
-            const bench = m5.benchmark;
-            const benchTxt = bench
-                ? `<span class="tiny">veredicto <b>${_lfmEsc(bench.verdict || "—")}</b>`
-                  + ` · PF real ${bench.real_pf != null ? fmtNum(bench.real_pf, 2) : "—"} vs p99 ${bench.p99 != null ? fmtNum(bench.p99, 2) : "—"}`
-                  + ` · percentil ${bench.percentile_of_real != null ? fmtNum(bench.percentile_of_real, 1) + "%" : "—"}`
-                  + ` (${bench.n_replicas || 0} réplicas)</span>`
-                : '<span class="tiny dim">benchmark aleatório calculado no fim da janela (Emenda 2)</span>';
             const changes = (m5.changes || []).slice(0, 6).map(c => {
                 const srcs = (c.sources || []).map(s => {
                     const esc = _lfmEsc(s);
@@ -2244,7 +2262,6 @@ function renderLiquidateFunModels(d) {
                 + `<div class="lfm-sub"><span class="dim">investigação</span>${sessTxt}`
                 + `<span class="tiny">custo hoje $${fmtNum(m5.cost_today_usd || 0, 6)}/$${fmtNum(m5.cost_cap_usd || 0.2, 2)}`
                 + ` · total $${fmtNum(m5.cost_total_usd || 0, 6)} · ${quotaTxt}</span></div>`
-                + `<div class="lfm-sub"><span class="dim">benchmark</span>${benchTxt}</div>`
                 + `<div class="lfm-sub"><span class="dim">mudanças</span><div class="lfm-changes">${changesTxt}</div></div>`;
         }
         return `<div class="lfm-row" onclick="openStratDetail('${r.id}')" role="button" tabindex="0"
@@ -2261,10 +2278,11 @@ function renderLiquidateFunModels(d) {
                     <div class="sc-row"><span class="dim">Net</span><span class="num ${netCls}">${_fmtNet(r.net, r.net_unit)}</span><span class="dim">APY</span>${_apyHtml(r)}</div>
                     <div class="sc-row"><span class="dim">WR</span><span class="num">${r.wr != null ? fmtNum(r.wr, 1) + "%" : "—"}</span><span class="dim">PF</span><span class="num">${r.pf != null ? fmtNum(r.pf, 2) : "—"}</span></div>
                     <div class="sc-row"><span class="dim">n_indep</span><span class="num">${nTxt}</span></div>
-                    <div class="sc-row"><span class="dim">DD</span><span class="num">${ddTxt}</span><span class="dim">relógio</span><span class="num">${clockTxt}</span></div>
+                    <div class="sc-row"><span class="dim">DD</span><span class="num">${ddTxt}</span><span class="dim">janela</span><span class="num">${clockTxt}</span></div>
                     <div class="sc-row"><span class="dim">Open</span><span class="num">${r.n_open || 0}${r.open_unreal_usd != null ? ' (' + _fmtNet(r.open_unreal_usd, "usd") + ')' : ''}</span></div>
                 </div>
             </div>
+            <div class="lfm-sub"><span class="dim">benchmark</span>${benchmarkTxt}</div>
             <div class="lfm-sub"><span class="dim">${r.theta_unit === "llm" ? "parâmetros" : "θ"}</span>${thetas}</div>
             <div class="lfm-sub"><span class="dim">24h</span><span class="tiny">sinais ${dec.signals != null ? dec.signals : 0} · entradas ${dec.entries != null ? dec.entries : 0} · no-entry ${dec.no_entry != null ? dec.no_entry : 0} · não-decididos ${dec.not_decided != null ? dec.not_decided : 0}</span>${causesTxt}</div>
             ${r.model === "M4" ? `<div class="lfm-sub">${agentSummary}</div><div class="lfm-sub"><span class="dim">últimas razões</span>${agentReasons}</div>` : ""}

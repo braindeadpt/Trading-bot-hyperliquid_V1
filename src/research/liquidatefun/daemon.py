@@ -51,6 +51,7 @@ from .models import (
     decide_m3,
     entries_open,
     experiment_started,
+    experiment_window_end_ms,
     load_thetas,
     theta_for,
 )
@@ -543,6 +544,39 @@ class PaperDaemon:
                         "funding_events": events})
         return remaining
 
+    # -- end-of-window benchmark evidence ------------------------------------------
+
+    def _ensure_window_benchmark(self, model: str, t_ms: int) -> bool:
+        """Compute+persist the model's B1/B2 benchmark once after window_end
+        when every book in this daemon process is flat. Returns True when a
+        row was written.
+
+        This records the statistical evidence without changing the existing
+        state machine: terminal state transitions stay exactly where they are.
+        A benchmark failure is logged and retried on a later cycle — it never
+        breaks exit scanning or closeout.
+        """
+        end_ms = experiment_window_end_ms(self.start_path)
+        if end_ms is None or int(t_ms) < end_ms:
+            return False
+        for other in self.models:
+            if self.ledger.open_positions(other):
+                return False
+        if self.ledger.latest_benchmark(model) is not None:
+            return False
+        try:
+            from .benchmark import run_model_benchmark
+            result = run_model_benchmark(
+                self.ledger, self.recorder_db, self.bot_db, model,
+                start_path=self.start_path)
+            self.ledger.record_benchmark(model, int(t_ms), result)
+            logger.info("%s B1/B2 benchmark recorded: verdict=%s cause=%s",
+                        model, result.get("verdict"), result.get("cause"))
+            return True
+        except Exception as exc:  # noqa: BLE001 — evidence failure never stops trading
+            logger.error("%s benchmark crashed: %s: %s", model, type(exc).__name__, exc)
+            return False
+
     # -- the cycle -------------------------------------------------------------------
 
     def run_cycle(self, t_ms: Optional[int] = None, *,
@@ -571,6 +605,8 @@ class PaperDaemon:
             state = st["state"]
             msum: Dict[str, Any] = {"state_in": state}
             if state in ("closed", "inconclusive"):
+                if self._ensure_window_benchmark(model, t):
+                    msum["benchmark"] = True
                 msum["skip"] = True
                 summary["models"][model] = msum
                 continue
@@ -640,6 +676,11 @@ class PaperDaemon:
                 state = final
                 msum["terminal"] = final
                 msum["verdict"] = verdict
+
+            # end-of-window statistical evidence — after the last open position
+            # has closed by the normal rules, never before the book is flat
+            if self._ensure_window_benchmark(model, t):
+                msum["benchmark"] = True
 
             # entries only while running
             if state == "running":

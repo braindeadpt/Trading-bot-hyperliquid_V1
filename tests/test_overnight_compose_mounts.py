@@ -46,3 +46,10 @@ def test_overnight_keeps_research_dir_and_queue_binds() -> None:
     vols = _overnight_volumes()
     assert "/srv/hl/data/research:/opt/hyperliquid/data/research" in vols
     assert any(v.endswith(":ro") and "QUEUE.md" in v for v in vols)
+
+
+def test_overnight_mounts_host_logs() -> None:
+    """LOG_DIR = ROOT/logs in overnight_nightly.py — without this mount the
+    session logs die with the container layer on every recreate and there
+    is no post-mortem for a failed night (owner 2026-12-19)."""
+    assert "/srv/hl/logs:/opt/hyperliquid/logs" in _overnight_volumes()

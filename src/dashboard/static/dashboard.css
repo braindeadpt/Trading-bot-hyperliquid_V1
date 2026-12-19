@@ -417,6 +417,11 @@ details.fold .panel { max-height: none; }
     font-variant-numeric: tabular-nums;
 }
 .lfm-theta b { font-weight: 500; }
+.lfm-bench-grid { display: flex; gap: 6px; flex-wrap: wrap; }
+.lfm-bench {
+    border: 1px solid var(--dim); border-radius: 3px; padding: 1px 5px;
+    font-variant-numeric: tabular-nums;
+}
 .lfm-changes { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
 .lfm-change { border-left: 2px solid var(--dim); padding-left: 6px; }
 .lfm-change .tiny { word-break: break-word; }
