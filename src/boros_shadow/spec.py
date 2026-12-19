@@ -10,7 +10,10 @@ MS_YEAR = 365 * MS_D
 MS_H = 3_600_000
 
 # ─── §1 sources ──────────────────────────────────────────────────────────────
-BOROS_MARKETS = "https://api.boros.finance/open-api/v1/markets"
+# Migrated 2026-12-19 (forward amendment, prereg end): Pendle retired
+# the legacy host api.boros.finance ~2026-12-03 07:05 UTC. Replacement
+# is the documented apis/v1 surface — transport only, rules unchanged.
+BOROS_MARKETS = "https://api-boros.pendle.finance/apis/v1/markets"
 BOROS_PAGE_LIMIT = 100
 SNAPSHOT_UTC_MINUTE = 5          # hourly snapshot window opens at :05 UTC
 SNAPSHOT_WINDOW_END_MIN = 10     # on-schedule window: 5 <= minute < 10 UTC

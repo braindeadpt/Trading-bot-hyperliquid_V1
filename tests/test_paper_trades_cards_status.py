@@ -391,3 +391,58 @@ def test_lf_frontend_hooked_in_template():
     assert "RECOLHA — sem trades" in html
     assert "/api/liquidatefun_status" in html
     assert "renderLiquidateFun" in html
+
+# -- boros: frozen marks during a data gap (2026-12-18) -------------------
+
+def _mk_boros_db(tmp_path: Path, mark_ts: int, open_trade: bool = True,
+                 equity: float = 2018.04) -> None:
+    con = sqlite3.connect(str(tmp_path / "boros_shadow.db"))
+    con.execute("CREATE TABLE boros_trades (id INTEGER PRIMARY KEY,"
+                " state TEXT, asset TEXT, venue_b TEXT, maturity_ms INTEGER,"
+                " structure TEXT, direction TEXT, entry_ms INTEGER,"
+                " fixed_bruto REAL, net_apy REAL, capital_usd REAL,"
+                " costs_usd REAL, prices_json TEXT)")
+    con.execute("CREATE TABLE boros_close (id INTEGER PRIMARY KEY,"
+                " trade_id INTEGER, ts_ms INTEGER, realized_usd REAL,"
+                " realized_apy_cap REAL)")
+    con.execute("CREATE TABLE boros_marks (id INTEGER PRIMARY KEY,"
+                " trade_id INTEGER, ts_ms INTEGER, equity_pooled REAL)")
+    if open_trade:
+        con.execute("INSERT INTO boros_trades (id, state, asset)"
+                    " VALUES (4, 'open', 'HYPE')")
+    con.execute("INSERT INTO boros_marks (trade_id, ts_ms, equity_pooled)"
+                " VALUES (4, ?, ?)", (mark_ts, equity))
+    con.commit()
+    con.close()
+
+
+def test_boros_stale_marks_hide_frozen_unreal(tmp_path, monkeypatch):
+    """The 2026-12-03 API-death gap: a 15-day-old mark is a frozen
+    snapshot, not a valuation. The card must drop the number and say
+    since when nothing is marked."""
+    monkeypatch.setattr(pt, "_RESEARCH", tmp_path)
+    last_mark = _ms(2026, 12, 3)
+    _mk_boros_db(tmp_path, last_mark, open_trade=True)
+    c = pt._boros_card(_ms(2026, 12, 18))
+    assert c["state"] == "error"
+    assert c["open_unreal_usd"] is None
+    assert "sem marcação desde 03/12/2026" in c["state_detail"]
+
+
+def test_boros_fresh_marks_show_unreal_normally(tmp_path, monkeypatch):
+    """After the restart (fresh marks resuming) the normal display comes
+    back on its own — no frozen-gap artifact left behind."""
+    monkeypatch.setattr(pt, "_RESEARCH", tmp_path)
+    now = _ms(2026, 12, 18)
+    _mk_boros_db(tmp_path, now - 30 * 60_000, open_trade=True)
+    c = pt._boros_card(now)
+    assert c["open_unreal_usd"] == pytest.approx(18.04, abs=1e-3)
+    assert "sem marcação" not in (c["state_detail"] or "")
+
+
+def test_boros_stale_marks_no_open_trade_still_notes_gap(tmp_path, monkeypatch):
+    monkeypatch.setattr(pt, "_RESEARCH", tmp_path)
+    last_mark = _ms(2026, 12, 3)
+    _mk_boros_db(tmp_path, last_mark, open_trade=False)
+    c = pt._boros_card(_ms(2026, 12, 18))
+    assert "sem marcação desde 03/12/2026" in c["state_detail"]

@@ -640,12 +640,22 @@ class TestRealFixture:
         assert seen["ct"] == "application/json"
 
     def test_pagination_collects_all_pages(self, monkeypatch) -> None:
+        """Cursor pagination (post-migration apis/v1): the envelope's
+        resumeToken drives the loop — a page without one ends it."""
         import src.boros_shadow.boros_client as bc
-        pages = iter([{"results": [{"x": i} for i in range(100)]},
+        pages = iter([{"results": [{"x": i} for i in range(100)],
+                       "resumeToken": "eyJhIjoxfQ=="},
                       {"results": [{"x": 200}]},
                       {"results": []}])
-        monkeypatch.setattr(bc, "fetch_json", lambda url, **kw: next(pages))
+        seen_urls = []
+
+        def fake_fetch(url, **kw):
+            seen_urls.append(url)
+            return next(pages)
+
+        monkeypatch.setattr(bc, "fetch_json", fake_fetch)
         assert len(fetch_boros_markets()) == 101
+        assert "resumeToken=eyJhIjoxfQ%3D%3D" in seen_urls[1]
 
 
 # ─── Phase 2: marks / funding / liquidation / close / read ────────────────────

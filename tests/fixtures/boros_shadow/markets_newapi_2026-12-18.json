@@ -1,0 +1,490 @@
+{
+ "results": [
+  {
+   "marketId": 128,
+   "address": "0xc8be609770ae2007bfc12fd02b6ae9b230d0ede6",
+   "tokenId": 2,
+   "imData": {
+    "name": "Hyperliquid ETH 25 Dec 2026",
+    "symbol": "HYPERLIQUID-ETH-25DEC2026",
+    "isIsolatedOnly": false,
+    "maturity": 1798156800,
+    "tickStep": 2,
+    "iTickThresh": 770,
+    "marginFloor": 0.08003999738290433
+   },
+   "config": {
+    "maxOpenOrders": 50,
+    "markRateOracle": "0x0000000000000000000000000000000000000000",
+    "fIndexOracle": "0xc9540bd59f76614d9404bd2ac347b2e0095287a0",
+    "hardOICap": "30000000000000000000000",
+    "takerFee": "500000000000000",
+    "otcFee": "500000000000000",
+    "liqSettings": {
+     "base": "100000000000000000",
+     "slope": "2000000000000000000",
+     "feeRate": "500000000000000"
+    },
+    "kIM": "645161290322580645",
+    "kMM": "333333333333333333",
+    "tThresh": 432000,
+    "maxRateDeviationFactorBase1e4": 2500,
+    "closingOrderBoundBase1e4": 1000,
+    "loUpperConstBase1e4": 53,
+    "loUpperSlopeBase1e4": 10667,
+    "loLowerConstBase1e4": -53,
+    "loLowerSlopeBase1e4": 9333,
+    "status": 2,
+    "useImpliedAsMarkRate": true,
+    "softOICap": 14250,
+    "cloLowerThresh": 13950,
+    "cloUpperThresh": 14250
+   },
+   "extConfig": {
+    "ammAddress": "0xd1a6378f6d87334468db9e61883432a6c983aa91",
+    "ammId": 1280,
+    "isPositiveAMM": true,
+    "settleFeeRate": "1000000000000000",
+    "paymentPeriod": 3600,
+    "maxUpdateDelay": 900
+   },
+   "metadata": {
+    "name": "ETHUSDC",
+    "underlyingSymbol": "ETH",
+    "fundingRateSymbol": "hyperliquid-eth",
+    "maxLeverage": 1.55,
+    "maxPerpLeverage": 25,
+    "isUiWhitelisted": true,
+    "isSpreadMarket": false
+   },
+   "data": {
+    "volume24h": 3583.2700974573663,
+    "notionalOI": 10671.39272644553,
+    "markApr": 0.07605133268834578,
+    "lastTradedApr": 0.07605133268834578,
+    "midApr": 0.07605133268834578,
+    "bestBid": 0.07594373562492396,
+    "bestAsk": 0.07615894051174295,
+    "ammImpliedApr": 0.07605133268834578,
+    "floatingApr": 0.1095,
+    "longYieldApr": 0.6039392343876901,
+    "nextSettlementTime": 1797631200,
+    "timeToMaturity": 529200,
+    "assetMarkPrice": 1495.2,
+    "rateSensitivity": 0.00016780821917808218,
+    "settlementsToMaturity": 147,
+    "dailyVolatility": 0.008251739331105767,
+    "dailyVolatilityState": "ready"
+   },
+   "platform": {
+    "name": "Hyperliquid",
+    "platformId": "Hyperliquid"
+   }
+  },
+  {
+   "marketId": 245,
+   "address": "0x6adcebe347b14e72e2383545b82ddcd652c006db",
+   "tokenId": 3,
+   "imData": {
+    "name": "Hyperliquid HYPE 25 Dec 2026",
+    "symbol": "HYPERLIQUID-HYPE-25DEC2026",
+    "isIsolatedOnly": false,
+    "maturity": 1798156800,
+    "tickStep": 2,
+    "iTickThresh": 1134,
+    "marginFloor": 0.12007669998816195
+   },
+   "config": {
+    "maxOpenOrders": 50,
+    "markRateOracle": "0x0000000000000000000000000000000000000000",
+    "fIndexOracle": "0xdd380e60d3a8aee2905b6298f8e58cd23c52318b",
+    "hardOICap": "40000000000000000000000000",
+    "takerFee": "500000000000000",
+    "otcFee": "500000000000000",
+    "liqSettings": {
+     "base": "100000000000000000",
+     "slope": "2000000000000000000",
+     "feeRate": "500000000000000"
+    },
+    "kIM": "909090909090909090",
+    "kMM": "666666666666666666",
+    "tThresh": 432000,
+    "maxRateDeviationFactorBase1e4": 2500,
+    "closingOrderBoundBase1e4": 1000,
+    "loUpperConstBase1e4": 160,
+    "loUpperSlopeBase1e4": 11333,
+    "loLowerConstBase1e4": -160,
+    "loLowerSlopeBase1e4": 8667,
+    "status": 2,
+    "useImpliedAsMarkRate": true,
+    "softOICap": 19000000,
+    "cloLowerThresh": 18600000,
+    "cloUpperThresh": 19000000
+   },
+   "extConfig": {
+    "ammAddress": "0x0000000000000000000000000000000000000000",
+    "ammId": 0,
+    "isPositiveAMM": true,
+    "settleFeeRate": "1000000000000000",
+    "paymentPeriod": 3600,
+    "maxUpdateDelay": 900
+   },
+   "metadata": {
+    "name": "HYPEUSDC",
+    "underlyingSymbol": "HYPE",
+    "fundingRateSymbol": "hyperliquid-hype",
+    "maxLeverage": 1.1,
+    "maxPerpLeverage": 10,
+    "isUiWhitelisted": true,
+    "isSpreadMarket": false
+   },
+   "data": {
+    "volume24h": 54318.59314785185,
+    "notionalOI": 734798.9360500089,
+    "markApr": 0.09023998319017024,
+    "lastTradedApr": 0.09023998319017024,
+    "midApr": 0.08931696523013777,
+    "bestBid": 0.08664821072322798,
+    "bestAsk": 0.09198571973704756,
+    "floatingApr": 0.1095,
+    "longYieldApr": 0.1764373812146854,
+    "nextSettlementTime": 1797631200,
+    "timeToMaturity": 529200,
+    "assetMarkPrice": 65.7493,
+    "rateSensitivity": 0.00016780821917808218,
+    "settlementsToMaturity": 147,
+    "dailyVolatility": 0.0031317465534675087,
+    "dailyVolatilityState": "ready"
+   },
+   "platform": {
+    "name": "Hyperliquid",
+    "platformId": "Hyperliquid"
+   }
+  },
+  {
+   "marketId": 246,
+   "address": "0xc94118b8115d0a1cd39181477b6cf845e92a345f",
+   "tokenId": 3,
+   "imData": {
+    "name": "Bybit HYPEUSDT 25 Dec 2026",
+    "symbol": "BYBIT-HYPEUSDT-25DEC2026",
+    "isIsolatedOnly": false,
+    "maturity": 1798156800,
+    "tickStep": 2,
+    "iTickThresh": 583,
+    "marginFloor": 0.060031412955532215
+   },
+   "config": {
+    "maxOpenOrders": 50,
+    "markRateOracle": "0x0000000000000000000000000000000000000000",
+    "fIndexOracle": "0xeae606a24316c0c963a4308497b5b827ffc68872",
+    "hardOICap": "40000000000000000000000000",
+    "takerFee": "500000000000000",
+    "otcFee": "500000000000000",
+    "liqSettings": {
+     "base": "100000000000000000",
+     "slope": "2000000000000000000",
+     "feeRate": "500000000000000"
+    },
+    "kIM": "909090909090909090",
+    "kMM": "666666666666666666",
+    "tThresh": 864000,
+    "maxRateDeviationFactorBase1e4": 3417,
+    "closingOrderBoundBase1e4": 1000,
+    "loUpperConstBase1e4": 120,
+    "loUpperSlopeBase1e4": 12000,
+    "loLowerConstBase1e4": -120,
+    "loLowerSlopeBase1e4": 8000,
+    "status": 2,
+    "useImpliedAsMarkRate": true,
+    "softOICap": 19000000,
+    "cloLowerThresh": 18600000,
+    "cloUpperThresh": 19000000
+   },
+   "extConfig": {
+    "ammAddress": "0x0000000000000000000000000000000000000000",
+    "ammId": 0,
+    "isPositiveAMM": true,
+    "settleFeeRate": "1000000000000000",
+    "paymentPeriod": 28800,
+    "maxUpdateDelay": 900
+   },
+   "metadata": {
+    "name": "HYPEUSDT",
+    "underlyingSymbol": "HYPE",
+    "fundingRateSymbol": "bybit-hype",
+    "maxLeverage": 1.1,
+    "maxPerpLeverage": 10,
+    "isUiWhitelisted": true,
+    "isSpreadMarket": false
+   },
+   "data": {
+    "volume24h": 16893.015692854264,
+    "notionalOI": 700677.9926177594,
+    "markApr": 0.026545564826171215,
+    "lastTradedApr": 0.026545564826171215,
+    "midApr": 0.028654250368885838,
+    "bestBid": 0.026545564826171215,
+    "bestAsk": 0.030762935911600457,
+    "floatingApr": 0.1095,
+    "longYieldApr": 0.9626891487724275,
+    "nextSettlementTime": 1797638400,
+    "timeToMaturity": 547200,
+    "assetMarkPrice": 65.782,
+    "rateSensitivity": 0.0001735159817351598,
+    "settlementsToMaturity": 19,
+    "dailyVolatility": 0.004043068418925714,
+    "dailyVolatilityState": "ready"
+   },
+   "platform": {
+    "name": "Bybit",
+    "platformId": "Bybit"
+   }
+  },
+  {
+   "marketId": 242,
+   "address": "0x5945016589cd44c63d1d86abde31eaa1baa6dd9e",
+   "tokenId": 2,
+   "imData": {
+    "name": "Hyperliquid ETH - Gate ETHUSDT 25 Dec 2026",
+    "symbol": "HYPERLIQUID-ETH-GATE-ETHUSDT-25DEC2026",
+    "isIsolatedOnly": false,
+    "maturity": 1798156800,
+    "tickStep": 2,
+    "iTickThresh": 770,
+    "marginFloor": 0.08003999738290433
+   },
+   "config": {
+    "maxOpenOrders": 50,
+    "markRateOracle": "0x0000000000000000000000000000000000000000",
+    "fIndexOracle": "0xff08e1ad65f5c6f634eb661c650d85c10fcbbdbc",
+    "hardOICap": "52500000000000000000000",
+    "takerFee": "1000000000000000",
+    "otcFee": "1000000000000000",
+    "liqSettings": {
+     "base": "100000000000000000",
+     "slope": "2000000000000000000",
+     "feeRate": "1000000000000000"
+    },
+    "kIM": "645161290322580645",
+    "kMM": "444444444444444444",
+    "tThresh": 432000,
+    "maxRateDeviationFactorBase1e4": 2500,
+    "closingOrderBoundBase1e4": 1000,
+    "loUpperConstBase1e4": 71,
+    "loUpperSlopeBase1e4": 10889,
+    "loLowerConstBase1e4": -71,
+    "loLowerSlopeBase1e4": 9111,
+    "status": 2,
+    "useImpliedAsMarkRate": true,
+    "softOICap": 24937.5,
+    "cloLowerThresh": 24412.5,
+    "cloUpperThresh": 24937.5
+   },
+   "extConfig": {
+    "ammAddress": "0x0000000000000000000000000000000000000000",
+    "ammId": 0,
+    "isPositiveAMM": true,
+    "settleFeeRate": "2000000000000000",
+    "paymentPeriod": 28800,
+    "maxUpdateDelay": 900
+   },
+   "metadata": {
+    "name": "ETH Spread",
+    "underlyingSymbol": "ETH",
+    "fundingRateSymbol": "spread-eth-hl-gate",
+    "maxLeverage": 1.55,
+    "maxPerpLeverage": 25,
+    "isUiWhitelisted": true,
+    "isSpreadMarket": true
+   },
+   "data": {
+    "volume24h": 2098.4603300618264,
+    "notionalOI": 11166.793784616784,
+    "markApr": 0.03448027674701263,
+    "lastTradedApr": 0.03448027674701263,
+    "midApr": 0.034480281919155406,
+    "bestBid": 0.0343768364774228,
+    "bestAsk": 0.03458372736088802,
+    "floatingApr": 0.037448999999999996,
+    "rawFloatingApr": 0.037448999999999996,
+    "longYieldApr": 0.07551144404985827,
+    "nextSettlementTime": 1797638400,
+    "timeToMaturity": 547200,
+    "assetMarkPrice": 1495.2,
+    "rateSensitivity": 0.0001735159817351598,
+    "settlementsToMaturity": 19,
+    "dailyVolatility": 0.0021914168683346744,
+    "dailyVolatilityState": "ready"
+   },
+   "platform": {
+    "name": "HL-GATE",
+    "platformId": "hyperliquid-gate"
+   }
+  },
+  {
+   "marketId": 2,
+   "address": "0xd490dd635051d609887883d364368b223631653d",
+   "tokenId": 1,
+   "imData": {
+    "name": "Binance BTCUSDT 26 Sep 2025",
+    "symbol": "BINANCE-BTCUSDT-26SEP2025",
+    "isIsolatedOnly": false,
+    "maturity": 1758844800,
+    "tickStep": 2,
+    "iTickThresh": 583,
+    "marginFloor": 0.060031412955532215
+   },
+   "config": {
+    "maxOpenOrders": 100,
+    "markRateOracle": "0x0000000000000000000000000000000000000000",
+    "fIndexOracle": "0x3011dfd5736aeb5629d5db178a61b0094e2144b9",
+    "hardOICap": "686000000000000000000",
+    "takerFee": "500000000000000",
+    "otcFee": "500000000000000",
+    "liqSettings": {
+     "base": "150000000000000000",
+     "slope": "700000000000000000",
+     "feeRate": "500000000000000"
+    },
+    "kIM": "312500000000000000",
+    "kMM": "222222222222222222",
+    "tThresh": 864000,
+    "maxRateDeviationFactorBase1e4": 1500,
+    "closingOrderBoundBase1e4": 1000,
+    "loUpperConstBase1e4": 31,
+    "loUpperSlopeBase1e4": 10520,
+    "loLowerConstBase1e4": -31,
+    "loLowerSlopeBase1e4": 9480,
+    "status": 2,
+    "useImpliedAsMarkRate": true,
+    "softOICap": 325.85,
+    "cloLowerThresh": 318.99,
+    "cloUpperThresh": 325.85
+   },
+   "extConfig": {
+    "ammAddress": "0xb57c34fbcb272510303675397055942b019ee45a",
+    "ammId": 20,
+    "isPositiveAMM": true,
+    "settleFeeRate": "2000000000000000",
+    "paymentPeriod": 28800,
+    "maxUpdateDelay": 600
+   },
+   "metadata": {
+    "name": "BTCUSDT",
+    "underlyingSymbol": "BTC",
+    "fundingRateSymbol": "BTCUSDT",
+    "maxLeverage": 3.2,
+    "maxPerpLeverage": 25,
+    "isUiWhitelisted": true,
+    "isSpreadMarket": false
+   },
+   "data": {
+    "volume24h": 149.4396710605615,
+    "notionalOI": 91.90821092200989,
+    "markApr": 0.04511535377879766,
+    "lastTradedApr": 0.046074515933894486,
+    "midApr": 0.04628822776018142,
+    "floatingApr": 0.034415850000000005,
+    "longYieldApr": 0,
+    "nextSettlementTime": 1758844800,
+    "timeToMaturity": 0,
+    "assetMarkPrice": 0,
+    "rateSensitivity": 0,
+    "settlementsToMaturity": 0,
+    "dailyVolatility": null,
+    "dailyVolatilityState": "new"
+   },
+   "platform": {
+    "name": "Binance",
+    "platformId": "Binance"
+   }
+  },
+  {
+   "marketId": 35,
+   "address": "0x5135b6d0fa21953e0a5028db1c64ec0bea416df1",
+   "tokenId": 3,
+   "imData": {
+    "name": "Binance HYPEUSDT 30 Jan 2026",
+    "symbol": "BINANCE-HYPEUSDT-30JAN2026",
+    "isIsolatedOnly": false,
+    "maturity": 1769731200,
+    "tickStep": 2,
+    "iTickThresh": 954,
+    "marginFloor": 0.10009618300752196
+   },
+   "config": {
+    "maxOpenOrders": 100,
+    "markRateOracle": "0x0000000000000000000000000000000000000000",
+    "fIndexOracle": "0xe86fb253e0aba1c19f986b31b850e24fe0a5b15b",
+    "hardOICap": "60000000000000000000000000",
+    "takerFee": "500000000000000",
+    "otcFee": "500000000000000",
+    "liqSettings": {
+     "base": "500000000000000000",
+     "slope": "0",
+     "feeRate": "500000000000000"
+    },
+    "kIM": "909090909090909090",
+    "kMM": "666666666666666666",
+    "tThresh": 604800,
+    "maxRateDeviationFactorBase1e4": 1000,
+    "closingOrderBoundBase1e4": 600,
+    "loUpperConstBase1e4": 25,
+    "loUpperSlopeBase1e4": 10250,
+    "loLowerConstBase1e4": -25,
+    "loLowerSlopeBase1e4": 9750,
+    "status": 1,
+    "useImpliedAsMarkRate": true,
+    "softOICap": 28500000,
+    "cloLowerThresh": 27900000,
+    "cloUpperThresh": 28500000
+   },
+   "extConfig": {
+    "ammAddress": "0x193148c98a89c301d243210e5b2e31a8cd92197c",
+    "ammId": 350,
+    "isPositiveAMM": true,
+    "settleFeeRate": "1000000000000000",
+    "paymentPeriod": 14400,
+    "maxUpdateDelay": 900
+   },
+   "metadata": {
+    "name": "HYPEUSDT",
+    "underlyingSymbol": "HYPE",
+    "fundingRateSymbol": "HYPEUSDT",
+    "maxLeverage": 1.1,
+    "maxPerpLeverage": 1,
+    "isUiWhitelisted": true,
+    "isSpreadMarket": false
+   },
+   "data": {
+    "volume24h": 14549425.43288819,
+    "notionalOI": 19444475.83661397,
+    "markApr": 0.03727707755687147,
+    "lastTradedApr": 0.03727707755687147,
+    "midApr": 0.03577539741239118,
+    "bestBid": 0.03416998696696251,
+    "bestAsk": 0.03738080785781985,
+    "ammImpliedApr": 0,
+    "floatingApr": -0.054312,
+    "longYieldApr": 0,
+    "nextSettlementTime": 1769731200,
+    "timeToMaturity": 0,
+    "assetMarkPrice": 30.84123674,
+    "rateSensitivity": 0,
+    "settlementsToMaturity": 0,
+    "dailyVolatility": null,
+    "dailyVolatilityState": "new"
+   },
+   "platform": {
+    "name": "Binance",
+    "platformId": "Binance"
+   }
+  }
+ ],
+ "resumeToken": "eyJsYXN0TWFya2V0SWQiOjR9",
+ "syncStatus": {
+  "blockNumber": 534577875,
+  "timestamp": 1797627821
+ }
+}
