@@ -103,6 +103,10 @@ class MarinResponse:
     usage: Dict[str, Any] = field(default_factory=dict)
     reasoning: Optional[str] = None
     raw: Dict[str, Any] = field(default_factory=dict)
+    # M5 tool-calling: OpenAI-shape tool_calls of the assistant message,
+    # each {"id", "type": "function", "function": {"name", "arguments"}}.
+    # Empty when the answer is plain content.
+    tool_calls: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class MarinClient:
@@ -135,12 +139,13 @@ class MarinClient:
 
     def chat_completion(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         *,
         model: str = DEFAULT_MODEL,
         temperature: float = 0.0,
         max_tokens: int = 8000,
         response_format: Optional[Dict[str, Any]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
         extra_body: Optional[Dict[str, Any]] = None,
     ) -> MarinResponse:
         """POST /chat/completions once (with retries on transient failures).
@@ -148,6 +153,9 @@ class MarinClient:
         The defaults are the prereg's fixed M4 parameters (§7.7). Callers
         that pass ``response_format`` get the raw text back — schema
         validation of the content belongs to the M4/M5 decision layer.
+        ``tools`` is the OpenAI tool-calling schema list (M5 research loop);
+        the endpoint replies with assistant ``tool_calls`` the caller then
+        executes and feeds back as ``role: tool`` messages.
         """
         if not self._key:
             raise MarinKeyMissing(
@@ -161,6 +169,8 @@ class MarinClient:
         }
         if response_format is not None:
             payload["response_format"] = response_format
+        if tools is not None:
+            payload["tools"] = tools
         if extra_body:
             payload.update(extra_body)
         url = f"{self._base_url}/chat/completions"
@@ -225,11 +235,17 @@ class MarinClient:
                 "Marin payload lacks choices[] — not a chat-completions shape")
         message = choices[0].get("message") or {}
         content = message.get("content")
+        tool_calls = message.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            tool_calls = []
         if not isinstance(content, str):
-            raise MarinResponseError(
-                "Marin assistant message has no string content (possible "
-                "reasoning-exhaustion — the prereg warns a low max_tokens "
-                "can be consumed entirely by thinking)")
+            if tool_calls:
+                content = ""  # tool-calling turn: the answer IS the calls
+            else:
+                raise MarinResponseError(
+                    "Marin assistant message has no string content (possible "
+                    "reasoning-exhaustion — the prereg warns a low max_tokens "
+                    "can be consumed entirely by thinking)")
         reasoning = message.get("reasoning_content") or message.get("reasoning")
         return MarinResponse(
             model=str(payload.get("model") or ""),
@@ -238,6 +254,7 @@ class MarinClient:
             usage=payload.get("usage") or {},
             reasoning=reasoning if isinstance(reasoning, str) else None,
             raw=payload,
+            tool_calls=[tc for tc in tool_calls if isinstance(tc, dict)],
         )
 
 

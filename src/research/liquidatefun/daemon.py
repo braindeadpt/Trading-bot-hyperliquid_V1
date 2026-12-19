@@ -49,6 +49,7 @@ from .models import (
     decide_m1,
     decide_m2,
     decide_m3,
+    entries_open,
     experiment_started,
     load_thetas,
     theta_for,
@@ -415,7 +416,8 @@ class PaperDaemon:
     def evaluate_entry(self, model: str, coin: str, t_ms: int,
                        thetas, dry: bool,
                        agent_cycle_ts_ms: Optional[int] = None,
-                       m4_entries_enabled: bool = True) -> None:
+                       m4_entries_enabled: bool = True,
+                       entries_allowed: bool = True) -> None:
         """One model+coin decision cycle — EVERY outcome is a lf_decisions row."""
         led = self.ledger
         # M3 evaluates once per hour at the :05 cycle only (see module docstring)
@@ -490,6 +492,13 @@ class PaperDaemon:
                                 theta=theta, dry=True, cause="dry_gate", detail=detail,
                                 agent_version=agent_version)
             return
+        if not entries_allowed:
+            # window_end passed — the direction is recorded for the trail but
+            # no position opens; exits keep scanning in run_cycle regardless
+            led.record_decision(t_ms, model, coin, direction, signal=signal,
+                                theta=theta, dry=False, cause="window_end",
+                                detail=detail, agent_version=agent_version)
+            return
         pos_id = led.open_position(model, coin, direction, t_ms, mid,
                                     agent_version=agent_version)
         if pos_id is None:
@@ -550,6 +559,9 @@ class PaperDaemon:
         summary: Dict[str, Any] = {"ts_ms": t, "models": {}}
         started = experiment_started(self.start_path)
         dry = not started
+        # owner directive 2026-12-19 — after window_end no NEW positions
+        # open; the book keeps closing by the normal SL/TP/hold rules
+        open_for_entries = entries_open(self.start_path, t)
         thetas = load_thetas(self.thetas_path)
         expired = self.key_expired(t)
         led = self.ledger
@@ -634,7 +646,8 @@ class PaperDaemon:
                 for coin in self.coins:
                     self.evaluate_entry(model, coin, t, thetas, dry,
                                         agent_cycle_ts_ms=agent_cycle_ts_ms,
-                                        m4_entries_enabled=m4_entries_enabled)
+                                        m4_entries_enabled=m4_entries_enabled,
+                                        entries_allowed=open_for_entries)
 
             msum["state_out"] = led.get_state(model)["state"]
             msum["nav"] = round(nav, 4)

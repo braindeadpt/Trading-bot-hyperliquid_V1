@@ -115,7 +115,7 @@ def insert_trade(con, model: str, symbol: str = "BTC", side: str = "long",
 def write_start_gate(path: Path) -> None:
     path.write_text(json.dumps({
         "start_date": "2026-12-18", "amendment_commit": "abc",
-        "annual_plan_active": True}), encoding="utf-8")
+        "window_end": "2027-02-07T00:00:00Z"}), encoding="utf-8")
 
 
 def write_thetas(path: Path) -> None:

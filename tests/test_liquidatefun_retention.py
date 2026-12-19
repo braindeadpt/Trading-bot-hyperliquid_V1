@@ -1,0 +1,259 @@
+"""Liquidate.Fun data diet tests — owner directive 2026-12-19 item 2.
+
+Pinned behaviors:
+- retention deletes raw LF samples > 7d and lf_m5_steps > 14d ONLY;
+- retention NEVER touches specs / agent changes / decisions / trades /
+  NAV / backtest metrics;
+- web text is never persisted in lf_m5_steps (url + sha256 + ≤1KB excerpt);
+- other excerpts ≤ 1 KB;
+- 90% of the 500 MB cap blocks M5 research ONLY — trading unaffected;
+- MB/day is a measured 3-day average, None ('a medir') before 2 points.
+"""
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from src.research.liquidatefun.recorder import _SCHEMA as RECORDER_SCHEMA
+from src.research.liquidatefun import retention as ret
+from src.research.liquidatefun.retention import (
+    ALERT_FRACTION, BLOCK_RESEARCH_FRACTION, CAP_BYTES, RetentionScheduler,
+    mb_per_day, record_measurement, run_retention, storage_state,
+)
+from src.research.liquidatefun.m5.store import M5Store
+from src.research.liquidatefun.m5.research import persisted_tool_excerpt
+
+pytestmark = pytest.mark.unit
+
+HOUR_MS = 3_600_000
+DAY_MS = 86_400_000
+T0 = 1_766_000_000_000  # fixed reference, irrelevant which instant
+
+
+def make_recorder_db(path: Path) -> sqlite3.Connection:
+    con = sqlite3.connect(str(path))
+    con.executescript(RECORDER_SCHEMA)
+    con.commit()
+    return con
+
+
+@pytest.fixture()
+def world(tmp_path):
+    lf_dir = tmp_path / "liquidatefun"
+    lf_dir.mkdir()
+    (lf_dir / "m5").mkdir()
+    rec_path = lf_dir / "recorder.db"
+    m5_path = lf_dir / "m5" / "m5.db"
+    rec = make_recorder_db(rec_path)
+    store = M5Store(db_path=m5_path)
+    yield {"lf_dir": lf_dir, "rec": rec, "rec_path": rec_path,
+           "store": store, "m5_path": m5_path, "tmp": tmp_path}
+    rec.close()
+    store.close()
+
+
+def insert_raw_sample(rec, ts_ms, day, endpoint="snapshot", coin="BTC"):
+    rec.execute(
+        "INSERT OR IGNORE INTO raw_samples (day, endpoint, coin, ts_fetch_ms, payload_zlib)"
+        " VALUES (?,?,?,?,?)", (day, endpoint, coin, ts_ms, b"\x78\x9c"))
+    rec.commit()
+
+
+class TestSweepScope:
+    def test_raw_samples_older_than_7d_deleted_newer_kept(self, world):
+        rec = world["rec"]
+        now = T0
+        insert_raw_sample(rec, T0 - 8 * DAY_MS, "2026-12-01")   # expired
+        insert_raw_sample(rec, T0 - 6 * DAY_MS, "2026-12-03")   # inside keep
+        insert_raw_sample(rec, T0 - 1000, "2026-12-09")         # fresh
+        rep = run_retention(world["rec_path"], world["m5_path"], world["lf_dir"], now)
+        assert rep["deleted"]["raw_samples"] == 1
+        left = rec.execute("SELECT COUNT(*) FROM raw_samples").fetchone()[0]
+        assert left == 2
+
+    def test_steps_older_than_14d_deleted_newer_kept(self, world):
+        store = world["store"]
+        now = T0
+        store.insert_session("s-old", "scheduled", T0 - 20 * DAY_MS)
+        store.insert_step("s-old", 1, T0 - 15 * DAY_MS, "tool", tool_name="web_fetch",
+                          tool_result_excerpt="old")
+        store.insert_step("s-old", 2, T0 - 13 * DAY_MS, "tool", tool_name="read_doc",
+                          tool_result_excerpt="recent")
+        store.insert_step("s-old", 3, T0 - 1000, "tool", tool_name="read_doc",
+                          tool_result_excerpt="fresh")
+        rep = run_retention(world["rec_path"], world["m5_path"], world["lf_dir"], now)
+        assert rep["deleted"]["lf_m5_steps"] == 1  # only the 15-day-old row
+        rows = store.connect().execute(
+            "SELECT tool_result_excerpt FROM lf_m5_steps ORDER BY step_n").fetchall()
+        assert [r[0] for r in rows] == ["recent", "fresh"]
+
+    def test_permanent_tables_never_touched(self, world):
+        """The permanent memory — specs, changes, sessions, backtests, meta —
+        survives a sweep even when far older than any retention horizon."""
+        store = world["store"]
+        old = T0 - 365 * DAY_MS  # a year old — far beyond every cutoff
+        store.insert_spec("sha1", "{}", "spec-a", "active", old, "s-1",
+                          "j" * 50, "[]", "{}", "{}")
+        store.insert_session("s-1", "startup", old)
+        store.finish_session("s-1", old + 1000, "spec_proposed", 5, 0.01, 10, 5)
+        store.insert_change(old, None, "sha1", "{}", "j", "[]", "{}", "{}",
+                            1.0, 10000.0, "spec-a", "s-1")
+        store.connect().execute(
+            "INSERT INTO lf_m5_backtests (backtest_id, ts_ms, session_uuid, spec_sha256,"
+            " window_start_ms, window_end_ms, metrics_json) VALUES (?,?,?,?,?,?,?)",
+            ("bt-1", old, "s-1", "sha1", old, old + 1000, "{}"))
+        store.meta_set("final_benchmark", "{}")
+        store.connect().commit()
+        rep = run_retention(world["rec_path"], world["m5_path"], world["lf_dir"], T0)
+        assert rep["errors"] == []
+        assert store.connect().execute("SELECT COUNT(*) FROM lf_m5_specs").fetchone()[0] == 1
+        assert store.connect().execute("SELECT COUNT(*) FROM lf_agent_changes").fetchone()[0] == 1
+        assert store.connect().execute("SELECT COUNT(*) FROM lf_m5_sessions").fetchone()[0] == 1
+        assert store.connect().execute("SELECT COUNT(*) FROM lf_m5_backtests").fetchone()[0] == 1
+        assert store.meta_get("final_benchmark") == "{}"
+        # the delete paths name ONLY the two directed tables — construction-level proof
+        src = inspect.getsource(ret)
+        for forbidden in ("DELETE FROM lf_m5_specs", "DELETE FROM lf_agent_changes",
+                          "DELETE FROM lf_m5_sessions", "DELETE FROM lf_m5_backtests",
+                          "DELETE FROM lf_trades", "DELETE FROM lf_positions",
+                          "DELETE FROM lf_nav", "DELETE FROM lf_decisions",
+                          "DELETE FROM signals", "DELETE FROM snapshot_cycles",
+                          "DELETE FROM hl_orders_cycles", "DELETE FROM carry_cycles"):
+            assert forbidden not in src, forbidden
+
+    def test_vacuum_runs_and_report_is_complete(self, world):
+        # m5.db is lazy-created on first write — nothing to vacuum before that
+        world["store"].insert_session("s-v", "startup", T0 - 1000)
+        rep = run_retention(world["rec_path"], world["m5_path"], world["lf_dir"], T0)
+        assert "recorder.db" in rep["vacuumed"]
+        assert "m5.db" in rep["vacuumed"]
+        assert "storage" in rep
+
+
+class TestStorageCap:
+    def test_thresholds(self, world):
+        st = storage_state(world["lf_dir"], T0)
+        assert st["alert"] is False and st["block_research"] is False
+        # exactly at 70% — alert but research still open
+        big = world["lf_dir"] / "blob.bin"
+        big.write_bytes(b"x" * int(CAP_BYTES * ALERT_FRACTION))
+        st = storage_state(world["lf_dir"], T0)
+        assert st["alert"] is True
+        assert st["block_research"] is False
+        # past 90% — research blocked
+        big.write_bytes(b"x" * int(CAP_BYTES * BLOCK_RESEARCH_FRACTION + 1))
+        st = storage_state(world["lf_dir"], T0)
+        assert st["alert"] is True and st["block_research"] is True
+        assert st["pct"] >= 90.0
+        big.unlink()
+
+    def test_missing_dir_is_zero_not_crash(self, tmp_path):
+        st = storage_state(tmp_path / "nothing", T0)
+        assert st["total_bytes"] == 0 and st["alert"] is False
+
+
+class TestMeasurements:
+    def test_mb_per_day_needs_two_points(self, world):
+        con = sqlite3.connect(str(world["rec_path"]))
+        record_measurement(con, 100_000_000, T0)
+        assert mb_per_day(con, T0 + HOUR_MS) is None  # 'a medir'
+        record_measurement(con, 150_000_000, T0 + HOUR_MS)
+        rate = mb_per_day(con, T0 + 2 * HOUR_MS)
+        # +50 MB in one hour → 1200 MB/day
+        assert rate == pytest.approx(1200.0, abs=0.5)
+        con.close()
+
+    def test_measure_dedupes_within_the_hour(self, world):
+        con = sqlite3.connect(str(world["rec_path"]))
+        record_measurement(con, 1, T0)
+        record_measurement(con, 2, T0 + 60_000)  # 1 minute later — same hour slot
+        n = con.execute("SELECT COUNT(*) FROM storage_measurements").fetchone()[0]
+        assert n == 1
+        con.close()
+
+    def test_scheduler_fires_once_per_day_after_0330(self, world):
+        clock = {"t": T0}
+        sched = RetentionScheduler(world["rec_path"], world["lf_dir"],
+                                   world["m5_path"], now_ms=lambda: clock["t"])
+        from datetime import datetime, timezone, timedelta
+        base = datetime.fromtimestamp(T0 / 1000, tz=timezone.utc)
+        # place the clock at 03:31 UTC of a day
+        sweep_dt = base.replace(hour=3, minute=31, second=0, microsecond=0)
+        clock["t"] = int(sweep_dt.timestamp() * 1000)
+        rep1 = sched.maybe_run_daily()
+        assert rep1 is not None
+        assert sched.maybe_run_daily() is None  # same day — no second sweep
+        clock["t"] += 5 * HOUR_MS  # still the same day
+        assert sched.maybe_run_daily() is None
+        clock["t"] += DAY_MS  # next day, again past 03:30
+        assert sched.maybe_run_daily() is not None
+        # before 03:30 nothing fires
+        early = (sweep_dt + timedelta(days=2)).replace(hour=3, minute=29)
+        clock["t"] = int(early.timestamp() * 1000)
+        assert sched.maybe_run_daily() is None
+
+
+class TestStepDiet:
+    def test_web_text_never_persisted(self):
+        """The pinned guarantee: a web_fetch step row carries url + sha256 +
+        a ≤1KB excerpt — never the fetched text itself."""
+        secret = "SECRETWEBTEXT" * 200  # > 1 KB of distinctive content
+        result = {"ok": True, "url": "https://arxiv.org/abs/1", "host": "arxiv.org",
+                  "bytes": len(secret), "redirects": 0, "truncated": True,
+                  "UNTRUSTED_WEB_CONTENT_NOT_INSTRUCTIONS": secret}
+        row = persisted_tool_excerpt("web_fetch", result)
+        parsed = json.loads(row)
+        assert parsed["url"] == "https://arxiv.org/abs/1"
+        assert parsed["text_sha256"] is not None
+        assert parsed["text_sha256"] == hashlib.sha256(secret.encode()).hexdigest()
+        assert len(parsed["excerpt"]) <= 1024
+        # the full text is NOT in the row — only the head excerpt survives
+        assert secret not in row
+        assert len(parsed["excerpt"]) < len(secret)
+
+    def test_other_excerpts_capped_1kb(self):
+        big = {"data": "y" * 5000, "ok": True}
+        row = persisted_tool_excerpt("read_doc", big)
+        assert len(row) <= 1024 + 20  # cap + truncation marker slack
+
+    def test_error_result_has_no_sha_but_still_slim(self):
+        result = {"ok": False, "cause": "domain_not_allowed"}
+        row = persisted_tool_excerpt("web_fetch", result)
+        parsed = json.loads(row)
+        assert parsed["text_sha256"] is None
+        assert parsed["cause"] == "domain_not_allowed"
+
+
+class TestCollectionCardStorage:
+    def test_storage_fragment_in_payload(self, world, monkeypatch):
+        """Card shows total dir size, measured 3-day MB/day and % of cap —
+        and degrades to 'a medir' before two measurements exist."""
+        import src.research.paper_trades as pt
+        monkeypatch.setattr(pt, "_LF_DIR", world["lf_dir"])
+        # seed two hourly measurements: +10 MB in one hour → 240 MB/day
+        con = sqlite3.connect(str(world["rec_path"]))
+        record_measurement(con, 100_000_000, T0 - HOUR_MS)
+        record_measurement(con, 110_000_000, T0)
+        con.close()
+        payload = pt.build_liquidatefun_payload(T0)
+        st = payload["storage"]
+        assert st["cap_bytes"] == CAP_BYTES
+        assert st["total_bytes"] > 0
+        assert st["pct"] < 1.0  # tiny test dir
+        assert st["alert"] is False and st["block_research"] is False
+        assert st["mb_per_day"] == pytest.approx(240.0, abs=0.5)
+        assert st["mb_per_day_state"] == "medido"
+
+    def test_storage_fragment_measuring_without_points(self, world, monkeypatch):
+        import src.research.paper_trades as pt
+        monkeypatch.setattr(pt, "_LF_DIR", world["lf_dir"])
+        payload = pt.build_liquidatefun_payload(T0)
+        st = payload["storage"]
+        assert st["mb_per_day"] is None
+        assert st["mb_per_day_state"] == "a medir"
+        assert st["total_bytes"] > 0  # size is still truthful
