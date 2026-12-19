@@ -396,3 +396,28 @@ details.fold .panel { max-height: none; }
 .lf-coin .sc-row { font-size: 10px; gap: 6px; }
 .lf-coin-head { margin-bottom: 2px; }
 .lf-spark { display: inline-flex; align-items: center; margin-left: auto; }
+
+/* Liquidate.Fun · modelos — Phase 4 paper experiment rows */
+#lfm-panel .panel-body { display: flex; flex-direction: column; gap: 6px; }
+.lfm-error { display: flex; gap: 8px; align-items: center; font-size: 11px; }
+.lfm-row {
+    border: 1px solid var(--dim); border-radius: 5px; padding: 6px 8px;
+    display: flex; flex-direction: column; gap: 4px; cursor: pointer;
+}
+.lfm-row:hover { border-color: var(--accent); }
+.lfm-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.lfm-head .tiny.dim { margin-left: auto; }
+.lfm-grid { display: grid; grid-template-columns: 240px 1fr; gap: 8px; align-items: center; }
+.lfm-spark { min-width: 0; }
+.lfm-metrics { display: grid; grid-template-columns: repeat(2, minmax(180px, 1fr)); gap: 1px 14px; }
+.lfm-sub { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; font-size: 10px; }
+.lfm-sub > .dim { min-width: 58px; }
+.lfm-theta, .lfm-cause, .lfm-pos {
+    border: 1px solid var(--dim); border-radius: 3px; padding: 1px 4px;
+    font-variant-numeric: tabular-nums;
+}
+.lfm-theta b { font-weight: 500; }
+@media (max-width: 900px) {
+    .lfm-grid { grid-template-columns: 1fr; }
+    .lfm-metrics { grid-template-columns: 1fr; }
+}

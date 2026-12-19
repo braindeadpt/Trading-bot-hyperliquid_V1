@@ -360,7 +360,8 @@ def test_lf_running_card_full_shape(tmp_path, monkeypatch):
     assert len(p["signals"]["BTC"]["series"]["s2"]) == 1
     assert p["access_until"] == "2027-01-09"
     assert p["key_warn"] is False
-    assert p["est_mb_per_day"] is not None
+    assert p["est_mb_per_day"] is None
+    assert p["est_mb_per_day_state"] == "a medir"
 
 
 def test_lf_stalled_collection_is_error(tmp_path, monkeypatch):
