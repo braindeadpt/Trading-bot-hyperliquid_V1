@@ -42,7 +42,7 @@ from ..paper import PaperLedger
 from .features import FEATURE_NAMES
 from .spec import OPERATORS, SPEC_VERSION
 from .store import M5Store
-from .tools import M5Tools, TOOL_NAMES
+from .tools import DOC_PATHS, M5Tools, TOOL_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -536,12 +536,47 @@ class ResearchLoop:
             return {"outcome": "error", "cause": f"crash_{type(exc).__name__}"}
 
     def startup_done(self) -> bool:
-        row = self.store.connect().execute(
-            "SELECT COUNT(*) n FROM lf_m5_sessions WHERE kind='startup'").fetchone()
-        return bool(row and int(row["n"]) > 0)
+        """A startup session only counts when its mandatory reading actually
+        SUCCEEDED — derived from the immutable steps audit trail, so sessions
+        that ran against a broken environment (docs missing from the image,
+        Marin down) never poison the one-shot startup. Production incident
+        2026-12-19: the image lacked docs//notes/AGENTS.md, every read_doc
+        failed doc_missing, the session burned 30 steps and still counted as
+        'done' under the old COUNT(*) rule."""
+        rows = self.store.connect().execute(
+            "SELECT session_uuid FROM lf_m5_sessions WHERE kind='startup'").fetchall()
+        return any(self._reading_completed(str(r["session_uuid"])) for r in rows)
+
+    def _reading_completed(self, session_uuid: str) -> bool:
+        rows = self.store.connect().execute(
+            "SELECT tool_name, tool_args_json, tool_result_excerpt FROM lf_m5_steps"
+            " WHERE session_uuid=? AND kind='tool'", (session_uuid,)).fetchall()
+        done: set = set()
+        for r in rows:
+            excerpt = str(r["tool_result_excerpt"] or "")
+            if not excerpt.lstrip().startswith('{"ok": true'):
+                continue
+            try:
+                args = json.loads(r["tool_args_json"] or "{}")
+            except Exception:  # noqa: BLE001 — malformed audit rows carry no weight
+                args = {}
+            if r["tool_name"] == "read_doc" and args.get("name") in STARTUP_READING_DOCS:
+                done.add(f"doc:{args['name']}")
+            if r["tool_name"] == "web_fetch" and isinstance(args.get("url"), str):
+                if "pitfalls" in args["url"]:
+                    done.add("web:pitfalls")
+                if "checklist" in args["url"]:
+                    done.add("web:checklist")
+        need = {f"doc:{d}" for d in STARTUP_READING_DOCS} | {"web:pitfalls", "web:checklist"}
+        return need <= done
 
     def run_forever(self, stop_flag: Optional[Callable[[], bool]] = None) -> None:
         logger.info("M5 research loop starting — interval %sh", self.interval_h)
+        missing_docs = [name for name, path in DOC_PATHS.items() if not path.exists()]
+        if missing_docs:
+            logger.error("M5 mandatory-reading docs MISSING from this image: %s —"
+                         " startup sessions cannot complete until the image includes them",
+                         sorted(missing_docs))
         if not self.startup_done():
             self.run_one("startup")
         next_ms = self._now_ms() + int(self.interval_h * 3_600_000)
