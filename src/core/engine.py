@@ -947,6 +947,46 @@ class TradingEngine:
             # only worth a debug line.
             logger.debug("jev_verdicts beat skipped: %s", exc)
 
+    def evaluate_service_freshness(self) -> None:
+        """Page the notifier when a research daemon stops writing DATA.
+
+        Structural gap closed after the Boros incident (2026-12-03 →
+        detected 2026-12-18): shadow daemons run in separate processes and
+        write their own SQLite ledgers, invisible to the DataBus-oriented
+        FeedSilenceMonitor. The monitor probes each ledger's freshest data
+        write (never the loop heartbeat); alerting is fire-once per
+        episode with a 6h repeat cadence and a recovery page — see
+        src/research/service_freshness.py. Best-effort: a probe failure
+        must never disturb the trading loop.
+        """
+        try:
+            monitor = getattr(self, "_service_freshness_monitor", None)
+            if monitor is None:
+                from src.research.service_freshness import (
+                    ServiceFreshnessMonitor)
+
+                db_path = Path(str(self._config.get(
+                    "database.path", "data/live/bot.db")))
+                monitor = ServiceFreshnessMonitor(
+                    db_path.parent / "service_freshness_state.json")
+                self._service_freshness_monitor = monitor
+            for alert in monitor.evaluate():
+                log = (logger.error if alert.level == "error"
+                       else logger.warning)
+                log("%s", alert.message)
+                self._notify(
+                    lambda m=alert.message, lv=alert.level:
+                        self._notifier.send_alert(m, lv)
+                )
+        except Exception as exc:  # noqa: BLE001
+            # the watchdog must never fail in silence — but a persistent
+            # probe failure must not spam either: warn at most 1x/hour
+            now = time.time()
+            if now - getattr(self, "_sf_warn_ts", 0.0) >= 3600.0:
+                self._sf_warn_ts = now
+                logger.warning(
+                    "service freshness evaluation failed: %s", exc)
+
     def _notify(self, coro_factory: Callable[[], "asyncio.Future[Any]"]) -> None:
         """Schedule a notifier coroutine fire-and-forget.
 

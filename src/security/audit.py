@@ -218,6 +218,12 @@ _ALLOWED_DOMAINS: Tuple[str, ...] = (
     # declared public market-data endpoints (docs/ops/PREREGISTER_BOROS_SPREAD.md
     # Phase-1.1/1.2). Public read-only GETs, no keys.
     "api.boros.finance",
+    # api-boros.pendle.finance — Pendle's replacement Boros API host.
+    # The legacy host above was retired by Pendle ~2026-12-03; migration
+    # ratified by the forward amendment of 2026-12-19 at the end of
+    # docs/ops/PREREGISTER_BOROS_SPREAD.md. Same public read-only GETs,
+    # no keys.
+    "api-boros.pendle.finance",
     "api.gateio.ws",
     "api-futures.kucoin.com",
     "mainnet.zklighter.elliot.ai",

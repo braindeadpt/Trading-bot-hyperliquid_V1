@@ -599,6 +599,18 @@ def _boros_card(now_ms: int) -> Dict[str, Any]:
         card["state"], card["state_detail"] = _age_state(
             series[-1][0] if series else agg["last_ts"],
             card["n_open"] > 0, now_ms, _STALE_BOROS)
+        # 2026-12-18 (Boros API death gap): a stale mark is a frozen
+        # snapshot, not a valuation — showing +18.04 fifteen days after
+        # the last mark reads as live PnL. While marks are past the
+        # freshness window the card drops the number entirely and says
+        # since when nothing is marked; normal display resumes on its
+        # own once fresh marks land (the staleness condition clears).
+        if series and now_ms - series[-1][0] > _STALE_BOROS:
+            if open_ids:
+                card["open_unreal_usd"] = None
+            card["state_detail"] = (
+                f"{card['state_detail']} · sem marcação desde "
+                f"{_fmt_day(series[-1][0])}")
         return card
     except Exception:  # noqa: BLE001
         return card
