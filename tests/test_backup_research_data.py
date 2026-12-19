@@ -193,10 +193,17 @@ def test_prune_keeps_failed_and_newest(tmp_path: Path) -> None:
     a1 = _run("2025-12-31T000000Z_annual", "annual", True)
     a2 = _run("2026-12-31T000000Z_annual", "annual", True)
 
-    actions = br.prune_retention(runs, monthly_keep=3, annual_keep=1)
+    # failed run at 2026-03-15 must be inside the 2-day grace -> pin now
+    # at 2026-03-16 so the keep-count assertions are about successful runs.
+    actions = br.prune_retention(
+        runs,
+        monthly_keep=3,
+        annual_keep=1,
+        now=datetime(2026, 3, 16, tzinfo=timezone.utc),
+    )
     assert m1.exists() is False  # pruned (oldest monthly beyond keep=3)
     assert m2.exists() and m3.exists() and m4.exists()
-    assert failed.exists()  # failed never pruned
+    assert failed.exists()  # failed within grace is kept
     assert a1.exists() is False
     assert a2.exists()
     assert any(a.startswith("pruned:") for a in actions)
@@ -399,36 +406,36 @@ def test_run_backup_only_research_skips_live(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_prune_never_deletes_run_without_manifest(tmp_path: Path) -> None:
-    """A run dir with NO manifest.json is unknown state — a possibly-good
-    copy that was never verified. It must never be pruned automatically."""
+def test_prune_manifestless_run_respects_grace(tmp_path: Path) -> None:
+    """A manifestless run dir is interrupted-work garbage (the 2026-12-10
+    reboot-decapitated copies). Inside the 2-day grace it is kept for
+    investigation; beyond it, it is pruned like any other failed run."""
     runs = tmp_path / "runs"
     runs.mkdir()
 
-    def _run(name: str, ok: bool) -> Path:
+    def _ok(name: str) -> Path:
         d = runs / name
         d.mkdir()
         (d / "manifest.json").write_text(
-            json.dumps({"ok": ok, "tag": "monthly"}), encoding="utf-8"
+            json.dumps({"ok": True, "tag": "monthly"}), encoding="utf-8"
         )
         return d
 
-    # 4 successful monthly + 1 manifestless run (the Sept failure mode:
-    # 9GB copied, verification never finished, no manifest)
-    _run("2026-01-01T000000Z_monthly", True)
-    _run("2026-02-01T000000Z_monthly", True)
-    _run("2026-03-01T000000Z_monthly", True)
-    _run("2026-04-01T000000Z_monthly", True)
-    orphan = runs / "2026-03-15T000000Z_monthly"
-    orphan.mkdir()
-    (orphan / "hyperliquid.db").write_bytes(b"partial copy")
+    _ok("2026-12-01T000000Z_monthly")
+    _ok("2026-12-18T000000Z_monthly")
+    young = runs / "2026-12-18T043004Z_monthly"  # 1h before now
+    young.mkdir()
+    (young / "hyperliquid.db").write_bytes(b"partial copy")
+    stale = runs / "2026-12-10T043004Z_monthly"  # 9 days before now
+    stale.mkdir()
+    (stale / "hyperliquid.db").write_bytes(b"partial copy")
 
-    actions = br.prune_retention(runs, monthly_keep=3)
-    assert orphan.exists(), "manifestless run dir must never be pruned"
-    assert (orphan / "hyperliquid.db").exists()
-    assert any(
-        "keep" in a and orphan.name in a for a in actions
-    ), f"expected an explicit keep action for {orphan.name}: {actions}"
+    now = datetime(2026, 12, 19, 5, 30, tzinfo=timezone.utc)
+    actions = br.prune_retention(runs, monthly_keep=1, now=now)
+    assert young.exists(), "manifestless run inside grace must be kept"
+    assert any("keep_unverified_or_failed:" + young.name == a for a in actions)
+    assert not stale.exists(), "stale manifestless run must be pruned"
+    assert any("pruned_failed_stale:" + stale.name == a for a in actions)
 
 
 @pytest.mark.unit
@@ -506,3 +513,101 @@ def test_ok_requires_verified_research_db(tmp_path: Path) -> None:
     assert man2.ok is True, man2.error
     rec = next(d for d in man2.databases if d["name"] == "hyperliquid.db")
     assert rec["integrity_check"] == "ok" and rec["sha256"]
+
+
+# ── Failed-run retention (2026-12-19 owner decision: bots-01 reboot garbage) ──
+
+
+def _mkrun(runs: Path, name: str, ok=None) -> Path:
+    d = runs / name
+    d.mkdir()
+    if ok is not None:
+        (d / "manifest.json").write_text(
+            json.dumps({"ok": ok, "tag": "monthly"}), encoding="utf-8"
+        )
+    (d / "hyperliquid.db").write_bytes(b"x" * 64)
+    return d
+
+
+@pytest.mark.unit
+def test_stale_failed_manifest_pruned_and_young_kept(tmp_path: Path) -> None:
+    """ok:false manifests follow the same grace rule as manifestless runs."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+    stale = _mkrun(runs, "2026-12-15T043004Z_monthly", ok=False)  # 4d old
+    young = _mkrun(runs, "2026-12-19T043004Z_monthly", ok=False)  # 7.5h old
+    actions = br.prune_retention(runs, now=now)
+    assert not stale.exists()
+    assert young.exists()
+    assert any("pruned_failed_stale:" + stale.name == a for a in actions)
+    assert any("keep_unverified_or_failed:" + young.name == a for a in actions)
+
+
+@pytest.mark.unit
+def test_failed_run_exactly_at_grace_boundary_is_kept(tmp_path: Path) -> None:
+    """Strictly-greater comparison: exactly FAILED_RUN_GRACE old is inside."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    now = datetime(2026, 12, 19, 4, 30, 4, tzinfo=timezone.utc)
+    edge = _mkrun(runs, "2026-12-17T043004Z_monthly", ok=False)  # exactly 2d
+    actions = br.prune_retention(runs, now=now)
+    assert edge.exists()
+    assert any("keep_unverified_or_failed" in a for a in actions)
+    one_second_older = runs / "2026-12-17T043003Z_monthly"
+    one_second_older.mkdir()
+    (one_second_older / "manifest.json").write_text(
+        json.dumps({"ok": False, "tag": "monthly"}), encoding="utf-8"
+    )
+    actions2 = br.prune_retention(runs, now=now)
+    assert not one_second_older.exists()
+    assert any("pruned_failed_stale" in a for a in actions2)
+
+
+@pytest.mark.unit
+def test_failed_run_dry_run_deletes_nothing(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    now = datetime(2026, 12, 19, tzinfo=timezone.utc)
+    stale = _mkrun(runs, "2026-12-10T043004Z_monthly", ok=False)
+    actions = br.prune_retention(runs, now=now, dry_run=True)
+    assert stale.exists()
+    assert (stale / "hyperliquid.db").exists()
+    assert any("would_prune_failed_stale:" + stale.name == a for a in actions)
+    assert not any(a.startswith("pruned_failed_stale:") for a in actions)
+
+
+@pytest.mark.unit
+def test_unparseable_run_name_never_pruned(tmp_path: Path) -> None:
+    """Unknown age -> no automatic deletion, ever."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    weird = _mkrun(runs, "manual-rescue-copy", ok=False)
+    no_manifest_weird = _mkrun(runs, "do-not-touch")
+    actions = br.prune_retention(
+        runs, now=datetime(2030, 1, 1, tzinfo=timezone.utc)
+    )
+    assert weird.exists() and no_manifest_weird.exists()
+    assert any(
+        "keep_unverified_or_failed_no_timestamp:manual-rescue-copy" == a
+        for a in actions
+    )
+
+
+@pytest.mark.unit
+def test_newest_valid_run_survives_failed_pruning(tmp_path: Path) -> None:
+    """Owner constraint: never the newest valid run. With every monthly run
+    failed except one, the valid one must survive untouched regardless of
+    keep counts."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    now = datetime(2026, 12, 19, tzinfo=timezone.utc)
+    valid = _mkrun(runs, "2026-12-01T090001Z_monthly", ok=True)
+    _mkrun(runs, "2026-12-10T043004Z_monthly", ok=False)
+    _mkrun(runs, "2026-11-25T043004Z_monthly")  # manifestless
+    actions = br.prune_retention(runs, monthly_keep=1, annual_keep=1, now=now)
+    assert valid.exists()
+    assert (valid / "manifest.json").exists()
+    assert not (runs / "2026-12-10T043004Z_monthly").exists()
+    assert not (runs / "2026-11-25T043004Z_monthly").exists()
+    assert not any(a.endswith("pruned:" + valid.name) for a in actions)

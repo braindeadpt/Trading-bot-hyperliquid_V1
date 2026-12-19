@@ -19,8 +19,12 @@ Verification (fail loudly; never prune a failed run or replace a good prior):
 * Manifest JSON written only after checks pass
 
 Retention: keep the last **1 successful monthly** run + **1 successful annual**.
-Never delete the newest successful run of a tag, and never delete a run whose
-manifest marks ``ok: false``.
+Never delete the newest successful run of a tag. Failed/unverified runs
+(missing manifest or ``ok`` not true) are kept for a grace period of
+**2 days** for debugging and deleted beyond that — the 2026-12 bots-01
+incident showed reboot-interrupted copies otherwise accumulate ~8 GB of
+zero-page garbage forever. A failed run is never evidence anyway: the newest
+valid successful run is always retained regardless.
 
 Usage (manual)::
 
@@ -46,7 +50,7 @@ import tempfile
 import time
 import zlib
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -89,6 +93,12 @@ LIVE_COUNT_TABLES = (
 
 MONTHLY_KEEP = 1
 ANNUAL_KEEP = 1
+
+# Failed/unverified run dirs (no manifest or ok!=true) are pure debugging
+# evidence — never restorable backups. Keep them long enough to investigate
+# the failure, then reclaim the space. Strictly-greater comparison: a run
+# exactly FAILED_RUN_GRACE old is still inside the grace window.
+FAILED_RUN_GRACE = timedelta(days=2)
 
 
 @dataclass
@@ -483,25 +493,63 @@ def load_manifest(run_dir: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+def run_dir_timestamp(run: Path) -> Optional[datetime]:
+    """UTC timestamp encoded in the run dir name, or None if unparseable.
+
+    Names follow ``run_dir_name`` (``YYYY-MM-DDTHHMMSSZ_tag``). The name is
+    the evidence of age — directory mtimes lie after restores/copies.
+    """
+    try:
+        return datetime.strptime(run.name[:18], "%Y-%m-%dT%H%M%SZ").replace(
+            tzinfo=timezone.utc
+        )
+    except (ValueError, IndexError):
+        return None
+
+
 def prune_retention(
     runs_root: Path,
     *,
     monthly_keep: int = MONTHLY_KEEP,
     annual_keep: int = ANNUAL_KEEP,
     dry_run: bool = False,
+    now: Optional[datetime] = None,
+    failed_grace: timedelta = FAILED_RUN_GRACE,
 ) -> List[str]:
-    """Delete old **successful** run dirs beyond keep counts.
+    """Delete old run dirs beyond the retention policy.
 
-    Never deletes:
-    * a run with missing/failed manifest (``ok`` is not true)
-    * the newest successful run of each tag (even if keep=0)
+    Successful runs: keep the newest ``*_keep`` per tag, but never delete
+    the newest successful run of a tag (even if keep=0).
+
+    Failed/unverified runs (missing manifest or ``ok`` not true): deleted
+    once strictly older than ``failed_grace`` — they are debugging evidence,
+    not backups, and interrupted multi-GB copies otherwise accumulate
+    forever. Younger failed runs are kept for investigation. A run whose
+    name carries no parseable timestamp has unknown age and is never
+    deleted automatically.
     """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     actions: List[str] = []
     by_tag: Dict[str, List[Path]] = {"monthly": [], "annual": []}
     for run in list_run_dirs(runs_root):
         man = load_manifest(run)
         if not man or not man.get("ok"):
-            actions.append(f"keep_unverified_or_failed:{run.name}")
+            stamp = run_dir_timestamp(run)
+            if stamp is None:
+                actions.append(f"keep_unverified_or_failed_no_timestamp:{run.name}")
+                continue
+            age = now - stamp
+            if age > failed_grace:
+                if dry_run:
+                    actions.append(f"would_prune_failed_stale:{run.name}")
+                else:
+                    shutil.rmtree(run)
+                    actions.append(f"pruned_failed_stale:{run.name}")
+            else:
+                actions.append(f"keep_unverified_or_failed:{run.name}")
             continue
         tag = str(man.get("tag") or "")
         if tag not in by_tag:
