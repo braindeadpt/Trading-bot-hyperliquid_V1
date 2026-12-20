@@ -127,7 +127,10 @@ def test_template_renders_m4_agent_fields_and_escapes_llm_reasons():
     assert "not_decided" in html
     assert "custo hoje" in html
     assert "últimas razões" in html
-    assert "_lfmEsc(x.reason)" in html
+    # LLM-provided reason text must reach the DOM only through _lfmEsc.
+    assert "const full = x.reason" in html
+    assert "_lfmEsc(full)" in html
+    assert "_lfmEsc(short)" in html
 
 
 def test_lf_agent_probe_registered_in_service_freshness():
