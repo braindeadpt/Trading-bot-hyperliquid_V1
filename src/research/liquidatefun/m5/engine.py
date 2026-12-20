@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from ..daemon import CYCLE_MS, MINUTE_MS, PaperDaemon
-from ..models import COINS, EXPERIMENT_START_PATH, entries_open, experiment_started
+from ..models import COINS, EXPERIMENT_START_PATH, entries_open, experiment_started, experiment_window_end_ms
 from ..paper import MATURITY_MS, PaperLedger
 from .features import FEATURE_NAMES, SqlFeatureSource, compute_features
 from .spec import decide_direction, diff_specs, spec_sha256, validate_spec
@@ -212,49 +212,17 @@ class M5TradingEngine:
     # -- Emenda 2 verdict ---------------------------------------------------------
 
     def _run_benchmark(self) -> Optional[Dict[str, Any]]:
-        """Random-direction benchmark + Emenda 2 verdict for the current book."""
+        """B1/B2 benchmark + verdict for the current book.
+
+        The implementation is the model-generic liquidatefun.benchmark —
+        M5 keeps no private statistics path. experiment_start.json supplies
+        the B2 timing window; the spec table supplies per-spec cadences.
+        """
         try:
-            import sqlite3 as _sq
-            from .benchmark import RandomBenchmark
-            from .features import MemoryFeatureSource, _parse_iso_ms
-            now = self._now_ms()
-            # funding rows for replicas — the carry series only; candles are
-            # loaded by the benchmark itself for exactly the trade window
-            source = MemoryFeatureSource()
-            rec_path = self.infra.recorder_db
-            if rec_path.exists():
-                try:
-                    con = _sq.connect(f"file:{rec_path}?mode=ro", uri=True, timeout=5.0)
-                    con.row_factory = _sq.Row
-                except _sq.Error:
-                    con = None
-                if con is not None:
-                    try:
-                        for coin in COINS:
-                            series = []
-                            try:
-                                rows = con.execute(
-                                    "SELECT ts_fetch_ms, as_of, agent_json FROM carry_cycles"
-                                    " WHERE coin=? AND ok=1 AND agent_json IS NOT NULL"
-                                    " ORDER BY ts_fetch_ms", (coin,)).fetchall()
-                            except _sq.Error:
-                                rows = []
-                            for r in rows:
-                                as_of_ms = _parse_iso_ms(r["as_of"])
-                                if as_of_ms is None:
-                                    continue
-                                try:
-                                    frag = json.loads(r["agent_json"])
-                                except Exception:
-                                    continue
-                                if isinstance(frag, dict):
-                                    series.append((int(r["ts_fetch_ms"]), as_of_ms, frag))
-                            source.carry_rows[coin] = series
-                    finally:
-                        con.close()
-            bench = RandomBenchmark(self.ledger, self.infra.bot_db,
-                                    funding_source=source)
-            return bench.run(MODEL)
+            from ..benchmark import run_model_benchmark
+            return run_model_benchmark(
+                self.ledger, self.infra.recorder_db, self.infra.bot_db, MODEL,
+                start_path=self.start_path, m5_db=self.store.db_path)
         except Exception as exc:  # noqa: BLE001 — a benchmark failure never breaks trading
             logger.error("M5 benchmark crashed: %s: %s", type(exc).__name__, exc)
             return None
@@ -267,15 +235,41 @@ class M5TradingEngine:
         verdict = str(result.get("verdict") or "INCONCLUSIVO")
         self.store.meta_set("final_benchmark",
                             json.dumps(result, ensure_ascii=False, default=str))
+        self.ledger.record_benchmark(MODEL, t_ms, result)
         return verdict
 
     def _ensure_benchmark_recorded(self, t_ms: int) -> None:
-        if self.store.meta_get("final_benchmark") is not None:
+        if (self.store.meta_get("final_benchmark") is not None
+                and self.ledger.latest_benchmark(MODEL) is not None):
             return
         result = self._run_benchmark()
         if result is not None:
             self.store.meta_set("final_benchmark",
                                 json.dumps(result, ensure_ascii=False, default=str))
+            self.ledger.record_benchmark(MODEL, t_ms, result)
+
+    def _ensure_window_benchmark(self, t_ms: int) -> bool:
+        """Persist final B1/B2 evidence once after window_end when M5 is flat.
+
+        Like the M1–M4 daemon path, this is evidence recording only — it does
+        not move the existing state machine. Because no entries can open after
+        window_end, the first flat cycle after it is already the final book.
+        """
+        end_ms = experiment_window_end_ms(self.start_path)
+        if end_ms is None or int(t_ms) < end_ms:
+            return False
+        if self.ledger.open_positions(MODEL):
+            return False
+        if (self.store.meta_get("final_benchmark") is not None
+                and self.ledger.latest_benchmark(MODEL) is not None):
+            return False
+        result = self._run_benchmark()
+        if result is None:
+            return False
+        self.store.meta_set("final_benchmark",
+                            json.dumps(result, ensure_ascii=False, default=str))
+        self.ledger.record_benchmark(MODEL, int(t_ms), result)
+        return True
 
     # -- the cycle ---------------------------------------------------------------
 
@@ -370,6 +364,11 @@ class M5TradingEngine:
         if summary.get("verdict") in ("KILL",) or \
                 (state in ("closed", "inconclusive") and summary.get("terminal")):
             self._ensure_benchmark_recorded(t)
+
+        # end-of-window statistical evidence — entries are already closed by
+        # then, so the first flat cycle is the final book
+        if self._ensure_window_benchmark(t):
+            summary["benchmark"] = True
 
         # entries only while running, on the active spec's own cadence grid
         if state == "running":

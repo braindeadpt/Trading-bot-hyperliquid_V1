@@ -400,6 +400,12 @@ class TestWindowEnd:
         trades = harness["ledger"].closed_trades("M5")
         assert len(trades) == 1
         assert trades[0]["exit_reason"] in ("time", "sl", "tp")
+        bench_rows = harness["ledger"].connect().execute(
+            "SELECT result_json FROM lf_benchmarks WHERE model='M5'").fetchall()
+        assert len(bench_rows) == 1
+        bench = json.loads(bench_rows[0]["result_json"])
+        assert bench["b1"]["n_replicas"] == 1000
+        assert bench["b2"]["n_replicas"] == 1000
 
 
 # ---------------------------------------------------------------------------
@@ -833,6 +839,20 @@ class TestStorageCapResearch:
         assert out2["outcome"] != "storage_cap"
 
 
+class TestResearchPrompt:
+    def test_system_prompt_declares_b1_p99_and_b2_p95_replay_benchmark(self):
+        """The research agent must optimize for the same corrected evidence
+        rule the benchmark implements — never the retired fixed-duration bar."""
+        from src.research.liquidatefun.m5.research import system_prompt
+
+        prompt = system_prompt(False, FEATURE_NAMES)
+        assert "B1 randomizes direction" in prompt
+        assert "B2 randomizes entry timing" in prompt
+        assert "B1 p99 and B2 p95" in prompt
+        assert "SL/TP/hold" in prompt
+        assert "same trade count and durations" not in prompt
+
+
 class TestResearchLoop:
     def test_cost_cap_stops_session(self, research_harness):
         """Behavior 5 (Marin half): daily cost at/over 0.20 USD ends the
@@ -1024,9 +1044,9 @@ class TestBenchmark:
         # a uniformly losing book has PF < 1 — cannot beat any p99
         assert out["real_pf"] is not None and out["real_pf"] < 1.0
 
-    def test_replicas_use_market_close_not_real_levels(self, harness, tmp_path):
-        """Exit prices come from candles at the real exit minute — the
-        replica never inherits the real trade's SL/TP level."""
+    def test_replicas_replay_market_exits_not_real_outcome(self, harness, tmp_path):
+        """Replica exits come from the shared SL/TP/hold candle scan, not
+        from copying the real trade's realized exit price."""
         from src.research.liquidatefun.m5.benchmark import RandomBenchmark
         bot = harness["bot"]
         ledger = harness["ledger"]

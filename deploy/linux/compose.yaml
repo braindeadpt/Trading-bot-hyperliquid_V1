@@ -242,6 +242,9 @@ services:
       - /srv/hl/data/research:/opt/hyperliquid/data/research
       # research queue — tracked in the repo checkout (image omits data/)
       - ../../data/research/overnight_experiments/QUEUE.md:/opt/hyperliquid/data/research/overnight_experiments/QUEUE.md:ro
+      # session logs persist on the host — the container layer is dropped
+      # on every recreate, taking the post-mortem with it (2026-12-19)
+      - /srv/hl/logs:/opt/hyperliquid/logs
     command: >
       sh -c 'while :; do
         python -u -X utf8 scripts/research/overnight_nightly.py;

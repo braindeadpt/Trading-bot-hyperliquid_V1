@@ -34,6 +34,44 @@ def test_shadow_panel_payload_smoke():
 
 
 @pytest.mark.unit
+def test_shadow_panel_closes_research_db_handle(tmp_path):
+    """The dashboard read path must not leak thread-local SQLite handles.
+
+    Windows exposes the leak deterministically: an open handle makes the
+    research.db file impossible to unlink. This regression came from the
+    full CI battery, where a live dashboard server could otherwise keep a
+    temporary fixture DB locked after the test had finished.
+    """
+    db_path = tmp_path / "research.db"
+    db = ResearchDatabase(db_path)
+    ShadowRecorder(db)
+    db.close()
+
+    payload = build_shadow_panel_payload(
+        shadow_names=["FundingMomentum"],
+        config=_cfg_with_research_db(str(db_path)),
+        evaluate=False,
+    )
+    assert len(payload["rows"]) == 1
+    db_path.unlink()
+
+
+@pytest.mark.unit
+def test_liquidation_provenance_closes_research_db_handle(tmp_path):
+    db_path = tmp_path / "research.db"
+    db = ResearchDatabase(db_path)
+    ShadowRecorder(db)
+    db.save_liquidation(LiquidationRecord(
+        symbol="BTC", timestamp_ms=1_700_000_000_000,
+        notional_usd=2_000_000.0, side="long", source="okx",
+    ))
+    db.close()
+
+    assert _liquidation_provenance(_cfg_with_research_db(str(db_path))) == "real"
+    db_path.unlink()
+
+
+@pytest.mark.unit
 def test_cvd_p90_variant_name_and_threshold():
     s = CVDOrderFlowP90({"enabled": True, "min_divergence_strength": 0.11})
     assert s.name == "CVDOrderFlow_p90"

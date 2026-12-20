@@ -751,6 +751,7 @@ def _feed_silence_sparklines(feed_silence: Dict[str, Any]) -> Dict[str, List[Lis
     out: Dict[str, List[List[float]]] = {}
     if not feed_silence:
         return out
+    rdb = None
     try:
         from src.data.research_database import ResearchDatabase
 
@@ -763,6 +764,12 @@ def _feed_silence_sparklines(feed_silence: Dict[str, Any]) -> Dict[str, List[Lis
     except Exception as exc:  # noqa: BLE001
         logger.warning("feed_silence_sparklines failed: %s", exc)
         return out
+    finally:
+        if rdb is not None:
+            try:
+                rdb.close()
+            except Exception:  # noqa: BLE001
+                pass
     return _ttl_put("feed_silence_sparklines", out, _FEED_SPARK_TTL_S)
 
 
@@ -781,6 +788,7 @@ def _feed_silence_daily(feed_silence: Dict[str, Any]) -> Dict[str, List[List[flo
     out: Dict[str, List[List[float]]] = {}
     if not feed_silence:
         return out
+    rdb = None
     try:
         from src.data.research_database import ResearchDatabase
 
@@ -793,6 +801,12 @@ def _feed_silence_daily(feed_silence: Dict[str, Any]) -> Dict[str, List[List[flo
     except Exception as exc:  # noqa: BLE001
         logger.warning("feed_silence_daily failed: %s", exc)
         return out
+    finally:
+        if rdb is not None:
+            try:
+                rdb.close()
+            except Exception:  # noqa: BLE001
+                pass
     return _ttl_put("feed_silence_daily", out, _FEED_SPARK_TTL_S)
 
 
@@ -812,6 +826,7 @@ def _feed_silence_creep(feed_silence: Dict[str, Any]) -> Dict[str, Dict[str, Any
     out: Dict[str, Dict[str, Any]] = {}
     if not feed_silence:
         return out
+    rdb = None
     try:
         from scripts.research.feed_age_creep_recheck import (  # lazy, like other scripts
             load_daily_history,
@@ -833,6 +848,12 @@ def _feed_silence_creep(feed_silence: Dict[str, Any]) -> Dict[str, Dict[str, Any
     except Exception as exc:  # noqa: BLE001
         logger.warning("feed_silence_creep failed: %s", exc)
         return out
+    finally:
+        if rdb is not None:
+            try:
+                rdb.close()
+            except Exception:  # noqa: BLE001
+                pass
     return _ttl_put("feed_silence_creep", out, _FEED_SPARK_TTL_S)
 
 

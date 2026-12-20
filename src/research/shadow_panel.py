@@ -222,6 +222,7 @@ def _liquidation_provenance(
     full data contract. Returns None when the research DB is missing/unreadable
     (panel falls back to the hardcoded tier).
     """
+    db = None
     try:
         from src.data.research_database import ResearchDatabase
 
@@ -238,6 +239,12 @@ def _liquidation_provenance(
         return "proxy"
     except Exception:  # noqa: BLE001 — provenance is best-effort
         return None
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def build_shadow_panel_payload(
@@ -251,12 +258,19 @@ def build_shadow_panel_payload(
     # Read-only research handle — a missing/unresolvable DB (e.g. no
     # research.database.path on this host) must not 500 the panel. The
     # connection is lazy, so force it inside the guard.
+    rdb: Optional[ResearchDatabase] = None
     recorder: Optional[ShadowRecorder] = None
     try:
         rdb = ResearchDatabase.open(cfg, read_only=True)
         rdb._conn()
         recorder = ShadowRecorder(db=rdb)
     except Exception:  # noqa: BLE001 — counts below degrade to zero
+        if rdb is not None:
+            try:
+                rdb.close()
+            except Exception:  # noqa: BLE001
+                pass
+            rdb = None
         recorder = None
     now_ms = int(time.time() * 1000)
     day_ms = now_ms - 86400 * 1000
@@ -274,20 +288,27 @@ def build_shadow_panel_payload(
         if latest is not None:
             boards, evaluated_at_ms = latest
 
-    counts = (
-        recorder.count_decisions_by_strategy(
-            strategies=shadow_names,
-            day_ms=day_ms,
-            week_ms=week_ms,
-            quarter_ms=quarter_ms,
-            would_enter_only=True,
+    try:
+        counts = (
+            recorder.count_decisions_by_strategy(
+                strategies=shadow_names,
+                day_ms=day_ms,
+                week_ms=week_ms,
+                quarter_ms=quarter_ms,
+                would_enter_only=True,
+            )
+            if recorder is not None
+            else {
+                n: {"today": 0, "7d": 0, "90d": 0, "total": 0}
+                for n in shadow_names
+            }
         )
-        if recorder is not None
-        else {
-            n: {"today": 0, "7d": 0, "90d": 0, "total": 0}
-            for n in shadow_names
-        }
-    )
+    finally:
+        if rdb is not None:
+            try:
+                rdb.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     rows: List[Dict[str, Any]] = []
     for name in shadow_names:

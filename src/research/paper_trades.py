@@ -1613,6 +1613,84 @@ def _lf_agent_stats(con: sqlite3.Connection, now_ms: int) -> Dict[str, Any]:
     return out
 
 
+def _lf_experiment_window() -> Dict[str, Any]:
+    """Emenda 2 window presentation from experiment_start.json.
+
+    The card is explicit about the contracted calendar, never the pre-
+    Emenda-2 90-day clock. Absent/unparseable endpoints degrade to
+    ``janela por fixar`` — nothing is invented.
+    """
+    from src.research.liquidatefun.models import parse_window_end_ms
+
+    path = _LF_DIR / "experiment_start.json"
+    start_ms = end_ms = None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        raw = None
+    if isinstance(raw, dict):
+        start_ms = parse_window_end_ms(raw.get("start_date"))
+        end_ms = parse_window_end_ms(raw.get("window_end"))
+    def _iso_day(ts_ms: Optional[int]) -> Optional[str]:
+        if ts_ms is None:
+            return None
+        return datetime.fromtimestamp(ts_ms / 1000, timezone.utc).strftime("%Y-%m-%d")
+    start_day = _iso_day(start_ms)
+    end_day = _iso_day(end_ms)
+    if start_day and end_day:
+        label = f"{start_day} → {end_day}"
+    elif end_day:
+        label = f"início por fixar → {end_day}"
+    elif start_day:
+        label = f"{start_day} → fim por fixar"
+    else:
+        label = "janela por fixar"
+    total_days = None
+    if start_ms is not None and end_ms is not None and end_ms > start_ms:
+        total_days = int(round((end_ms - start_ms) / _MS_DAY))
+    return {"window_start_ms": start_ms, "window_end_ms": end_ms,
+            "window_label": label, "window_total_days": total_days}
+
+
+def _json_safe_nonfinite(value: Any) -> Any:
+    """Make non-finite benchmark floats transportable as explicit strings.
+
+    PF can legitimately be +inf (a lossless book — central to the B2 control).
+    SQLite evidence keeps the Python numeric value; the dashboard payload must
+    not depend on non-standard JSON ``Infinity`` literals reaching the browser.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "nan"
+        return "inf" if value > 0 else "-inf"
+    if isinstance(value, dict):
+        return {k: _json_safe_nonfinite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe_nonfinite(v) for v in value]
+    return value
+
+
+def _lf_latest_benchmark(con: sqlite3.Connection, model: str) -> Optional[Dict[str, Any]]:
+    """Newest immutable B1/B2 benchmark evidence row for one model."""
+    try:
+        row = con.execute(
+            "SELECT ts_ms, result_json FROM lf_benchmarks WHERE model=?"
+            " ORDER BY ts_ms DESC, id DESC LIMIT 1", (model,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    try:
+        result = json.loads(row["result_json"])
+    except Exception:
+        return None
+    if not isinstance(result, dict):
+        return None
+    out = dict(result)
+    out["ts_ms"] = int(row["ts_ms"])
+    return _json_safe_nonfinite(out)
+
+
 def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
                   thetas: Optional[Dict[str, Dict[str, float]]],
                   dry_gate: bool, marks: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
@@ -1740,7 +1818,9 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
     first = st.get("first_trade_ts_ms")
     clock_days = (round(max(0.0, (now_ms - int(first)) / _MS_DAY), 1)
                   if first else None)
-    readout_ms = int(first) + MATURITY_MS if first else None
+    window = _lf_experiment_window()
+    readout_ms = (window["window_end_ms"] if window["window_end_ms"] is not None
+                  else (int(first) + MATURITY_MS if first else None))
 
     apy = None
     if len(equity) >= 2 and equity[-1][0] > equity[0][0] and nav > 0:
@@ -1777,7 +1857,7 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
         state_detail = "dry — decisões gravadas, sem trades"
     elif dry_gate:
         state = "dry"
-        state_detail = "dry — gate do plano anual ausente; decisões gravadas, sem trades"
+        state_detail = "dry — à espera de experiment_start.json; decisões gravadas, sem trades"
     elif awaiting:
         state = "awaiting_calibration"
         state_detail = "θ por calibrar — sem entradas"
@@ -1803,8 +1883,14 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
         "min_n": MIN_N_INDEP_CONCLUSIVE,
         "readout_ms": readout_ms,
         "dd_pct": dd_pct, "dd_limit_pct": -100.0 * KILL_DD_FRAC,
-        "clock_days": clock_days, "clock_total_days": int(MATURITY_MS / _MS_DAY),
+        "clock_days": clock_days,
+        "clock_total_days": (window["window_total_days"]
+                             if window["window_total_days"] is not None else None),
         "clock_started": first is not None,
+        "window_label": window["window_label"],
+        "window_start_ms": window["window_start_ms"],
+        "window_end_ms": window["window_end_ms"],
+        "benchmark": _lf_latest_benchmark(con, model),
         "n_open": len(positions), "open_unreal_usd": open_unreal,
         "positions": positions,
         "equity": equity,
@@ -1969,15 +2055,18 @@ def _lf_m5_stats(now_ms: int) -> Dict[str, Any]:
                     "SELECT value FROM lf_m5_meta WHERE key='final_benchmark'").fetchone()
                 if meta:
                     bench = json.loads(meta["value"])
-                    out["benchmark"] = {
+                    out["benchmark"] = _json_safe_nonfinite({
                         "verdict": bench.get("verdict"),
                         "cause": bench.get("cause"),
                         "real_pf": bench.get("real_pf"),
                         "p99": bench.get("p99"),
+                        "p95": bench.get("p95"),
                         "percentile_of_real": bench.get("percentile_of_real"),
                         "n_replicas": bench.get("n_replicas"),
                         "n_indep": bench.get("n_indep"),
-                    }
+                        "b1": bench.get("b1"),
+                        "b2": bench.get("b2"),
+                    })
             except (sqlite3.Error, json.JSONDecodeError):
                 pass
             out["available"] = True
