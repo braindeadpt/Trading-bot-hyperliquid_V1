@@ -714,3 +714,41 @@ chave e o relógio de 90 dias do §4. Tudo o resto mantém-se.
 8. **Limitação declarada:** ~47 dias só detectam vantagens grandes; uma
    vantagem pequena e real pode sair FAIL/INCONCLUSIVO. É aceite pelo dono
    como critério de compra, não como prova de ausência de vantagem.
+
+## Emenda 3 — 2026-12-20 (antes de qualquer trade; decisão do dono)
+
+Motivo: o dono quer trades já. M3, M4 e M5 não dependem da calibração do
+§7.3; só M1 e M2 precisam de θ. Tudo o resto mantém-se.
+
+1. **Arranque escalonado.** M3, M4 e M5 abrem posições a partir do momento
+   em que `data/liquidatefun/experiment_start.json` válido existir no
+   servidor (alvo 2026-12-20). M1 e M2 ficam `awaiting_calibration` até à
+   Emenda 4 (θ1/θ2 calibrados nos dias 19–21/12, alvo 2026-12-22) e ao
+   respectivo `thetas.json`. A janela de cada modelo começa na sua primeira
+   trade válida; todas terminam no mesmo `window_end`.
+2. **`experiment_start.json`** (escrito pelo dono): `start_date` (ISO UTC),
+   `amendment_commit` (o commit desta emenda), `window_end` (ISO UTC).
+   `window_end` = **2027-02-07T00:00:00Z** (provisório: dia anterior ao
+   `access_until` esperado da renovação mensal). Quando a renovação for
+   feita (antes de 2027-01-09), `window_end` passa a ser o dia anterior ao
+   `access_until` real, por nota datada; nunca mais tarde do que isso, sem
+   prolongamento. Ficheiro sem estes três campos → dry.
+3. **4.ª condição de CANDIDATO (aprovada pelo dono a 2026-12-19):** além de
+   PF > p99 de B1 (direcção aleatória nos mesmos instantes), `n_indep ≥ 30`
+   e PF > 1, o PF líquido tem de ficar acima do **p95 de B2**: 1 000
+   réplicas com **timing aleatório** (slots válidos da cadência do modelo,
+   último slot = `window_end` − hold máximo) e a **mesma mistura
+   long/short**. As réplicas de B1 e B2 replicam as mesmas regras de saída
+   (SL/TP intrabar em velas HL 1m, SL ganha empates, hold máximo; M5 com os
+   parâmetros da spec vigente na entrada), mesmos custos e funding. Razão:
+   B1 sozinho premeia viés de regime (ex.: só short numa queda).
+4. **Regras de execução declaradas antes da primeira trade** (como
+   implementadas e testadas nas Fases 3–6):
+   - funding: taxa horária HL aplicada a cada fronteira de hora UTC com a
+     posição aberta, com sinal por lado;
+   - SL/TP calculados sobre o preço de **entrada executado** (mid ±
+     slippage 0,020 %); taker 0,045 %/lado sobre o notional executado;
+   - S3: mediana das outras venues exclui HL e valores nulos;
+   - frescura por feed: snapshot ≤ 15 min, hl_orders ≤ 30 min, carry
+     ≤ 10 min para M3 e ≤ 70 min no pacote M4 (Emenda 1), allMids ≤ 60 s.
+5. Sem outras alterações a regras, limiares ou critérios.
