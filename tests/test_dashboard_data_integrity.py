@@ -263,3 +263,37 @@ def test_resmom_card_exposes_net_usd_alongside_pct(tmp_path, monkeypatch):
     assert card["net"] == pytest.approx(-1.0, rel=1e-2)
     assert card["net_unit"] == "pct"
     assert card["net_usd"] == pytest.approx(-100.0, rel=1e-2)
+
+
+# -- advanced view rendering contracts (PR4) — template pins -----------------
+
+def _template() -> str:
+    root = Path(__file__).resolve().parents[1]
+    return (root / "src" / "dashboard" / "templates" / "index.html").read_text(
+        encoding="utf-8")
+
+
+def test_negative_values_render_through_signed_helper():
+    """The unsigned-negative bug: Math.abs without a minus sign made
+    losses indistinguishable from wins in the advanced desk."""
+    html = _template()
+    assert '"$" + Math.abs(pnl).toFixed(2)' not in html
+    assert '"$" + fmtNum(Math.abs(unreal))' not in html
+    assert '_fmtNet(unreal, "usd")' in html
+
+
+def test_decision_feed_rows_carry_dates_not_bare_time():
+    html = _template()
+    assert '<span class="stream-time">${fmtDate(s.ts)}</span>' in html
+
+
+def test_eta_after_expiry_is_flagged_not_flat():
+    html = _template()
+    assert "ETA posterior ao expiry" in html
+
+
+def test_symbols_display_normalised_in_desk_tables():
+    html = _template()
+    assert "function fmtSym(sym)" in html
+    assert "${fmtSym(t.symbol)}" in html
+    assert "${fmtSym(p.symbol)}" in html
