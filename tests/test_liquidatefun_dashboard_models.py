@@ -497,7 +497,7 @@ def test_lf_template_has_models_card_route_experiment_badge_and_s3_units():
     assert "janela" in html
     assert "relógio" not in html
     assert "pp/8h" in html
-    assert "±0.005" in html
+    assert "±0.50%" in html  # percent units, coherent with the signals
     assert "theta1" in html and "theta2" in html
     assert "dashboard.css?v=19" in html
 
