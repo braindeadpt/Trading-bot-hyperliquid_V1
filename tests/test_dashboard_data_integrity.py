@@ -128,3 +128,79 @@ def test_unlock_open_row_exposes_structure(tmp_path, monkeypatch):
     assert row["hedge_notional_usd"] == 7_500.0
     assert row["beta"] == 0.75
     assert row["size"] == pytest.approx(10_000.0 / 0.5, rel=1e-6)
+
+
+# -- rebalance batch grouping (PR2) ------------------------------------------
+
+HOUR = 3_600_000
+
+
+def _mk_resmom_db(tmp_path: Path, rows) -> None:
+    """rows: (arm, symbol, exit_ms, pnl_usd, reason)"""
+    con = sqlite3.connect(str(tmp_path / "resmom_shadow.db"))
+    con.execute(
+        "CREATE TABLE resmom_positions (arm TEXT, symbol TEXT, side TEXT,"
+        " weight REAL, qty REAL, entry_px REAL, exit_px REAL, pnl_usd REAL,"
+        " funding_usd REAL, entry_ms INTEGER, exit_ms INTEGER,"
+        " close_reason TEXT, status TEXT)")
+    con.execute(
+        "CREATE TABLE resmom_nav (ts_ms INTEGER, arm TEXT, nav_usd REAL,"
+        " dd_pct REAL)")
+    for arm, sym, ex, pnl, reason in rows:
+        con.execute(
+            "INSERT INTO resmom_positions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'closed')",
+            (arm, sym, "long", 1.0, 100.0, 1.0, 1.1, pnl, 0.1, ex - 86_400_000, ex, reason))
+    con.commit()
+    con.close()
+
+
+def _batch_rows(arm: str, batch_ms: int, n: int, base_pnl: float = 1.0):
+    return [(arm, f"ALT{i}", batch_ms + i * 1000, base_pnl + i, "rebalance")
+            for i in range(n)]
+
+
+def test_rebalance_batch_collapses_to_one_grouped_row(tmp_path, monkeypatch):
+    monkeypatch.setattr(pt, "_RESEARCH", tmp_path)
+    batch = NOW - 2 * HOUR
+    rows = _batch_rows("A", batch, 5)
+    _mk_resmom_db(tmp_path, rows)
+    feed = pt.build_trades_feed(now_ms=NOW)
+    groups = [t for t in feed if t.get("grouped")]
+    assert len(groups) == 1
+    g = groups[0]
+    assert g["n_legs"] == 5
+    assert g["pnl_usd"] == pytest.approx(sum(1.0 + i for i in range(5)), rel=1e-6)
+    assert g["exit_ms"] == batch + 4_000  # newest leg
+    assert len(g["legs"]) == 5
+    assert all("symbol" in leg for leg in g["legs"])
+    # no individual member row survives in the feed
+    members = [t for t in feed if t.get("reason") == "rebalance" and not t.get("grouped")]
+    assert members == []
+
+
+def test_rebalance_batches_do_not_merge_across_arms(tmp_path, monkeypatch):
+    monkeypatch.setattr(pt, "_RESEARCH", tmp_path)
+    batch = NOW - 2 * HOUR
+    _mk_resmom_db(tmp_path, _batch_rows("A", batch, 4) + _batch_rows("B", batch, 4))
+    feed = pt.build_trades_feed(now_ms=NOW)
+    groups = [t for t in feed if t.get("grouped")]
+    assert len(groups) == 2
+    assert {g["strat"] for g in groups} != {""}
+
+
+def test_small_batches_stay_individual(tmp_path, monkeypatch):
+    """Two rows are honest as-is — grouping only pays for real spam."""
+    monkeypatch.setattr(pt, "_RESEARCH", tmp_path)
+    _mk_resmom_db(tmp_path, _batch_rows("A", NOW - 2 * HOUR, 2))
+    feed = pt.build_trades_feed(now_ms=NOW)
+    assert [t for t in feed if t.get("grouped")] == []
+    assert len([t for t in feed if t.get("reason") == "rebalance"]) == 2
+
+
+def test_non_rebalance_rows_never_grouped(tmp_path, monkeypatch):
+    monkeypatch.setattr(pt, "_RESEARCH", tmp_path)
+    batch = NOW - 2 * HOUR
+    rows = [("A", f"ALT{i}", batch + i * 1000, 1.0, "stop_loss") for i in range(5)]
+    _mk_resmom_db(tmp_path, rows)
+    feed = pt.build_trades_feed(now_ms=NOW)
+    assert [t for t in feed if t.get("grouped")] == []
