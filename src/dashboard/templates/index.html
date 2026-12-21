@@ -1711,7 +1711,15 @@ function updateAlertBanner() {
     const items = [];
     const connected = socket && socket.connected;
     if (!connected) {
-        items.push({ txt: "Dashboard OFFLINE — socket desligado, dados congelados", warn: false });
+        // REST fallback keeps every panel updating on a 5s cadence —
+        // what is lost is sub-second streaming, not the data. Only a
+        // dead REST layer means genuinely frozen data.
+        const restDead = !window._restAliveAt || (Date.now() - window._restAliveAt) > 15000;
+        if (restDead) {
+            items.push({ txt: "Dashboard OFFLINE — servidor incontactável, dados congelados", warn: false });
+        } else {
+            items.push({ txt: "Socket desligado — dados em polling de 5s; streaming em tempo real degradado", warn: true });
+        }
     }
     if (statusUpdate && Object.keys(statusUpdate).length) {
         if (statusUpdate.circuit_breaker === "ON") {
@@ -1862,6 +1870,7 @@ socket.on("trades", (data) => renderTrades(data));
 // here. Defining pollAll outside caused silent ReferenceErrors (empty panels).
 pollAll = function pollAll() {
     authFetch("/api/status").then(r => r.json()).then(d => {
+        window._restAliveAt = Date.now();
         if (d.mode) document.getElementById("mode-badge").textContent = d.mode.toUpperCase();
         const statusEl = document.getElementById("status-badge");
         statusEl.textContent = d.running ? "RUNNING" : "STOPPED";
@@ -1879,6 +1888,14 @@ pollAll = function pollAll() {
         authFetch("/api/trades").then(r => r.json()).then(d => renderTrades(d)).catch(() => {});
         authFetch("/api/positions").then(r => r.json()).then(d => renderPositions(d)).catch(() => {});
         authFetch("/api/decision_feed").then(r => r.json()).then(d => renderDecisionFeed(d)).catch(() => {});
+        authFetch("/api/engine_monitor").then(r => r.ok ? r.json() : null).then(d => {
+            // 503 when the engine is down — an empty payload must never
+            // overwrite the last good render
+            if (!d || !Object.keys(d).length) return;
+            _lastEngine = d;
+            renderRegime(d); renderRiskGates(d); renderGovernor(d);
+            updateKPIs(_lastPortfolio, d);
+        }).catch(() => {});
     }
 };
 pollResearch = function pollResearch() {
