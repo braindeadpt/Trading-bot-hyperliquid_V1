@@ -297,3 +297,18 @@ def test_symbols_display_normalised_in_desk_tables():
     assert "function fmtSym(sym)" in html
     assert "${fmtSym(t.symbol)}" in html
     assert "${fmtSym(p.symbol)}" in html
+
+
+# -- socket resilience contracts (PR5) — template pins -----------------------
+
+def test_engine_monitor_has_rest_fallback_when_socket_down():
+    html = _template()
+    assert 'authFetch("/api/engine_monitor")' in html
+
+
+def test_banner_distinguishes_degraded_from_offline():
+    """Socket-down with a working REST layer is degraded streaming, not
+    frozen data — the old banner lied about the system state."""
+    html = _template()
+    assert "dados em polling de 5s" in html
+    assert "socket desligado, dados congelados" not in html
