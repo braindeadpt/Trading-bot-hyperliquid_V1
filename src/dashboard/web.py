@@ -2134,9 +2134,17 @@ def create_app(config: Dict[str, Any]) -> tuple:
 
     # CRIT-004: per-IP rate limit on REST endpoints (brute-force mitigation).
     # Resolved hash-neutrally: dashboard.rate_limit_per_min (tests) →
-    # DASHBOARD_RATE_LIMIT_PER_MIN env → 100/min default. Registered BEFORE
+    # DASHBOARD_RATE_LIMIT_PER_MIN env → 600/min default. Registered BEFORE
     # the auth guard so failed token attempts are counted too. Socket.IO
     # transport + static assets are exempt (realtime stream / page assets).
+    # The 600/min default is calibrated against the dashboard's own
+    # legitimate load: one open tab polls ~60 REST req/min with a healthy
+    # socket and ~95/min while the socket is down (fallback endpoints
+    # activate) — under the old 100/min cap a single degraded tab plus one
+    # reload could saturate the sliding window and self-sustain a lockout.
+    # The brute-force surface itself (the token check endpoint) carries a
+    # separate, much stricter budget below, so the generous global cap does
+    # not weaken the mitigation it exists for.
     _dash_rl_cfg = (config or {}).get("dashboard", {}) or {}
     try:
         _rl_limit = int(_dash_rl_cfg.get("rate_limit_per_min") or 0)
@@ -2148,8 +2156,27 @@ def create_app(config: Dict[str, Any]) -> tuple:
         except ValueError:
             _rl_limit = 0
     if not _rl_limit:
-        _rl_limit = 100
+        _rl_limit = 600
     _rate_limiter = _IPRateLimiter(_rl_limit)
+
+    # CRIT-004b: strict per-IP budget on the auth check endpoint — the one
+    # place a token can be tested. 20/min is far above legitimate use (the
+    # SPA verifies the token once per session) and 30x stricter than the
+    # global cap, so token guessing stays bounded even though the global
+    # cap had to be raised for legitimate polling. Auth-check requests
+    # count against BOTH budgets.
+    try:
+        _auth_rl_limit = int(_dash_rl_cfg.get("auth_rate_limit_per_min") or 0)
+    except (TypeError, ValueError):
+        _auth_rl_limit = 0
+    if not _auth_rl_limit:
+        try:
+            _auth_rl_limit = int(os.environ.get("DASHBOARD_AUTH_RATE_LIMIT_PER_MIN", "") or 0)
+        except ValueError:
+            _auth_rl_limit = 0
+    if not _auth_rl_limit:
+        _auth_rl_limit = 20
+    _auth_rate_limiter = _IPRateLimiter(_auth_rl_limit)
 
     def _client_key() -> str:
         # Tunnel/proxy traffic arrives as loopback; the rightmost forwarded
@@ -2167,7 +2194,13 @@ def create_app(config: Dict[str, Any]) -> tuple:
         path = request.path
         if path.startswith(("/static/", "/socket.io/")) or path == "/socket.io.min.js":
             return None
-        if not _rate_limiter.allow(_client_key()):
+        key = _client_key()
+        if path == "/api/auth/check" and not _auth_rate_limiter.allow(key):
+            resp = jsonify({"error": "rate limit exceeded", "retry_after_sec": 60})
+            resp.status_code = 429
+            resp.headers["Retry-After"] = "60"
+            return resp
+        if not _rate_limiter.allow(key):
             resp = jsonify({"error": "rate limit exceeded", "retry_after_sec": 60})
             resp.status_code = 429
             resp.headers["Retry-After"] = "60"
