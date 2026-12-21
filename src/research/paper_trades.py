@@ -744,6 +744,10 @@ def _resmom_card(now_ms: int) -> Dict[str, Any]:
         if isinstance(cum, (int, float)):
             card["net"] = round(cum * 100.0, 3)
             card["net_unit"] = "pct"
+            # dollar figure alongside the pct — the strategies grid is
+            # dollar-primary everywhere else and mixed units read as
+            # incoherent magnitudes side by side
+            card["net_usd"] = round(cum * _RESMOM_NOTIONAL, 4)
         v = res.get("verdict")
         if v and v != "IN_PROGRESS":
             card["prereg_state"] = str(v)

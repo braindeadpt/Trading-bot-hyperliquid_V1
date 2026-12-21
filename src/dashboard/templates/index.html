@@ -6,7 +6,7 @@
 <title>Hyperliquid Trading Bot Dashboard</title>
 <script src="socket.io.min.js"></script>
 <script src="static/lightweight-charts.standalone.production.js"></script>
-<link rel="stylesheet" href="static/dashboard.css?v=18">
+<link rel="stylesheet" href="static/dashboard.css?v=19">
 <style>
 /* Inline fallback — guaranteed to apply */
 :root {
@@ -1925,7 +1925,7 @@ function renderTopbar(d) {
 
 function _sparkSVG(series, w, h) {
     if (!series || series.length < 2) {
-        return '<div class="spark-empty muted">—</div>';
+        return "";
     }
     w = w || 120; h = h || 30;
     const vs = series.map(p => p[1]);
@@ -1942,7 +1942,7 @@ function _sparkSVG(series, w, h) {
 
 const _STATE_BADGE = {
     running: ["badge-green", "a correr"],
-    no_signal: ["badge-dim", "sem sinal"],
+    no_signal: ["badge-dim", "em espera"],
     error: ["badge-red", "erro"],
     stale: ["badge-yellow", "stale"],
     verdict: ["badge-yellow", "readout"],
@@ -2043,9 +2043,13 @@ function _lfAge(txt) {
 }
 function _lfSig(v) {
     if (v == null) return "—";
-    const x = Number(v);
+    // signals and thetas are return magnitudes — percent is the natural
+    // reading unit; scientific notation (-4.28e-3) is illegible at a
+    // glance. Signal and theta share this formatter so they stay
+    // directly comparable in the same units.
+    const x = Number(v) * 100;
     const sign = x >= 0 ? "+" : "";
-    return sign + x.toExponential(2);
+    return sign + x.toFixed(2) + "%";
 }
 function renderLiquidateFun(d) {
     const body = document.getElementById("lf-body");
@@ -2128,7 +2132,7 @@ function renderLiquidateFun(d) {
             <div class="lf-coin-head"><span class="sc-name">${coin}</span></div>
             <div class="sc-row"><span class="dim">S1</span><span class="num">${_lfSig(s.s1)}</span><span class="tiny dim" title="theta1 em uso para M1">${th1}</span><span class="lf-spark">${spark(ser.s1, 130, 22)}</span></div>
             <div class="sc-row"><span class="dim">S2</span><span class="num">${_lfSig(s.s2)}</span><span class="tiny dim" title="theta2 em uso para M2">${th2}</span><span class="lf-spark">${spark(ser.s2, 130, 22)}</span></div>
-            <div class="sc-row"><span class="dim">S3</span><span class="num">${_lfSig(s.s3)}</span><span class="tiny dim">pp/8h · limiar ±0.005</span><span class="lf-spark">${spark(ser.s3, 130, 22)}</span></div>
+            <div class="sc-row"><span class="dim">S3</span><span class="num">${_lfSig(s.s3)}</span><span class="tiny dim">pp/8h · limiar ±0.50%</span><span class="lf-spark">${spark(ser.s3, 130, 22)}</span></div>
         </div>`;
     }).join("");
     const sigHtml = `<div class="lf-coins">${coinHtml}</div>`;
@@ -2472,9 +2476,10 @@ function renderStrategies(d) {
         return;
     }
     // Closed strategies leave the active grid for the compact "Encerradas" list.
-    const closedRows = rows.filter(r => r.state === "closed");
+    const isTerminal = r => r.state === "closed" || r.kind === "historical";
+    const closedRows = rows.filter(isTerminal);
     renderClosed(closedRows);
-    grid.innerHTML = rows.filter(r => r.state !== "closed").map(r => {
+    grid.innerHTML = rows.filter(r => !isTerminal(r)).map(r => {
         const [cls, lbl] = r.badge || _STATE_BADGE[r.state] || ["badge-dim", r.state || "—"];
         const netCls = r.net == null ? "" : (r.net >= 0 ? "up" : "down");
         const nTxt = r.n != null
@@ -2490,14 +2495,14 @@ function renderStrategies(d) {
                 <span class="badge ${cls}" title="${r.state_detail || ''}">${lbl}</span>
             </div>
             <div class="sc-spark">${_sparkSVG(r.equity, 220, 44)}</div>
-            <div class="sc-row"><span class="dim">Net</span><span class="num ${netCls}">${_fmtNet(r.net, r.net_unit)}</span>
+            <div class="sc-row"><span class="dim">Net</span><span class="num ${netCls}">${r.net_usd != null && r.net_unit !== "usd" ? _fmtNet(r.net_usd, "usd") : _fmtNet(r.net, r.net_unit)}</span>${r.net_usd != null && r.net_unit !== "usd" ? '<span class="tiny dim">' + _fmtNet(r.net, r.net_unit) + '</span>' : ""}
                 <span class="dim">APY</span>${_apyHtml(r)}</div>
             <div class="sc-row"><span class="dim">WR</span><span class="num">${r.wr != null ? r.wr + "%" : "—"}</span>
                 <span class="dim">Open</span><span class="num">${r.n_open || 0}${r.open_unreal_usd != null ? ' (' + _fmtNet(r.open_unreal_usd, "usd") + ')' : ''}</span></div>
             <div class="sc-row"><span class="dim">n</span><span class="num">${nTxt}</span>
                 <span class="dim">readout</span><span class="num">${roTxt}</span></div>
             ${histBadge}${_histHtml(r)}
-            ${r.kind === "historical" ? "" : '<div class="tiny dim" title="' + (r.state_detail || '') + '">' + (r.state_detail || "") + '</div>'}
+            ${r.kind === "historical" ? "" : '<div class="tiny dim sc-detail" title="' + (r.state_detail || '') + '">' + ((r.state_detail || "").replace(/^sem sinal( · )?/, "") || "—") + '</div>'}
             ${_armsHtml(r)}
             <div class="sc-foot dim" title="${r.prereg_state || ''}">${r.prereg_state || ''}</div>
         </div>`;

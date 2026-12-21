@@ -135,21 +135,56 @@ def test_unlock_open_row_exposes_structure(tmp_path, monkeypatch):
 HOUR = 3_600_000
 
 
+_RESMOM_DDL = """
+CREATE TABLE resmom_meta (k TEXT PRIMARY KEY, v TEXT, ts_ms INTEGER NOT NULL);
+CREATE TABLE resmom_rebalances (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, week_key_ms INTEGER NOT NULL,
+    arm TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+    universe_json TEXT NOT NULL, signals_json TEXT NOT NULL,
+    weights_json TEXT NOT NULL, turnover_usd REAL NOT NULL,
+    cost_usd REAL NOT NULL, flags_json TEXT, inputs_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ok', UNIQUE (week_key_ms, arm));
+CREATE TABLE resmom_positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, rebalance_id INTEGER NOT NULL,
+    arm TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
+    weight REAL NOT NULL, qty REAL NOT NULL, entry_px REAL NOT NULL,
+    entry_ms INTEGER NOT NULL, exit_px REAL, exit_ms INTEGER,
+    status TEXT NOT NULL DEFAULT 'open',
+    funding_usd REAL NOT NULL DEFAULT 0.0, pnl_usd REAL, close_reason TEXT);
+CREATE TABLE resmom_nav (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,
+    arm TEXT NOT NULL, nav_usd REAL NOT NULL, gross_usd REAL NOT NULL,
+    n_positions INTEGER NOT NULL, dd_pct REAL NOT NULL, legs_json TEXT);
+CREATE TABLE resmom_nulls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, week_key_ms INTEGER NOT NULL,
+    rebalance_id INTEGER NOT NULL, null_id INTEGER NOT NULL,
+    seed TEXT NOT NULL, weights_json TEXT NOT NULL, week_pnl_usd REAL,
+    nav_usd REAL NOT NULL, cost_usd REAL NOT NULL DEFAULT 0.0);
+CREATE TABLE resmom_marks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,
+    arm TEXT NOT NULL, symbol TEXT NOT NULL, mid REAL NOT NULL);
+CREATE TABLE resmom_funding (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,
+    event_ms INTEGER NOT NULL, arm TEXT NOT NULL, symbol TEXT NOT NULL,
+    rate REAL NOT NULL, notional_usd REAL NOT NULL, pnl_usd REAL NOT NULL);
+CREATE TABLE resmom_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL, ref_id INTEGER, data_json TEXT);
+"""
+
+
 def _mk_resmom_db(tmp_path: Path, rows) -> None:
     """rows: (arm, symbol, exit_ms, pnl_usd, reason)"""
     con = sqlite3.connect(str(tmp_path / "resmom_shadow.db"))
-    con.execute(
-        "CREATE TABLE resmom_positions (arm TEXT, symbol TEXT, side TEXT,"
-        " weight REAL, qty REAL, entry_px REAL, exit_px REAL, pnl_usd REAL,"
-        " funding_usd REAL, entry_ms INTEGER, exit_ms INTEGER,"
-        " close_reason TEXT, status TEXT)")
-    con.execute(
-        "CREATE TABLE resmom_nav (ts_ms INTEGER, arm TEXT, nav_usd REAL,"
-        " dd_pct REAL)")
+    con.executescript(_RESMOM_DDL)
     for arm, sym, ex, pnl, reason in rows:
         con.execute(
-            "INSERT INTO resmom_positions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'closed')",
-            (arm, sym, "long", 1.0, 100.0, 1.0, 1.1, pnl, 0.1, ex - 86_400_000, ex, reason))
+            "INSERT INTO resmom_positions (rebalance_id, arm, symbol, side,"
+            " weight, qty, entry_px, entry_ms, exit_px, exit_ms, status,"
+            " funding_usd, pnl_usd, close_reason)"
+            " VALUES (1,?,?, 'long', 1.0, 100.0, 1.0, ?, 1.1, ?, 'closed',"
+            " 0.1, ?, ?)",
+            (arm, sym, ex - 86_400_000, ex, pnl, reason))
     con.commit()
     con.close()
 
@@ -204,3 +239,27 @@ def test_non_rebalance_rows_never_grouped(tmp_path, monkeypatch):
     _mk_resmom_db(tmp_path, rows)
     feed = pt.build_trades_feed(now_ms=NOW)
     assert [t for t in feed if t.get("grouped")] == []
+
+
+def test_resmom_card_exposes_net_usd_alongside_pct(tmp_path, monkeypatch):
+    """The strategies grid mixes net units — ResMom is the only pct card.
+    Exposing the usd figure lets the UI show uniform dollar-primary nets."""
+    monkeypatch.setattr(pt, "_RESEARCH", tmp_path)
+    _mk_resmom_db(tmp_path, [])
+    con = sqlite3.connect(str(tmp_path / "resmom_shadow.db"))
+    # arm A nav: 10,000 notional -> 9,900 one week apart = -1.0% = -$100
+    con.execute("INSERT INTO resmom_nav (ts_ms, arm, nav_usd, gross_usd,"
+                " n_positions, dd_pct) VALUES (?, 'A', 10000.0, 0, 0, 0.0)",
+                (NOW - 8 * 86_400_000,))
+    con.execute("INSERT INTO resmom_nav (ts_ms, arm, nav_usd, gross_usd,"
+                " n_positions, dd_pct) VALUES (?, 'A', 9900.0, 0, 1, -1.0)",
+                (NOW - 60_000,))
+    con.execute("INSERT INTO resmom_positions (rebalance_id, arm, symbol,"
+                " side, weight, qty, entry_px, entry_ms, status)"
+                " VALUES (1, 'A', 'X', 'long', 1, 1, 1, 1, 'open')")
+    con.commit()
+    con.close()
+    card = pt._resmom_card(NOW)
+    assert card["net"] == pytest.approx(-1.0, rel=1e-2)
+    assert card["net_unit"] == "pct"
+    assert card["net_usd"] == pytest.approx(-100.0, rel=1e-2)
