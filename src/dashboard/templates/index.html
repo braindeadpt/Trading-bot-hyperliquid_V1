@@ -6,7 +6,7 @@
 <title>Hyperliquid Trading Bot Dashboard</title>
 <script src="socket.io.min.js"></script>
 <script src="static/lightweight-charts.standalone.production.js"></script>
-<link rel="stylesheet" href="static/dashboard.css?v=17">
+<link rel="stylesheet" href="static/dashboard.css?v=18">
 <style>
 /* Inline fallback — guaranteed to apply */
 :root {
@@ -849,6 +849,25 @@ function fmtNum(n, d=2) {
     if (Math.abs(num) < Math.pow(10, -d) / 2) num = 0;
     return num.toLocaleString("en-US", {minimumFractionDigits:d, maximumFractionDigits:d});
 }
+function fmtQty(n) {
+    if (n == null || n === undefined || isNaN(n)) return "—";
+    // fixed 4dp reads wrong at both ends: 204792.1360 STRK noise vs
+    // 0.0222 BTC precision — scale decimals to magnitude
+    const abs = Math.abs(Number(n));
+    const d = abs >= 1000 ? 0 : abs >= 100 ? 1 : abs >= 1 ? 2 : 4;
+    return fmtNum(n, d);
+}
+const _REASON_PT = {
+    time: "hold máximo", tp: "take profit", sl: "stop loss",
+    rebalance: "rebalance", closed: "fecho", invalidated: "invalidada",
+    funding_exit: "saída funding", delev_floor: "deleverage",
+    liquidated: "liquidada", gap_kill: "gap kill",
+    abort_unfilled: "sem fill", forced_stop: "stop forçado",
+};
+function fmtReason(r) {
+    if (!r) return "";
+    return _REASON_PT[r] || r;
+}
 function fmtPrice(n) {
     if (n == null || n === undefined || isNaN(n)) return "--";
     const abs = Math.abs(Number(n));
@@ -868,7 +887,12 @@ function fmtTime(ts) {
 
 function fmtDate(ts) {
     if (!ts) return "--";
-    return new Date(ts).toLocaleString("pt-PT", {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"});
+    const dt = new Date(ts);
+    const opts = {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"};
+    // a trade from last year reading "05/11" is indistinguishable from
+    // this November — disambiguate only when the year differs
+    if (dt.getFullYear() !== new Date().getFullYear()) opts.year = "2-digit";
+    return dt.toLocaleString("pt-PT", opts);
 }
 
 
@@ -2499,22 +2523,51 @@ function renderFeed(d) {
         tb.innerHTML = '<tr><td colspan="10" class="muted">Sem trades fechadas</td></tr>';
         return;
     }
-    tb.innerHTML = rows.map(t => {
+    window._feedExpanded = window._feedExpanded || new Set();
+    window._feedToggle = function (key) {
+        if (window._feedExpanded.has(key)) window._feedExpanded.delete(key);
+        else window._feedExpanded.add(key);
+        renderFeed(window._lastFeed || d);
+    };
+    window._lastFeed = d;
+    const cells = rows.map(t => {
         const pnl = t.pnl_usd;
         const cls = pnl == null ? "" : (pnl >= 0 ? "up" : "down");
         const isLf = (t.strat || "").startsWith("LF-");
         const leg = _twoLegTitle(t);
+        if (t.grouped) {
+            const key = (t.strat || "") + "|" + (t.exit_ms || 0);
+            const open = window._feedExpanded.has(key);
+            const legs = (t.legs || []).map(l => `<tr class="feed-leg">
+                <td></td><td></td>
+                <td class="dim">${l.symbol || "?"}</td><td class="dim">${l.side || ""}</td>
+                <td class="num dim">${l.size != null ? fmtQty(l.size) : "—"}</td>
+                <td class="num dim">${l.entry != null ? "$" + fmtPrice(l.entry) : "—"}</td>
+                <td class="num dim">${l.exit != null ? "$" + fmtPrice(l.exit) : "—"}</td>
+                <td class="num ${l.pnl_usd == null ? "" : (l.pnl_usd >= 0 ? "up" : "down")}">${l.pnl_usd != null ? _fmtNet(l.pnl_usd, "usd") : "—"}</td>
+                <td></td><td></td>
+            </tr>`).join("");
+            return `<tr class="feed-group" style="cursor:pointer" onclick="window._feedToggle('${key}')" title="batch de rebalance — clica para ${open ? "fechar" : "ver"} as ${t.n_legs} pernas">
+            <td class="tiny">${fmtDate(t.exit_ms)}</td>
+            <td>${t.strat || "?"}</td><td>${t.n_legs} alts ${open ? "▾" : "▸"}</td><td>—</td>
+            <td class="num">—</td><td class="num">—</td><td class="num">—</td>
+            <td class="num ${cls}">${pnl != null ? _fmtNet(pnl, "usd") : "—"}</td>
+            <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
+            <td class="tiny">${fmtReason(t.reason)}</td>
+        </tr>` + (open ? legs : "");
+        }
         return `<tr class="${isLf ? "lf-trade" : ""}"${leg ? ` title="${leg}"` : ""}>
             <td class="tiny">${fmtDate(t.exit_ms)}</td>
             <td>${t.strat || "?"}</td><td>${t.symbol || "?"}</td><td>${t.side || "?"}${leg ? ' <span class="tiny dim">2L</span>' : ""}</td>
-            <td class="num">${t.size != null ? fmtNum(t.size, 4) : "—"}</td>
+            <td class="num">${t.size != null ? fmtQty(t.size) : "—"}</td>
             <td class="num">${t.entry != null ? "$" + fmtPrice(t.entry) : "—"}</td>
             <td class="num">${t.exit != null ? "$" + fmtPrice(t.exit) : "—"}</td>
             <td class="num ${cls}">${pnl != null ? _fmtNet(pnl, "usd") : "—"}</td>
             <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
-            <td class="tiny">${t.reason || ""}</td>
+            <td class="tiny">${fmtReason(t.reason)}</td>
         </tr>`;
     }).join("");
+    tb.innerHTML = cells;
 }
 
 function renderArquivo(payload) {
@@ -2574,7 +2627,7 @@ function _smRender(d, name) {
     const opens = (d && d.open) || [];
     ot.innerHTML = opens.length ? opens.map(o => `<tr${o.hedge_notional_usd != null ? ` title="${_twoLegTitle(o)}"` : ""}>
         <td>${_armTag(o)}${o.symbol}</td><td>${o.side}${o.hedge_notional_usd != null ? `<div class="tiny dim">$${fmtNum(o.notional_usd || 0, 0)} + $${fmtNum(o.hedge_notional_usd, 0)} hedge</div>` : ""}</td>
-        <td class="num">${o.size != null ? fmtNum(o.size, 4) : "—"}</td>
+        <td class="num">${o.size != null ? fmtQty(o.size) : "—"}</td>
         <td class="num">${o.entry != null ? "$" + fmtPrice(o.entry) : "—"}</td>
         <td class="num">${o.mark != null ? "$" + fmtPrice(o.mark) : "—"}</td>
         <td class="num ${o.unreal_usd == null ? "" : (o.unreal_usd >= 0 ? "up" : "down")}">${o.unreal_usd != null ? _fmtNet(o.unreal_usd, "usd") : "—"}</td>
@@ -2587,13 +2640,13 @@ function _smRender(d, name) {
     const closed = (d && d.closed) || [];
     ct.innerHTML = closed.length ? closed.map(t => `<tr${t.hedge_notional_usd != null ? ` title="${_twoLegTitle(t)}"` : ""}>
         <td class="tiny">${fmtDate(t.exit_ms)}</td><td>${_armTag(t)}${t.symbol}</td><td>${t.side}${t.hedge_notional_usd != null ? `<div class="tiny dim">$${fmtNum(t.notional_usd || 0, 0)} + $${fmtNum(t.hedge_notional_usd, 0)} hedge</div>` : ""}</td>
-        <td class="num">${t.size != null ? fmtNum(t.size, 4) : "—"}</td>
+        <td class="num">${t.size != null ? fmtQty(t.size) : "—"}</td>
         <td class="num">${t.entry != null ? "$" + fmtPrice(t.entry) : "—"}</td>
         <td class="num">${t.exit != null ? "$" + fmtPrice(t.exit) : "—"}</td>
         <td class="num ${t.pnl_usd == null ? "" : (t.pnl_usd >= 0 ? "up" : "down")}">${t.pnl_usd != null ? _fmtNet(t.pnl_usd, "usd") : "—"}${t.pnl_pct != null ? `<div class="tiny dim">${(t.pnl_pct >= 0 ? "+" : "") + fmtNum(t.pnl_pct, 2)}%</div>` : ""}</td>
         <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
         <td class="num">${t.fees_usd != null ? fmtNum(t.fees_usd, 2) : "—"}</td>
-        <td class="tiny">${t.reason || ""}</td>
+        <td class="tiny">${fmtReason(t.reason)}</td>
     </tr>`).join("") : '<tr><td colspan="10" class="muted">Sem trades fechadas</td></tr>';
     const ttl = document.getElementById("sm-title");
     const _card = (window._lastStratCards || []).find(r => r.id === _smSid);

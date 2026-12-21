@@ -1365,7 +1365,66 @@ def build_trades_feed(limit: int = 60,
         pass
 
     feed.sort(key=lambda t: t.get("exit_ms") or 0, reverse=True)
+    feed = _collapse_rebalance_batches(feed)
     return feed[:max(1, int(limit))]
+
+
+def _collapse_rebalance_batches(rows: List[Dict[str, Any]]
+                                ) -> List[Dict[str, Any]]:
+    """Group same-batch rebalance spam into one expandable row.
+
+    ResMom rebalances its whole alt basket in a single daily batch —
+    in production 44 of the last 60 feed rows were two such batches,
+    drowning every other strategy's trades. Rows sharing (strat, reason
+    "rebalance", hour bucket) collapse into one row with summed pnl and
+    the individual legs embedded for expansion. Batches smaller than 3
+    rows are honest as-is and stay individual; non-rebalance rows are
+    never grouped. The group sits at the position of its newest leg.
+    """
+    batches: Dict[Tuple[Any, int], List[Dict[str, Any]]] = {}
+    for t in rows:
+        if t.get("reason") == "rebalance" and t.get("exit_ms"):
+            key = (t.get("strat"), int(t["exit_ms"]) // 3_600_000)
+            batches.setdefault(key, []).append(t)
+    grouped = {k for k, v in batches.items() if len(v) >= 3}
+    if not grouped:
+        return rows
+    out: List[Dict[str, Any]] = []
+    emitted: set = set()
+    for t in rows:
+        key = None
+        if t.get("reason") == "rebalance" and t.get("exit_ms"):
+            key = (t.get("strat"), int(t["exit_ms"]) // 3_600_000)
+        if key is None or key not in grouped:
+            out.append(t)
+            continue
+        if key in emitted:
+            continue
+        emitted.add(key)
+        members = sorted(batches[key],
+                         key=lambda m: float(m.get("pnl_usd") or 0.0))
+        pnl = sum(float(m.get("pnl_usd") or 0.0) for m in members)
+        fund_vals = [m.get("funding_usd") for m in members]
+        fund = (round(sum(float(f) for f in fund_vals), 6)
+                if all(f is not None for f in fund_vals) else None)
+        entries = [int(m["entry_ms"]) for m in members if m.get("entry_ms")]
+        out.append({
+            "strat": members[0].get("strat"),
+            "symbol": None, "side": None,
+            "size": None, "entry": None, "exit": None,
+            "pnl_usd": round(pnl, 6), "pnl_pct": None,
+            "funding_usd": fund, "fees_usd": None,
+            "entry_ms": min(entries) if entries else None,
+            "exit_ms": max(int(m["exit_ms"]) for m in members),
+            "reason": "rebalance",
+            "grouped": True, "n_legs": len(members),
+            "legs": [{
+                "symbol": m.get("symbol"), "side": m.get("side"),
+                "size": m.get("size"), "entry": m.get("entry"),
+                "exit": m.get("exit"), "pnl_usd": m.get("pnl_usd"),
+            } for m in members],
+        })
+    return out
 
 
 # ── Liquidate.Fun · modelos M1–M3 — paper experiment dashboard ──────────

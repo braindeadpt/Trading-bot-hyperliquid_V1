@@ -499,7 +499,7 @@ def test_lf_template_has_models_card_route_experiment_badge_and_s3_units():
     assert "pp/8h" in html
     assert "±0.005" in html
     assert "theta1" in html and "theta2" in html
-    assert "dashboard.css?v=17" in html
+    assert "dashboard.css?v=18" in html
 
 
 def test_liquidatefun_models_endpoint_registered():
