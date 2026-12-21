@@ -560,7 +560,7 @@ th { font-size: 10px; }
     </div>
     <div class="g-8">
         <div class="panel trades-panel" style="max-height:none;height:100%;min-height:220px;">
-            <div class="panel-header">Trade History <span class="dim">Last 50</span>
+            <div class="panel-header">Trade History <span class="dim">Last 50</span> <span class="dim tiny" id="trades-age"></span>
                 <span class="dim tiny" id="trades-liq-count" style="margin-left:8px;" title="Trades fechados por liquidation stop-out (flush valida o side)"></span>
                 <span id="trades-filter-stats" class="tiny" style="margin-left:8px;" title="n e net PnL dos trades do filtro IV activo (fechados)"></span>
                 <span style="margin-left:auto;">
@@ -867,6 +867,15 @@ const _REASON_PT = {
 function fmtReason(r) {
     if (!r) return "";
     return _REASON_PT[r] || r;
+}
+function fmtSym(sym) {
+    if (!sym) return "?";
+    // display-only normalisation: raw Binance perp symbols (1000PEPEUSDT)
+    // next to HL names (kPEPE) read as different assets when they are
+    // the same thing
+    let x = String(sym).replace(/USDT$/, "");
+    x = x.replace(/^1000([A-Z]+)$/, "k$1");
+    return x;
 }
 function fmtPrice(n) {
     if (n == null || n === undefined || isNaN(n)) return "--";
@@ -1188,7 +1197,7 @@ function renderHypotheses(payload) {
             <td class="num">${nTxt}</td>
             <td class="num">${h.n_clustered != null ? h.n_clustered : "—"}</td>
             <td class="num">${h.rate_per_day != null ? h.rate_per_day.toFixed(2) : "—"}</td>
-            <td>${fd(h.eta_ms)}</td>
+            <td${h.eta_ms && h.expiry_ms && h.eta_ms > h.expiry_ms ? ' style="color:var(--yellow);font-weight:700;" title="ETA posterior ao expiry — ao ritmo actual nunca completa dentro da janela pré-registada"' : ""}>${fd(h.eta_ms)}${h.eta_ms && h.expiry_ms && h.eta_ms > h.expiry_ms ? " ⚠" : ""}</td>
             <td>${fd(h.expiry_ms)}</td>
             <td>${sealTxt}</td>
         </tr>`;
@@ -1281,7 +1290,7 @@ function renderDecisionFeed(data) {
         const confTxt = s.confidence != null ? ' <span class="dim">' + (s.confidence * 100).toFixed(0) + '%</span>' : "";
         const det = s.stage_detail ? ' <span class="dim">' + s.stage_detail + '</span>' : "";
         return `<div class="stream-item">
-            <span class="stream-time">${fmtTime(s.ts)}</span>
+            <span class="stream-time">${fmtDate(s.ts)}</span>
             <span class="stream-symbol">${s.symbol}</span>
             <span class="${sideClass}">${(s.side || "--").toUpperCase()}</span>
             <span class="muted">${s.strategy || "?"}${confTxt}</span>
@@ -1539,13 +1548,13 @@ function renderPositions(data) {
         const unrealClass = unreal >= 0 ? "up" : "down";
         const ivTip = ivTipTxt(p.iv_percentile, p.iv_threshold, p.iv_class);
         return `<tr title="${ivTip}">
-            <td><span class="highlight">${p.symbol}</span></td>
+            <td><span class="highlight" title="${p.symbol}">${fmtSym(p.symbol)}</span></td>
             <td class="${sideClass}">${p.side ? p.side.toUpperCase() : "--"}</td>
             <td class="num">${fmtNum(p.size, 6)}</td>
             <td class="num">$${fmtPrice(p.entry_price)}</td>
             <td class="num">$${fmtPrice(p.current_price)}</td>
             <td class="num ${pnlClass}">${pnl.toFixed(2)}%</td>
-            <td class="num ${unrealClass}">${(unreal >= 0 ? "+" : "") + "$" + fmtNum(Math.abs(unreal))}</td>
+            <td class="num ${unrealClass}">${_fmtNet(unreal, "usd")}</td>
             <td class="muted tiny">${p.strategy || "?"}</td>
             <td class="num tiny">${p.stop_loss != null ? "$" + fmtNum(p.stop_loss) : "—"}</td>
             <td class="num tiny">${p.take_profit != null ? "$" + fmtNum(p.take_profit) : "—"}</td>
@@ -1651,17 +1660,25 @@ function renderTrades(data) {
         tbody.innerHTML = `<tr><td colspan="14" class="muted" style="text-align:center;">${empty}</td></tr>`;
         return;
     }
+    const ageEl = document.getElementById("trades-age");
+    if (ageEl && _tradesAll.length) {
+        const newest = Math.max(..._tradesAll.map(t => t.entry_time || 0));
+        const ageD = newest ? Math.floor((Date.now() - newest) / 86400000) : 0;
+        ageEl.textContent = ageD >= 2 ? "· último há " + ageD + "d — arquivo" : "";
+        ageEl.style.color = ageD >= 2 ? "var(--yellow)" : "";
+    }
     tbody.innerHTML = filtered.map(t => {
         const isOpen = t.status === "open";
         const pnl = typeof t.pnl_usd === "number" ? t.pnl_usd : 0;
         const pnlClass = isOpen ? "" : (pnl > 0 ? "up" : pnl < 0 ? "down" : "");
         const sideClass = t.side === "long" ? "up" : "down";
         const entryTime = t.entry_time ? fmtDate(t.entry_time) : "--";
-        const pnlDisplay = isOpen ? "<span class='muted'>—</span>" : ((pnl >= 0 ? "+" : "") + "$" + Math.abs(pnl).toFixed(2));
-        const pnlPctDisplay = isOpen ? "<span class='muted'>—</span>" : ((t.pnl_pct >= 0 ? "+" : "") + ((t.pnl_pct || 0) * 100).toFixed(2) + "%");
+        const pnlDisplay = isOpen ? "<span class='muted'>—</span>" : _fmtNet(pnl, "usd");
+        const pnlPct = (t.pnl_pct || 0) * 100;
+        const pnlPctDisplay = isOpen ? "<span class='muted'>—</span>" : ((pnlPct >= 0 ? "+" : "") + fmtNum(pnlPct, 2) + "%");
         const statusBadge = isOpen ? '<span class="pill pill-pending">OPEN</span>' : '<span class="pill pill-executed">CLOSED</span>';
         const fund = typeof t.funding_paid === "number" ? t.funding_paid : 0;
-        const fundDisplay = fund === 0 ? "<span class='muted'>0.00</span>" : ((fund >= 0 ? "+" : "") + "$" + Math.abs(fund).toFixed(2));
+        const fundDisplay = fund === 0 ? "<span class='muted'>0.00</span>" : _fmtNet(fund, "usd");
         const fundClass = fund > 0 ? "down" : (fund < 0 ? "up" : "muted");
         const ivTip = ivTipTxt(t.iv_percentile, t.iv_threshold, t.iv_class);
         const liqBadge = t.exit_reason === "liquidation_stop_out"
@@ -1669,7 +1686,7 @@ function renderTrades(data) {
             : (t.exit_reason || (isOpen ? "● Active" : ""));
         return `<tr style="${isOpen ? 'background:rgba(0,229,255,0.03);' : ''}" title="Funding paid: $${fund.toFixed(4)} · ${ivTip}">
             <td class="muted tiny">${entryTime}</td>
-            <td><span class="highlight">${t.symbol}</span></td>
+            <td><span class="highlight" title="${t.symbol}">${fmtSym(t.symbol)}</span></td>
             <td class="${sideClass}">${t.side ? t.side.toUpperCase() : "--"}</td>
             <td class="num">$${fmtNum(t.entry_price)}</td>
             <td class="num">${t.exit_price != null ? "$" + fmtNum(t.exit_price) : "<span class='muted'>—</span>"}</td>
