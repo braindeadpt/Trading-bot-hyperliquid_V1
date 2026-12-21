@@ -312,7 +312,8 @@ def test_open_position_stale_mark_hides_unreal_instead_of_freezing_it(
     con.close()
     write_start_gate(tmp_path / "experiment_start.json")
     write_thetas(tmp_path / "thetas.json")
-    mk_recorder_with_mid(tmp_path / "recorder.db", ts_ms=NOW - 2 * 60_000)
+    # older than two full tape cycles (2x300s) = recorder broken
+    mk_recorder_with_mid(tmp_path / "recorder.db", ts_ms=NOW - 700_000)
     monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
 
     row = {r["model"]: r for r in pt.build_liquidatefun_models_payload(NOW)["rows"]}["M1"]
@@ -411,7 +412,8 @@ def test_unified_feed_contains_lf_trade_reason_and_funding(tmp_path, monkeypatch
     assert len(rows) == 1
     assert rows[0]["strat"] == "LF-M1"
     assert rows[0]["reason"] == "sl"
-    assert rows[0]["funding_usd"] == pytest.approx(-0.12)
+    # ledger -0.12 (income) displays income-positive as +0.12
+    assert rows[0]["funding_usd"] == pytest.approx(0.12)
 
 
 # ── recolha corrections: real DB growth + S units ────────────────────────

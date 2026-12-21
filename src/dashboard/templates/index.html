@@ -299,7 +299,7 @@ th { font-size: 10px; }
                 <tr>
                     <th>Time</th><th>Strat</th><th>Sym</th><th>Side</th>
                     <th class="num">Size</th><th class="num">Entry</th><th class="num">Exit</th>
-                    <th class="num">PnL</th><th class="num">Fund</th><th>Reason</th>
+                    <th class="num">PnL</th><th class="num" title="funding durante o hold — + recebido / − pago">Fund</th><th>Reason</th>
                 </tr>
             </thead>
             <tbody id="feed-tbody">
@@ -695,7 +695,7 @@ th { font-size: 10px; }
         <div class="sys-col-title" style="margin-top:10px;">Trades fechadas</div>
         <div style="overflow:auto;max-height:260px;">
             <table>
-                <thead><tr><th>Time</th><th>Sym</th><th>Side</th><th class="num">Size</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">PnL</th><th class="num">Fund</th><th class="num">Fees</th><th>Reason</th></tr></thead>
+                <thead><tr><th>Time</th><th>Sym</th><th>Side</th><th class="num">Size</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">PnL</th><th class="num" title="funding — + recebido / − pago">Fund</th><th class="num">Fees</th><th>Reason</th></tr></thead>
                 <tbody id="sm-closed-tbody"></tbody>
             </table>
         </div>
@@ -842,7 +842,12 @@ let lastSocketLatency = null;
 
 function fmtNum(n, d=2) {
     if (n == null || n === undefined || isNaN(n)) return "--";
-    return Number(n).toLocaleString("en-US", {minimumFractionDigits:d, maximumFractionDigits:d});
+    let num = Number(n);
+    // negative-zero artifact: a value that rounds to zero at this
+    // precision renders unsigned — "$-0.00" reads as an error, not as
+    // "too small to see"
+    if (Math.abs(num) < Math.pow(10, -d) / 2) num = 0;
+    return num.toLocaleString("en-US", {minimumFractionDigits:d, maximumFractionDigits:d});
 }
 function fmtPrice(n) {
     if (n == null || n === undefined || isNaN(n)) return "--";
@@ -1956,12 +1961,23 @@ function renderClosed(rows) {
         </div>`;
     }).join("");
 }
+function _signCls(v) {
+    if (v == null) return "";
+    const num = Number(v);
+    if (Math.abs(num) < 0.005) return "muted";
+    return num > 0 ? "up" : "down";
+}
 function _fmtNet(v, unit) {
     if (v == null) return "—";
-    const sign = v > 0 ? "+" : "";
-    if (unit === "pct") return sign + fmtNum(v, 2) + "%";
-    if (unit === "bps") return sign + fmtNum(v, 1) + "bp";
-    return sign + "$" + fmtNum(v, 2);
+    const num = Number(v);
+    // tiny values round to unsigned zero at display precision (fmtNum
+    // rule) — they must not carry a sign either
+    const visNeg = num < 0 && Math.abs(num) >= Math.pow(10, -2) / 2;
+    const sign = visNeg ? "-" : (num > 0 ? "+" : "");
+    const abs = Math.abs(num);
+    if (unit === "pct") return sign + fmtNum(abs, 2) + "%";
+    if (unit === "bps") return sign + fmtNum(abs, 1) + "bp";
+    return sign + "$" + fmtNum(abs, 2);
 }
 function _apyHtml(r) {
     if (r.apy == null) return '<span class="num">—</span>';
@@ -2464,6 +2480,17 @@ function renderStrategies(d) {
     }).join("");
 }
 
+// two-leg structures (UnlockShort): the size column shows token-leg
+// units like every other row; the full structure rides as a tooltip and
+// a dim suffix so the hedge leg is never mistaken for the position size.
+function _twoLegTitle(t) {
+    if (t == null || t.hedge_notional_usd == null) return "";
+    const n = t.notional_usd != null ? t.notional_usd : 0;
+    const h = t.hedge_notional_usd;
+    const b = t.beta != null ? " β" + Number(t.beta).toFixed(2) : "";
+    return "2 pernas: short $" + fmtNum(n, 0) + " " + (t.symbol || "")
+        + " + long hedge $" + fmtNum(h, 0) + " BTC" + b;
+}
 function renderFeed(d) {
     const tb = document.getElementById("feed-tbody");
     if (!tb) return;
@@ -2476,14 +2503,15 @@ function renderFeed(d) {
         const pnl = t.pnl_usd;
         const cls = pnl == null ? "" : (pnl >= 0 ? "up" : "down");
         const isLf = (t.strat || "").startsWith("LF-");
-        return `<tr class="${isLf ? "lf-trade" : ""}">
+        const leg = _twoLegTitle(t);
+        return `<tr class="${isLf ? "lf-trade" : ""}"${leg ? ` title="${leg}"` : ""}>
             <td class="tiny">${fmtDate(t.exit_ms)}</td>
-            <td>${t.strat || "?"}</td><td>${t.symbol || "?"}</td><td>${t.side || "?"}</td>
+            <td>${t.strat || "?"}</td><td>${t.symbol || "?"}</td><td>${t.side || "?"}${leg ? ' <span class="tiny dim">2L</span>' : ""}</td>
             <td class="num">${t.size != null ? fmtNum(t.size, 4) : "—"}</td>
             <td class="num">${t.entry != null ? "$" + fmtPrice(t.entry) : "—"}</td>
             <td class="num">${t.exit != null ? "$" + fmtPrice(t.exit) : "—"}</td>
-            <td class="num ${cls}">${pnl != null ? (pnl >= 0 ? "+" : "") + "$" + fmtNum(pnl, 2) : "—"}</td>
-            <td class="num">${t.funding_usd != null ? "$" + fmtNum(t.funding_usd, 2) : "—"}</td>
+            <td class="num ${cls}">${pnl != null ? _fmtNet(pnl, "usd") : "—"}</td>
+            <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
             <td class="tiny">${t.reason || ""}</td>
         </tr>`;
     }).join("");
@@ -2544,8 +2572,8 @@ function _smRender(d, name) {
         <span class="dim">readout</span><span class="num">${cards.readout_ms ? fmtDay(cards.readout_ms) : "—"}</span></div>` : "";
     const ot = document.getElementById("sm-open-tbody");
     const opens = (d && d.open) || [];
-    ot.innerHTML = opens.length ? opens.map(o => `<tr>
-        <td>${_armTag(o)}${o.symbol}</td><td>${o.side}</td>
+    ot.innerHTML = opens.length ? opens.map(o => `<tr${o.hedge_notional_usd != null ? ` title="${_twoLegTitle(o)}"` : ""}>
+        <td>${_armTag(o)}${o.symbol}</td><td>${o.side}${o.hedge_notional_usd != null ? `<div class="tiny dim">$${fmtNum(o.notional_usd || 0, 0)} + $${fmtNum(o.hedge_notional_usd, 0)} hedge</div>` : ""}</td>
         <td class="num">${o.size != null ? fmtNum(o.size, 4) : "—"}</td>
         <td class="num">${o.entry != null ? "$" + fmtPrice(o.entry) : "—"}</td>
         <td class="num">${o.mark != null ? "$" + fmtPrice(o.mark) : "—"}</td>
@@ -2557,13 +2585,13 @@ function _smRender(d, name) {
         + ((d && d.dd && d.dd.length) ? '<div class="tiny dim">max DD ' + Math.min(...d.dd.map(p => p[1])).toFixed(1) + '%</div>' : "");
     const ct = document.getElementById("sm-closed-tbody");
     const closed = (d && d.closed) || [];
-    ct.innerHTML = closed.length ? closed.map(t => `<tr>
-        <td class="tiny">${fmtDate(t.exit_ms)}</td><td>${_armTag(t)}${t.symbol}</td><td>${t.side}</td>
+    ct.innerHTML = closed.length ? closed.map(t => `<tr${t.hedge_notional_usd != null ? ` title="${_twoLegTitle(t)}"` : ""}>
+        <td class="tiny">${fmtDate(t.exit_ms)}</td><td>${_armTag(t)}${t.symbol}</td><td>${t.side}${t.hedge_notional_usd != null ? `<div class="tiny dim">$${fmtNum(t.notional_usd || 0, 0)} + $${fmtNum(t.hedge_notional_usd, 0)} hedge</div>` : ""}</td>
         <td class="num">${t.size != null ? fmtNum(t.size, 4) : "—"}</td>
         <td class="num">${t.entry != null ? "$" + fmtPrice(t.entry) : "—"}</td>
         <td class="num">${t.exit != null ? "$" + fmtPrice(t.exit) : "—"}</td>
-        <td class="num ${t.pnl_usd == null ? "" : (t.pnl_usd >= 0 ? "up" : "down")}">${t.pnl_usd != null ? _fmtNet(t.pnl_usd, "usd") : "—"}</td>
-        <td class="num">${t.funding_usd != null ? "$" + fmtNum(t.funding_usd, 2) : "—"}</td>
+        <td class="num ${t.pnl_usd == null ? "" : (t.pnl_usd >= 0 ? "up" : "down")}">${t.pnl_usd != null ? _fmtNet(t.pnl_usd, "usd") : "—"}${t.pnl_pct != null ? `<div class="tiny dim">${(t.pnl_pct >= 0 ? "+" : "") + fmtNum(t.pnl_pct, 2)}%</div>` : ""}</td>
+        <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
         <td class="num">${t.fees_usd != null ? fmtNum(t.fees_usd, 2) : "—"}</td>
         <td class="tiny">${t.reason || ""}</td>
     </tr>`).join("") : '<tr><td colspan="10" class="muted">Sem trades fechadas</td></tr>';

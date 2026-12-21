@@ -35,6 +35,14 @@ _LIVE = ROOT / "data" / "live"
 _MS_DAY = 86_400_000
 _MS_YEAR = 365.25 * _MS_DAY
 _SPARK_MAX = 120          # sparkline point cap per series
+# Display-layer freshness for LF position marks. The recorder tape writes
+# one mid per coin every MIDS_PERIOD_S (300s, prereg-frozen), so the
+# freshest reproducible mark is routinely up to 300s old — the 60s
+# decision-time threshold (FRESHNESS_MID_MS) would hide unrealized PnL
+# ~80% of the time. Display staleness must mean "recorder broken", i.e.
+# more than two full tape cycles without a write. Kept in sync with
+# recorder.MIDS_PERIOD_S by tests/test_dashboard_data_integrity.py.
+_LF_DISPLAY_MARK_STALE_MS = 600_000
 # Per-ledger staleness thresholds — each writer has its own cadence
 # (hourly verdicts, minutely marks, daily nav), so one global window
 # would either false-alarm slow writers or miss dead fast ones.
@@ -495,30 +503,47 @@ def _unlock_detail(now_ms: int) -> Dict[str, Any]:
     if con is None:
         return out
     try:
+        from src.research.unlock_shadow.spec import (
+            NOTIONAL_USD as _UNLOCK_NOTIONAL_USD)
         for e in con.execute(
                 "SELECT token, hedge_notional_usd, tok_px_in, btc_px_in,"
-                " window_start_ms FROM unlock_sims"
+                " beta, window_start_ms FROM unlock_sims"
                 " WHERE kind='event' AND state='open'").fetchall():
+            tok_in = float(e["tok_px_in"] or 0.0)
             out["open"].append({
                 "symbol": e["token"], "side": "short/hedge",
-                "size": e["hedge_notional_usd"], "entry": e["tok_px_in"],
+                # token leg in units — the dominant leg ($10k notional per
+                # the frozen spec); hedge leg exposed alongside
+                "size": round(_UNLOCK_NOTIONAL_USD / tok_in, 4) if tok_in else None,
+                "notional_usd": _UNLOCK_NOTIONAL_USD,
+                "hedge_notional_usd": e["hedge_notional_usd"],
+                "beta": e["beta"],
+                "entry": e["tok_px_in"],
                 "mark": None, "unreal_usd": None,
                 "entry_ms": e["window_start_ms"]})
         cum = 0.0
         for e in con.execute(
                 "SELECT token, hedge_notional_usd, tok_px_in, tok_px_out,"
                 " gross_usd, fees_usd, funding_tok_usd, funding_btc_usd,"
-                " net_usd, net_bps, priced_in_ms, priced_out_ms, state"
+                " net_usd, net_bps, beta, priced_in_ms, priced_out_ms, state"
                 " FROM unlock_sims WHERE kind='event'"
                 " AND state IN ('closed','invalidated')"
                 " ORDER BY priced_out_ms DESC LIMIT 200").fetchall():
             fund = (float(e["funding_tok_usd"] or 0.0)
                     + float(e["funding_btc_usd"] or 0.0))
+            tok_in = float(e["tok_px_in"] or 0.0)
+            net_bps = float(e["net_bps"]) if e["net_bps"] is not None else None
             out["closed"].append({
                 "symbol": e["token"], "side": "short/hedge",
-                "size": e["hedge_notional_usd"], "entry": e["tok_px_in"],
+                "size": round(_UNLOCK_NOTIONAL_USD / tok_in, 4) if tok_in else None,
+                "notional_usd": _UNLOCK_NOTIONAL_USD,
+                "hedge_notional_usd": e["hedge_notional_usd"],
+                "beta": e["beta"],
+                "entry": e["tok_px_in"],
                 "exit": e["tok_px_out"], "pnl_usd": e["net_usd"],
-                "pnl_pct": None, "funding_usd": round(fund, 4),
+                # net_bps is vs the $10k token notional — direct pct
+                "pnl_pct": round(net_bps / 100.0, 4) if net_bps is not None else None,
+                "funding_usd": round(fund, 4),
                 "fees_usd": e["fees_usd"], "entry_ms": e["priced_in_ms"],
                 "exit_ms": e["priced_out_ms"], "reason": e["state"]})
             if e["priced_out_ms"] and e["state"] == "closed":
@@ -1745,7 +1770,7 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
         mark_ts = mark_info.get("ts_ms") if mark_info else None
         mark_age_ms = now_ms - int(mark_ts) if mark_ts is not None else None
         mark_fresh = (mark is not None and mark_age_ms is not None
-                      and mark_age_ms <= FRESHNESS_MID_MS)
+                      and mark_age_ms <= _LF_DISPLAY_MARK_STALE_MS)
         unreal = None
         if mark is not None and mark_fresh:
             unreal = round(_lf_gross_unreal(
@@ -1759,7 +1784,9 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
             "mark": mark, "mark_ts_ms": mark_ts,
             "mark_age_ms": mark_age_ms, "mark_fresh": mark_fresh,
             "unreal_usd": unreal,
-            "funding_usd": round(float(p.get("funding_usd") or 0.0), 6),
+            # ledger sign: positive = cost paid. Display convention is
+            # income-positive, so invert at the read layer.
+            "funding_usd": round(-float(p.get("funding_usd") or 0.0), 6),
         })
     marked_unreal = [p["unreal_usd"] for p in positions if p["unreal_usd"] is not None]
     open_unreal = (round(sum(marked_unreal), 4)
@@ -2157,7 +2184,7 @@ def _lf_detail_model(model: str, now_ms: int) -> Dict[str, Any]:
             mark = mark_info.get("mid") if mark_info else None
             mark_ts = mark_info.get("ts_ms") if mark_info else None
             mark_fresh = (mark is not None and mark_ts is not None
-                          and now_ms - int(mark_ts) <= FRESHNESS_MID_MS)
+                          and now_ms - int(mark_ts) <= _LF_DISPLAY_MARK_STALE_MS)
             unreal = None
             if mark is not None and mark_fresh:
                 unreal = round(_lf_gross_unreal(
@@ -2191,7 +2218,8 @@ def _lf_detail_model(model: str, now_ms: int) -> Dict[str, Any]:
                 "entry": t["entry_price"], "exit": t["exit_price"],
                 "pnl_usd": round(pnl, 6),
                 "pnl_pct": round(100.0 * pnl / notional, 4) if notional else None,
-                "funding_usd": t["funding_usd"],
+                # ledger positive = cost; display income-positive
+                "funding_usd": round(-float(t["funding_usd"] or 0.0), 6),
                 "fees_usd": round(float(t["entry_fee_usd"]) + float(t["exit_fee_usd"]), 6),
                 "entry_ms": t["entry_ts_ms"], "exit_ms": t["exit_ts_ms"],
                 "reason": t["exit_reason"]})
