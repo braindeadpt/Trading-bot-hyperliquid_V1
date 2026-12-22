@@ -6,7 +6,7 @@
 <title>Hyperliquid Trading Bot Dashboard</title>
 <script src="socket.io.min.js"></script>
 <script src="static/lightweight-charts.standalone.production.js"></script>
-<link rel="stylesheet" href="static/dashboard.css?v=19">
+<link rel="stylesheet" href="static/dashboard.css?v=20">
 <style>
 /* Inline fallback — guaranteed to apply */
 :root {
@@ -187,37 +187,37 @@ th { font-size: 10px; }
     </div>
 </div>
 
-<!-- KPI BAR -->
-<div class="kpi-bar" id="kpi-bar">
-    <div class="kpi-cell">
-        <span class="label">Capital</span>
-        <span class="value" id="kpi-capital">$--</span>
-        <span class="sub" id="kpi-capital-time">--</span>
+<!-- HERO STRIP — os números que importam, com hierarquia real -->
+<div class="hero" id="kpi-bar">
+    <div class="hero-block">
+        <span class="hero-label">Capital</span>
+        <span class="hero-value" id="kpi-capital">$--</span>
+        <span class="hero-sub" id="kpi-capital-time">--</span>
     </div>
-    <div class="kpi-cell">
-        <span class="label">Today P&amp;L</span>
-        <span class="value" id="kpi-daily-total">$--</span>
-        <span class="sub" title="Closed trades + funding today vs open-position mark">
-            Closed <span id="kpi-daily-realized">$--</span>
-            · Open <span id="kpi-daily-unrealized">$--</span>
+    <div class="hero-block">
+        <span class="hero-label">P&amp;L hoje</span>
+        <span class="hero-value" id="kpi-daily-total">$--</span>
+        <span class="hero-sub" title="Closed trades + funding today vs open-position mark">
+            fechado <span id="kpi-daily-realized">$--</span>
+            · aberto <span id="kpi-daily-unrealized">$--</span>
             <span id="kpi-realized-pct" style="display:none;"></span>
         </span>
     </div>
-    <div class="kpi-cell">
-        <span class="label">Positions</span>
-        <span class="value" id="kpi-open-pos">--</span>
-        <span class="sub" id="kpi-trades-count">Today: -- · Total: --</span>
+    <div class="hero-block">
+        <span class="hero-label">Posições</span>
+        <span class="hero-value hero-value-mid" id="kpi-open-pos">--</span>
+        <span class="hero-sub" id="kpi-trades-count">hoje: -- · total: --</span>
         <span id="kpi-unrealized-hint" style="display:none;"></span>
     </div>
-    <div class="kpi-cell">
-        <span class="label">Max Drawdown</span>
-        <span class="value" id="kpi-max-dd">--%</span>
-        <span class="sub" title="Peak-to-trough from peak equity this session — not the circuit-breaker limit">Observed</span>
+    <div class="hero-block">
+        <span class="hero-label">Max drawdown</span>
+        <span class="hero-value hero-value-mid" id="kpi-max-dd">--%</span>
+        <span class="hero-sub" title="Peak-to-trough from peak equity this session — not the circuit-breaker limit">observado na sessão</span>
     </div>
-    <div class="kpi-cell">
-        <span class="label">Engine</span>
-        <span class="value" id="kpi-engine">--</span>
-        <span class="sub" id="kpi-latency">Socket: --</span>
+    <div class="hero-block hero-block-engine">
+        <span class="hero-label">Engine</span>
+        <span class="hero-value hero-value-mid" id="kpi-engine">--</span>
+        <span class="hero-sub" id="kpi-latency">socket --</span>
     </div>
 </div>
 
@@ -226,17 +226,16 @@ th { font-size: 10px; }
     <div class="alert-items" id="alert-items"></div>
 </div>
 
-<!-- TOPBAR — saúde do sistema: preço vivo, latência feed, serviços, candle, disco -->
-<div class="panel" id="topbar-panel">
-    <div class="topbar">
-        <div class="tb-cell" title="Último close BTC (candles_1m)"><span class="tb-label">BTC</span><span class="tb-val tb-num" id="tb-px-BTC">--</span></div>
-        <div class="tb-cell" title="Último close ETH (candles_1m)"><span class="tb-label">ETH</span><span class="tb-val tb-num" id="tb-px-ETH">--</span></div>
-        <div class="tb-cell" title="Último close SOL (candles_1m)"><span class="tb-label">SOL</span><span class="tb-val tb-num" id="tb-px-SOL">--</span></div>
-        <div class="tb-cell" title="Idade do último evento de mercado processado"><span class="tb-label">Feed</span><span class="tb-val" id="tb-feed">--</span></div>
-        <div class="tb-cell" title="Idade do candle 1m mais antigo"><span class="tb-label">Candle</span><span class="tb-val" id="tb-candle">--</span></div>
-        <div class="tb-cell" title="Serviços de escrita vivos: engine + 6 ledgers"><span class="tb-label">Serviços</span><span class="tb-val" id="tb-svc">--</span></div>
-        <div class="tb-cell" title="Disco da partição /data"><span class="tb-label">Disco</span><span class="tb-val" id="tb-disk">--</span></div>
-    </div>
+<!-- TICKER — preços + saúde do sistema numa linha fina -->
+<div class="ticker" id="topbar-panel">
+    <span class="tk-item" title="Último close BTC (candles_1m)"><span class="tk-sym">BTC</span><span class="tk-val tb-num" id="tb-px-BTC">--</span></span>
+    <span class="tk-item" title="Último close ETH (candles_1m)"><span class="tk-sym">ETH</span><span class="tk-val tb-num" id="tb-px-ETH">--</span></span>
+    <span class="tk-item" title="Último close SOL (candles_1m)"><span class="tk-sym">SOL</span><span class="tk-val tb-num" id="tb-px-SOL">--</span></span>
+    <span class="tk-sep"></span>
+    <span class="tk-item" title="Idade do último evento de mercado processado"><span class="tk-label">feed</span><span class="tk-val" id="tb-feed">--</span></span>
+    <span class="tk-item" title="Idade do candle 1m mais antigo"><span class="tk-label">candle</span><span class="tk-val" id="tb-candle">--</span></span>
+    <span class="tk-item" title="Serviços de escrita vivos: engine + 6 ledgers"><span class="tk-label">serviços</span><span class="tk-val" id="tb-svc">--</span></span>
+    <span class="tk-item" title="Disco da partição /data"><span class="tk-label">disco</span><span class="tk-val" id="tb-disk">--</span></span>
 </div>
 
 <!-- ══ VIEW: PRINCIPAL ══ -->
@@ -294,12 +293,12 @@ th { font-size: 10px; }
         <span class="feed-toggle" onclick="const p=this.closest('.panel');p.classList.toggle('lf-only');this.classList.toggle('on',p.classList.contains('lf-only'));this.textContent=p.classList.contains('lf-only')?'só LF ✓':'só LF';" title="filtrar apenas trades do experimento LiquidateFun">só LF</span>
     </div>
     <div class="panel-body" style="padding:0;overflow:auto;">
-        <table>
+        <table class="feed-table">
             <thead>
                 <tr>
-                    <th>Time</th><th>Strat</th><th>Sym</th><th>Side</th>
-                    <th class="num">Size</th><th class="num">Entry</th><th class="num">Exit</th>
-                    <th class="num">PnL</th><th class="num" title="funding durante o hold — + recebido / − pago">Fund</th><th>Reason</th>
+                    <th>hora</th><th>estratégia</th><th>símbolo</th><th>lado</th>
+                    <th class="r">size</th><th class="r">entrada</th><th class="r">saída</th>
+                    <th class="r">PnL</th><th class="r" title="funding durante o hold — + recebido / − pago">funding</th><th>razão</th>
                 </tr>
             </thead>
             <tbody id="feed-tbody">
@@ -2522,23 +2521,33 @@ function renderStrategies(d) {
         const roTxt = r.readout_ms ? fmtDay(r.readout_ms) : "—";
         const histBadge = r.kind === "historical"
             ? '<span class="badge badge-purple" style="align-self:flex-start;">HISTÓRICO (backtest) — não é paper</span>' : "";
+        const stateCls = cls === "badge-red" ? "problem" : (lbl === "em espera" ? "waiting" : "");
+        const netHeroCls = r.net == null ? "flat" : (r.net > 0 ? "up" : (r.net < 0 ? "down" : "flat"));
+        const netHeroVal = r.net_usd != null && r.net_unit !== "usd" ? _fmtNet(r.net_usd, "usd") : _fmtNet(r.net, r.net_unit);
+        const netSub = r.net_usd != null && r.net_unit !== "usd" ? _fmtNet(r.net, r.net_unit) : "";
+        const spark = r.equity && r.equity.length >= 2 ? _sparkSVG(r.equity, 150, 40) : "";
         return `<div class="strat-card" onclick="openStratDetail('${r.id}')" role="button" tabindex="0"
                  onkeydown="if(event.key==='Enter')openStratDetail('${r.id}')">
             <div class="sc-head">
                 <span class="sc-name">${r.name}</span>
-                <span class="badge ${cls}" title="${r.state_detail || ''}">${lbl}</span>
+                <span class="sc-state ${stateCls}" title="${r.state_detail || ''}">${lbl}</span>
             </div>
-            <div class="sc-spark">${_sparkSVG(r.equity, 220, 44)}</div>
-            <div class="sc-row"><span class="dim">Net</span><span class="num ${netCls}">${r.net_usd != null && r.net_unit !== "usd" ? _fmtNet(r.net_usd, "usd") : _fmtNet(r.net, r.net_unit)}</span>${r.net_usd != null && r.net_unit !== "usd" ? '<span class="tiny dim">' + _fmtNet(r.net, r.net_unit) + '</span>' : ""}
-                <span class="dim">APY</span>${_apyHtml(r)}</div>
-            <div class="sc-row"><span class="dim">WR</span><span class="num">${r.wr != null ? r.wr + "%" : "—"}</span>
-                <span class="dim">Open</span><span class="num">${r.n_open || 0}${r.open_unreal_usd != null ? ' (' + _fmtNet(r.open_unreal_usd, "usd") + ')' : ''}</span></div>
-            <div class="sc-row"><span class="dim">n</span><span class="num">${nTxt}</span>
-                <span class="dim">readout</span><span class="num">${roTxt}</span></div>
+            <div class="sc-hero">
+                <div class="sc-net-wrap">
+                    <span class="sc-net ${netHeroCls}">${r.net != null ? netHeroVal : "—"}</span>
+                    ${(netSub || r.apy != null) ? `<span class="sc-net-sub">${netSub}${netSub && r.apy != null ? " · " : ""}${r.apy != null ? "APY " + r.apy : ""}</span>` : ""}
+                </div>
+                ${spark ? `<span class="sc-spark">${spark}</span>` : ""}
+            </div>
+            <div class="sc-stats">
+                <span>WR <b>${r.wr != null ? r.wr + "%" : "—"}</b></span>
+                <span>open <b>${r.n_open || 0}</b>${r.open_unreal_usd != null ? ' <b class="' + (r.open_unreal_usd >= 0 ? "up" : "down") + '">' + _fmtNet(r.open_unreal_usd, "usd") + '</b>' : ''}</span>
+                <span>n <b>${nTxt}</b></span>
+                ${r.n_readout ? `<span>readout <b>${roTxt}</b></span>` : ""}
+            </div>
             ${histBadge}${_histHtml(r)}
-            ${r.kind === "historical" ? "" : '<div class="tiny dim sc-detail" title="' + (r.state_detail || '') + '">' + ((r.state_detail || "").replace(/^sem sinal( · )?/, "") || "—") + '</div>'}
+            ${r.kind === "historical" ? "" : '<div class="sc-detail" title="' + (r.state_detail || '') + '">' + ((r.state_detail || "").replace(/^sem sinal( · )?/, "") || "—") + '</div>'}
             ${_armsHtml(r)}
-            <div class="sc-foot dim" title="${r.prereg_state || ''}">${r.prereg_state || ''}</div>
         </div>`;
     }).join("");
 }
@@ -2586,24 +2595,24 @@ function renderFeed(d) {
                 <td class="num ${l.pnl_usd == null ? "" : (l.pnl_usd >= 0 ? "up" : "down")}">${l.pnl_usd != null ? _fmtNet(l.pnl_usd, "usd") : "—"}</td>
                 <td></td><td></td>
             </tr>`).join("");
-            return `<tr class="feed-group" style="cursor:pointer" onclick="window._feedToggle('${key}')" title="batch de rebalance — clica para ${open ? "fechar" : "ver"} as ${t.n_legs} pernas">
-            <td class="tiny">${fmtDate(t.exit_ms)}</td>
-            <td>${t.strat || "?"}</td><td>${t.n_legs} alts ${open ? "▾" : "▸"}</td><td>—</td>
+            return `<tr class="feed-batch" style="cursor:pointer" onclick="window._feedToggle('${key}')" title="batch de rebalance — clica para ${open ? "fechar" : "ver"} as ${t.n_legs} pernas">
+            <td class="fd-time">${fmtDate(t.exit_ms)}</td>
+            <td class="fd-strat">${t.strat || "?"}</td><td class="fd-sym">${t.n_legs} alts ${open ? "▾" : "▸"}</td><td>—</td>
             <td class="num">—</td><td class="num">—</td><td class="num">—</td>
             <td class="num ${cls}">${pnl != null ? _fmtNet(pnl, "usd") : "—"}</td>
             <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
-            <td class="tiny">${fmtReason(t.reason)}</td>
+            <td class="fd-reason">${fmtReason(t.reason)}</td>
         </tr>` + (open ? legs : "");
         }
         return `<tr class="${isLf ? "lf-trade" : ""}"${leg ? ` title="${leg}"` : ""}>
-            <td class="tiny">${fmtDate(t.exit_ms)}</td>
-            <td>${t.strat || "?"}</td><td>${t.symbol || "?"}</td><td>${t.side || "?"}${leg ? ' <span class="tiny dim">2L</span>' : ""}</td>
+            <td class="fd-time">${fmtDate(t.exit_ms)}</td>
+            <td class="fd-strat">${t.strat || "?"}</td><td class="fd-sym">${t.symbol || "?"}</td><td>${t.side || "?"}${leg ? ' <span class="tiny dim">2L</span>' : ""}</td>
             <td class="num">${t.size != null ? fmtQty(t.size) : "—"}</td>
             <td class="num">${t.entry != null ? "$" + fmtPrice(t.entry) : "—"}</td>
             <td class="num">${t.exit != null ? "$" + fmtPrice(t.exit) : "—"}</td>
             <td class="num ${cls}">${pnl != null ? _fmtNet(pnl, "usd") : "—"}</td>
             <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
-            <td class="tiny">${fmtReason(t.reason)}</td>
+            <td class="fd-reason">${fmtReason(t.reason)}</td>
         </tr>`;
     }).join("");
     tb.innerHTML = cells;
@@ -2685,7 +2694,7 @@ function _smRender(d, name) {
         <td class="num ${t.pnl_usd == null ? "" : (t.pnl_usd >= 0 ? "up" : "down")}">${t.pnl_usd != null ? _fmtNet(t.pnl_usd, "usd") : "—"}${t.pnl_pct != null ? `<div class="tiny dim">${(t.pnl_pct >= 0 ? "+" : "") + fmtNum(t.pnl_pct, 2)}%</div>` : ""}</td>
         <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
         <td class="num">${t.fees_usd != null ? fmtNum(t.fees_usd, 2) : "—"}</td>
-        <td class="tiny">${fmtReason(t.reason)}</td>
+        <td class="fd-reason">${fmtReason(t.reason)}</td>
     </tr>`).join("") : '<tr><td colspan="10" class="muted">Sem trades fechadas</td></tr>';
     const ttl = document.getElementById("sm-title");
     const _card = (window._lastStratCards || []).find(r => r.id === _smSid);
