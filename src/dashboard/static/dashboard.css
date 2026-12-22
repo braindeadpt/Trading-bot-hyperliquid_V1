@@ -565,3 +565,214 @@ details.fold .panel { max-height: none; }
 
 /* strategy card detail: clamp jargon walls to two lines, full text in tooltip */
 .sc-detail { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   V2 DESIGN SYSTEM — visual redesign (2026-12)
+   Princípios: hierarquia por tamanho · normal sossegado / anormal ruidoso ·
+   menos cromo de caixas · numerais tabulares · densidade com ar.
+   As regras antigas ficam acima — estas vencem por ordem de cascata.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+:root {
+    --bg: #0b0e13;
+    --panel: #11161e;
+    --panel-hover: #161c25;
+    --border: #212a35;
+    --text: #d3dae3;
+    --text-strong: #e8edf3;
+    --muted: #8b949e;
+    --dim: #6e7681;
+    --mono: 'SF Mono', 'Cascadia Mono', 'Consolas', monospace;
+}
+
+body { padding: 8px 14px 12px; font-size: 12.5px; line-height: 1.35; }
+
+/* ── utilitários ── */
+.tabular, .hero-value, .tk-val, .sc-net, .sc-stat-v, .feed-table td.num,
+.lfm-hero-val { font-variant-numeric: tabular-nums; font-feature-settings: "tnum"; }
+
+/* ── Header — fino e sossegado ── */
+.header { height: 30px; margin-bottom: 4px; }
+.badges .badge { opacity: 0.85; }
+
+/* ── Hero strip — os números que importam ── */
+.hero {
+    display: flex;
+    align-items: flex-end;
+    gap: clamp(20px, 3.5vw, 52px);
+    padding: 12px 4px 10px;
+    flex-wrap: wrap;
+}
+.hero-block { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.hero-label {
+    font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--dim); font-weight: 600;
+}
+.hero-value {
+    font-family: var(--mono);
+    font-size: 26px; font-weight: 700; letter-spacing: -0.01em;
+    line-height: 1.04; color: var(--text-strong);
+}
+.hero-value.up { color: var(--up); }
+.hero-value.down { color: var(--down); }
+.hero-value-mid { font-size: 19px; font-weight: 600; }
+.hero-sub {
+    font-size: 11px; color: var(--muted);
+    font-variant-numeric: tabular-nums; font-feature-settings: "tnum";
+}
+.hero-sub .up, .hero-sub .down { font-weight: 600; }
+
+/* ── Ticker — preços + saúde numa linha fina ── */
+.ticker {
+    display: flex; align-items: center; gap: 18px;
+    padding: 5px 4px; margin-bottom: 10px;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto; scrollbar-width: none;
+}
+.ticker::-webkit-scrollbar { display: none; }
+.tk-item { display: inline-flex; gap: 5px; align-items: baseline; white-space: nowrap; }
+.tk-sym, .tk-label {
+    color: var(--dim); font-size: 9.5px; font-weight: 600;
+    letter-spacing: 0.07em; text-transform: uppercase;
+}
+.tk-val { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+.tk-sep { flex: 0 0 1px; height: 11px; background: var(--border); }
+
+/* ── Alert banner — uma linha, acento lateral, sem caixa pesada ── */
+.alert-banner {
+    border: none; border-left: 3px solid var(--down);
+    background: rgba(248, 81, 73, 0.07);
+    border-radius: 3px;
+    padding: 5px 10px; margin-bottom: 8px;
+}
+.alert-banner.warn-only {
+    border-left-color: var(--yellow);
+    background: rgba(251, 191, 36, 0.06);
+}
+
+/* ── Section labels — mais ar, menos cromo ── */
+.section-label { margin: 18px 0 8px; }
+.section-label .text {
+    font-size: 10.5px; letter-spacing: 0.12em; font-weight: 700;
+    color: var(--muted);
+}
+
+/* ── Strategy cards — interior com hierarquia real ── */
+.strat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+    gap: 10px;
+}
+.strat-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px 10px;
+    cursor: pointer;
+    display: flex; flex-direction: column; gap: 7px;
+    transition: border-color 0.12s ease, background 0.12s ease;
+}
+.strat-card:hover { border-color: #2e3947; background: var(--panel-hover); }
+.sc-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.sc-name { font-size: 13px; font-weight: 600; color: var(--text-strong); letter-spacing: 0.01em; }
+.sc-state { font-size: 10px; color: var(--dim); letter-spacing: 0.05em; text-transform: uppercase; white-space: nowrap; }
+.sc-state.problem { color: var(--down); font-weight: 700; }
+.sc-state.waiting { color: var(--muted); }
+.sc-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; min-height: 44px; }
+.sc-net-wrap { display: flex; flex-direction: column; gap: 1px; }
+.sc-net {
+    font-family: var(--mono); font-size: 21px; font-weight: 700;
+    letter-spacing: -0.01em; line-height: 1.1; color: var(--text-strong);
+}
+.sc-net.up { color: var(--up); }
+.sc-net.down { color: var(--down); }
+.sc-net.flat { color: var(--dim); }
+.sc-net-sub { font-size: 10.5px; color: var(--muted); }
+.sc-spark { flex: 0 1 130px; opacity: 0.9; }
+.sc-stats {
+    display: flex; gap: 14px; align-items: baseline;
+    font-size: 11px; color: var(--muted); flex-wrap: wrap;
+}
+.sc-stats b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.sc-detail {
+    font-size: 11px; color: var(--dim); line-height: 1.35;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+.sc-footnote { font-size: 10px; color: var(--dim); opacity: 0.8; }
+
+/* ── Encerradas — linhas compactas ── */
+.closed-row {
+    display: grid;
+    grid-template-columns: minmax(150px, 1.2fr) minmax(140px, 1.4fr) auto minmax(90px, 0.6fr) auto;
+    gap: 12px; align-items: baseline;
+    padding: 6px 10px; border-radius: 5px; cursor: pointer;
+    font-size: 11.5px;
+}
+.closed-row:hover { background: var(--panel-hover); }
+.closed-row .cr-name { font-weight: 600; color: var(--text); }
+.closed-row .cr-net { font-family: var(--mono); font-weight: 600; text-align: right; }
+
+/* ── Feed de trades — scanability real ── */
+.feed-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.feed-table th {
+    font-size: 9.5px; letter-spacing: 0.09em; text-transform: uppercase;
+    color: var(--dim); font-weight: 600; text-align: left;
+    padding: 4px 8px; border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; background: var(--panel);
+}
+.feed-table th.r, .feed-table td.num { text-align: right; }
+.feed-table td {
+    padding: 3.5px 8px; border-bottom: 1px solid rgba(33, 42, 53, 0.5);
+    font-variant-numeric: tabular-nums; font-feature-settings: "tnum";
+    white-space: nowrap;
+}
+.feed-table td.num { font-family: var(--mono); font-size: 11px; }
+.feed-table tr.feed-batch > td { background: rgba(88, 166, 255, 0.03); }
+.feed-table tr.feed-batch > td:first-child { border-left: 2px solid rgba(88, 166, 255, 0.35); }
+.feed-table tr:hover td { background: rgba(255, 255, 255, 0.02); }
+.feed-table td.fd-time { color: var(--dim); font-size: 10.5px; }
+.feed-table td.fd-sym { font-weight: 600; color: var(--text); }
+.feed-table .fd-strat { color: var(--muted); }
+
+/* ── Painéis — mais planos, menos cromo ── */
+.panel {
+    border-radius: 8px;
+    border-color: var(--border);
+}
+.panel-header {
+    font-size: 10.5px; letter-spacing: 0.1em; padding: 8px 12px 6px;
+}
+
+/* ── modal tweaks ── */
+.modal-overlay .modal { border-radius: 10px; }
+
+/* ── responsivo ── */
+@media (max-width: 720px) {
+    body { padding: 6px 8px 10px; }
+    .hero { gap: 18px; padding: 8px 2px; }
+    .hero-value { font-size: 21px; }
+    .hero-value-mid { font-size: 16px; }
+    .strat-grid { grid-template-columns: 1fr; }
+    .closed-row { grid-template-columns: 1fr auto; row-gap: 2px; }
+}
+
+
+/* ═══ v2.1 — layout: distribuição e alinhamento ═══ */
+
+/* cards medem-se ao conteúdo — nada de caixas esticadas com espaço morto */
+.strat-grid { align-items: start; }
+
+/* hero: distribuir pela largura com o cluster de saúde à direita */
+.hero { justify-content: flex-start; }
+.hero-block-engine { margin-left: auto; text-align: right; align-items: flex-end; }
+
+/* encerradas: colunas com distribuição estável */
+.closed-row {
+    grid-template-columns: minmax(140px, 1.4fr) minmax(150px, 1.6fr) minmax(70px, auto) minmax(90px, 0.7fr) 64px;
+    width: 100%;
+}
+
+/* alinhamento transversal: todas as secções partilham a mesma margem esquerda */
+.section-label { padding-left: 2px; }
