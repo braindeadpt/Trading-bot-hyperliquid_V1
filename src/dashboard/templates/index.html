@@ -161,7 +161,7 @@ th { font-size: 10px; }
 .panel-header { height: 28px; min-height: 28px; font-size: 11px; }
 @media (max-width: 900px) { .g-3 { grid-column: span 12; } }
 </style>
-<link rel="stylesheet" href="static/dashboard.css?v=21">
+<link rel="stylesheet" href="static/dashboard.css?v=22">
 </head>
 <body>
 
@@ -180,8 +180,8 @@ th { font-size: 10px; }
         <span class="badge badge-purple" id="uptime-badge">00:00:00</span>
         <span class="badge badge-blue" id="latency-badge">--ms</span>
         <span class="view-tabs" role="tablist">
-            <button class="vtab active" id="vtab-main" onclick="switchView('main')">Principal</button>
-            <button class="vtab" id="vtab-adv" onclick="switchView('adv')">Avançado</button>
+            <button class="vtab active" id="vtab-main" role="tab" aria-selected="true" aria-controls="view-main" onclick="switchView('main')">Principal</button>
+            <button class="vtab" id="vtab-adv" role="tab" aria-selected="false" aria-controls="view-advanced" onclick="switchView('adv')">Avançado</button>
         </span>
         <a href="/ops" class="badge badge-dim" style="text-decoration:none;" title="Logs · feeds · sistema">OPS →</a>
     </div>
@@ -357,7 +357,7 @@ th { font-size: 10px; }
             <div class="gate-sub dim" id="gate-strats">—</div>
         </div>
         <div class="gate-criteria" id="gate-criteria">
-            <div class="gate-crit muted" style="grid-column:1/-1;">Loading gate…</div>
+            <div class="gate-crit muted" style="grid-column:1/-1;">A carregar gate…</div>
         </div>
         <div class="gate-right">
             <div class="gate-right-label dim">Window</div>
@@ -551,7 +551,7 @@ th { font-size: 10px; }
                         </tr>
                     </thead>
                     <tbody id="positions-tbody">
-                        <tr><td colspan="12" class="muted" style="text-align:center;">No positions</td></tr>
+                        <tr><td colspan="12" class="muted" style="text-align:center;">Sem posições</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -612,7 +612,7 @@ th { font-size: 10px; }
                 </div>
             </div>
             <div class="panel-body">
-                <div id="chart-container"><span class="muted" style="text-align:center;display:block;padding:100px 0;">Loading chart...</span></div>
+                <div id="chart-container"><span class="muted" style="text-align:center;display:block;padding:100px 0;">A carregar gráfico…</span></div>
             </div>
         </div>
     </div>
@@ -627,7 +627,7 @@ th { font-size: 10px; }
                 <span class="dim">sinal → decisão de risco → execução · últimos 40</span>
             </div>
             <div class="panel-body" style="padding:4px 6px; overflow-y:auto;">
-                <div id="decision-feed-list" class="stream-list"><span class="muted">No signals yet</span></div>
+                <div id="decision-feed-list" class="stream-list"><span class="muted">Ainda sem sinais</span></div>
             </div>
         </div>
     </div>
@@ -830,8 +830,11 @@ function switchView(v) {
     const isMain = v !== "adv";
     main.hidden = !isMain;
     adv.hidden = isMain;
-    if (tm) tm.classList.toggle("active", isMain);
-    if (ta) ta.classList.toggle("active", !isMain);
+    if (tm) { tm.classList.toggle("active", isMain); tm.setAttribute("aria-selected", isMain ? "true" : "false"); }
+    if (ta) { ta.classList.toggle("active", !isMain); ta.setAttribute("aria-selected", isMain ? "false" : "true"); }
+    if (!isMain && !chartInitialized) {
+        setTimeout(initChart, 50);
+    }
 }
 // Replaced inside bindSocketHandlers so REST poll can see nested render* fns.
 let pollAll = function () {};
@@ -997,7 +1000,7 @@ function renderRegime(data) {
     const adx = data && data.adx_per_symbol ? data.adx_per_symbol : {};
     const symbols = Object.keys(regime);
     if (!symbols.length) {
-        div.innerHTML = '<div class="muted" style="text-align:center;padding:20px 0;">No data yet</div>';
+        div.innerHTML = '<div class="muted" style="text-align:center;padding:20px 0;">Ainda sem dados</div>';
         return;
     }
     div.innerHTML = symbols.map(sym => {
@@ -1087,7 +1090,7 @@ function renderShadowPanel(payload) {
     const sc = document.getElementById("shadow-count");
     if (sc) sc.textContent = rows.length ? "(" + rows.length + ")" : "";
     if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="muted">No shadow strategies</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="muted">Sem estratégias shadow</td></tr>';
         return;
     }
     tbody.innerHTML = rows.map(r => {
@@ -1283,7 +1286,7 @@ function renderDecisionFeed(data) {
     const div = document.getElementById("decision-feed-list");
     if (!div) return;
     const rows = Array.isArray(data) ? data : ((data && data.rows) || []);
-    if (!rows.length) { div.innerHTML = '<span class="muted">No signals yet</span>'; return; }
+    if (!rows.length) { div.innerHTML = '<span class="muted">Ainda sem sinais</span>'; return; }
     const stagePill = {
         executed: "pill-executed", pending: "pill-pending",
         rejected: "pill-rejected", emitted: "pill-pending",
@@ -1481,7 +1484,7 @@ function renderDvolPanel(payload) {
             '<div class="dim" style="font-size:9px;color:' + color + ';">' + cls + '</div>' + proxy +
             '</div>';
     }).join("");
-    cur.innerHTML = curHtml || '<span class="muted">No symbols</span>';
+    cur.innerHTML = curHtml || '<span class="muted">Sem símbolos</span>';
     drawDvolChart(chart, payload.series, th);
 }
 
@@ -1540,7 +1543,7 @@ function renderPositions(data) {
     _positionsAll = data || [];
     const tbody = document.getElementById("positions-tbody");
     if (!_positionsAll.length) {
-        tbody.innerHTML = '<tr><td colspan="12" class="muted" style="text-align:center;">No positions</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="12" class="muted" style="text-align:center;">Sem posições</td></tr>';
         return;
     }
     const filtered = _tradesIvFilter === "all"
@@ -1879,22 +1882,28 @@ socket.on("trades", (data) => renderTrades(data));
 // REST + timers must live inside this closure: render*/updateKPIs are scoped
 // here. Defining pollAll outside caused silent ReferenceErrors (empty panels).
 pollAll = function pollAll() {
-    authFetch("/api/status").then(r => r.json()).then(d => {
+    // One bundle request replaces the four always-on polls — the backend
+    // composes the same payloads through shared TTL caches, so nothing is
+    // recomputed and shapes are identical.
+    authFetch("/api/overview").then(r => r.json()).then(d => {
         window._restAliveAt = Date.now();
-        if (d.mode) document.getElementById("mode-badge").textContent = d.mode.toUpperCase();
+        const st = d.status || {};
+        if (st.mode) document.getElementById("mode-badge").textContent = st.mode.toUpperCase();
         const statusEl = document.getElementById("status-badge");
-        statusEl.textContent = d.running ? "RUNNING" : "STOPPED";
-        statusEl.className = "badge " + (d.running ? "badge-green" : "badge-red");
-    }).catch(() => {});
-    authFetch("/api/portfolio").then(r => r.json()).then(d => {
-        if (d && d.capital != null) {
-            _lastPortfolio = d;
-            updateKPIs(d, _lastEngine);
+        statusEl.textContent = st.running ? "RUNNING" : "STOPPED";
+        statusEl.className = "badge " + (st.running ? "badge-green" : "badge-red");
+        const pf = d.portfolio;
+        if (pf && pf.capital != null) {
+            _lastPortfolio = pf;
+            updateKPIs(pf, _lastEngine);
         }
+        if (d.topbar) renderTopbar(d.topbar);
+        if (d.feed) renderFeed(d.feed);
     }).catch(() => {});
-    authFetch("/api/topbar").then(r => r.json()).then(d => renderTopbar(d)).catch(() => {});
-    authFetch("/api/paper_trades_feed").then(r => r.json()).then(d => renderFeed(d)).catch(() => {});
-    if (!socket || !socket.connected) {
+    // Avançado fallback data only when the socket is down AND the view is
+    // actually visible — polling invisible tables is pure waste.
+    const advVisible = !document.getElementById("view-advanced").hidden;
+    if ((!socket || !socket.connected) && advVisible) {
         authFetch("/api/trades").then(r => r.json()).then(d => renderTrades(d)).catch(() => {});
         authFetch("/api/positions").then(r => r.json()).then(d => renderPositions(d)).catch(() => {});
         authFetch("/api/decision_feed").then(r => r.json()).then(d => renderDecisionFeed(d)).catch(() => {});
@@ -1909,17 +1918,19 @@ pollAll = function pollAll() {
     }
 };
 pollResearch = function pollResearch() {
-    authFetch("/api/paper_strategies").then(r => r.json()).then(d => renderStrategies(d)).catch(() => {});
-    authFetch("/api/hypotheses").then(r => r.json()).then(d => renderHypotheses(d)).catch(() => {});
-    authFetch("/api/paper_ledger").then(r => r.json()).then(d => { renderPaperLedger(d); renderMedicoes(d); }).catch(() => {});
-    authFetch("/api/execution_pnl").then(r => r.json()).then(d => renderExecPnl(d)).catch(() => {});
-    authFetch("/api/execution_divergence").then(r => r.json()).then(d => renderDivergence(d)).catch(() => {});
-    authFetch("/api/shadow_panel?evaluate=1").then(r => r.json()).then(d => { renderShadowPanel(d); renderArquivo(d); }).catch(() => {});
-    authFetch("/api/research_watchdogs").then(r => r.json()).then(d => renderResearchWatchdogs(d)).catch(() => {});
-    authFetch("/api/liquidatefun_status").then(r => r.json()).then(d => renderLiquidateFun(d)).catch(() => {});
-    authFetch("/api/liquidatefun_models").then(r => r.json()).then(d => renderLiquidateFunModels(d)).catch(() => {});
-    authFetch("/api/dvol").then(r => r.json()).then(d => renderDvolPanel(d)).catch(() => {});
-    authFetch("/api/gate").then(r => r.json()).then(d => renderGate(d)).catch(() => {});
+    authFetch("/api/overview?include=research").then(r => r.json()).then(d => {
+        if (d.paper_strategies) renderStrategies(d.paper_strategies);
+        if (d.hypotheses) renderHypotheses(d.hypotheses);
+        if (d.paper_ledger) { renderPaperLedger(d.paper_ledger); renderMedicoes(d.paper_ledger); }
+        if (d.execution_pnl) renderExecPnl(d.execution_pnl);
+        if (d.execution_divergence) renderDivergence(d.execution_divergence);
+        if (d.shadow_panel) { renderShadowPanel(d.shadow_panel); renderArquivo(d.shadow_panel); }
+        if (d.research_watchdogs) renderResearchWatchdogs(d.research_watchdogs);
+        if (d.liquidatefun_status) renderLiquidateFun(d.liquidatefun_status);
+        if (d.liquidatefun_models) renderLiquidateFunModels(d.liquidatefun_models);
+        if (d.dvol) renderDvolPanel(d.dvol);
+        if (d.gate) renderGate(d.gate);
+    }).catch(() => {});
 };
 
 // ═══ Reorganização main page — topbar / estratégias / feed / folds ═══
@@ -2735,6 +2746,11 @@ window.openStratDetail = function (sid) {
         if (ttl) ttl.textContent = card.name;
     }
 };
+document.addEventListener("keydown", function _escCloseModal(e) {
+    if (e.key === "Escape" && document.getElementById("strat-modal").classList.contains("active")) {
+        closeStratDetail();
+    }
+});
 window.closeStratDetail = function () {
     _smSid = null;
     if (_smTimer) { clearInterval(_smTimer); _smTimer = null; }
@@ -2755,8 +2771,27 @@ if (!window.__hlDashTimers) {
             });
         }
     }, 5000);
-    setInterval(pollAll, 5000);
-    setInterval(pollResearch, 60000);
+    // Managed polling: network timers pause entirely while the tab is
+    // hidden (visibilitychange) and restart with an immediate refresh on
+    // return — a backgrounded dashboard used to burn the same request rate
+    // forever.
+    const _pollTimers = { fast: null, slow: null, ping: null };
+    function _startPolling() {
+        if (_pollTimers.fast) return;
+        pollAll();
+        pollResearch();
+        _pollTimers.fast = setInterval(pollAll, 5000);
+        _pollTimers.slow = setInterval(pollResearch, 60000);
+    }
+    function _stopPolling() {
+        clearInterval(_pollTimers.fast);
+        clearInterval(_pollTimers.slow);
+        _pollTimers.fast = _pollTimers.slow = null;
+    }
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) _stopPolling(); else _startPolling();
+    });
+    if (!document.hidden) _startPolling();
     setInterval(() => {
         if (statusUpdate.uptime_sec != null && statusReceivedAt > 0) {
             const s = statusUpdate.uptime_sec + Math.floor((Date.now() - statusReceivedAt) / 1000);
@@ -2793,7 +2828,8 @@ function showChartMessage(msg) {
 
 function scheduleChartInit() {
     if (chartInitialized) return;
-    setTimeout(initChart, 300);
+    // Chart is lazy: initialized on the first Avançado activation
+    // (switchView) — no library setup, no data fetches while unseen.
 }
 
 function initChart() {
@@ -2889,6 +2925,8 @@ function initChart() {
 
 async function loadChartData() {
     if (!candleSeries || !volumeSeries) return;
+    const advEl = document.getElementById("view-advanced");
+    if ((advEl && advEl.hidden) || document.hidden) return;  // lazy: unseen chart never polls
     try {
         const [candleRes, tradeRes] = await Promise.all([
             authFetch(`/api/candles?symbol=${encodeURIComponent(chartSymbol)}&tf=${encodeURIComponent(chartTf)}&limit=300`),

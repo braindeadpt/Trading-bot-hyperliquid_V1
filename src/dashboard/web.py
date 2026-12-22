@@ -2072,9 +2072,18 @@ def create_app(config: Dict[str, Any]) -> tuple:
 
     @app.after_request
     def add_header(response):
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
+        # Fingerprinted static assets (``?v=N`` cache-buster) are immutable —
+        # a year-long cache is safe because the version param changes the URL
+        # whenever the asset does. Everything else stays no-store: the HTML
+        # shells and API payloads must never serve stale.
+        if (request.path.startswith("/static/") and request.args.get("v")):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            response.headers.pop("Pragma", None)
+            response.headers.pop("Expires", None)
+        else:
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
         # Security headers — the dashboard is fully self-contained (no CDN,
         # no external fonts), so a restrictive CSP is viable. Inline script/
         # style allowances are structural: the templates embed their JS/CSS.
@@ -2623,17 +2632,11 @@ def create_app(config: Dict[str, Any]) -> tuple:
         return jsonify(_ttl_put(
             "liquidatefun_models", payload, _RESEARCH_CACHE_TTL_S))
 
-    @app.route("/api/gate")
-    def api_gate():
-        """Fase-10 frozen-window gate progress for the dashboard mission panel.
-
-        Read-only: wraps ``build_gate_report`` (manifest integrity-verified,
-        trades DB opened mode=ro) and adds the window timing bounds from the
-        manifest so the UI can show elapsed/remaining. Cached 60s.
-        """
+    def _gate_payload() -> Dict[str, Any]:
+        """Fase-10 gate payload — shared by /api/gate and /api/overview."""
         cached = _ttl_get("gate")
         if cached is not None:
-            return jsonify(cached)
+            return cached
         try:
             from src.research.phase10_gate_metrics import build_gate_report
             from src.research.phase10_preregister import load_preregister_manifest
@@ -2668,7 +2671,11 @@ def create_app(config: Dict[str, Any]) -> tuple:
                 "error": str(exc)[:200],
                 "now_ms": int(time.time() * 1000),
             }
-        return jsonify(_ttl_put("gate", data, _RESEARCH_CACHE_TTL_S))
+        return _ttl_put("gate", data, _RESEARCH_CACHE_TTL_S)
+
+    @app.route("/api/gate")
+    def api_gate():
+        return jsonify(_gate_payload())
 
     @app.route("/ops")
     def ops_page():
@@ -2774,14 +2781,14 @@ def create_app(config: Dict[str, Any]) -> tuple:
         return jsonify(_ttl_put(
             "paper_trades_feed", payload, _MD_HEALTH_TTL_S))
 
-    @app.route("/api/topbar")
-    def api_topbar():
-        """Health strip — live prices + candle age, feed latency, disk
-        usage and healthchecks.io service count. DB-driven so it works
-        without a live engine (scratch/read-only deployments)."""
+    def _topbar_payload() -> Dict[str, Any]:
+        """Health strip payload — live prices + candle age, feed latency,
+        disk usage and healthchecks.io service count. DB-driven so it works
+        without a live engine (scratch/read-only deployments). Shared by
+        /api/topbar and the /api/overview bundle."""
         cached = _ttl_get("topbar")
         if cached is not None:
-            return jsonify(cached)
+            return cached
         import shutil
         payload: Dict[str, Any] = {"prices": {}, "services": None,
                                    "disk_pct": None, "candle_age_s": None}
@@ -2851,7 +2858,132 @@ def create_app(config: Dict[str, Any]) -> tuple:
                     payload["feed_age_ms"] = min(ages_ms)
         except Exception:  # noqa: BLE001
             pass
-        return jsonify(_ttl_put("topbar", payload, 15))
+        return _ttl_put("topbar", payload, 15)
+
+    @app.route("/api/topbar")
+    def api_topbar():
+        return jsonify(_topbar_payload())
+
+    def _overview_section(key, ttl, builder, fallback):
+        """One bundle section through the SAME ttl cache key the standalone
+        endpoint uses — the bundle and the individual routes share cache
+        entries, so consolidating the polling never recomputes anything."""
+        cached = _ttl_get(key)
+        if cached is not None:
+            return cached
+        try:
+            payload = builder()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("overview section %s failed: %s", key, exc)
+            payload = fallback
+        return _ttl_put(key, payload, ttl)
+
+    def _build_feed_rows(limit: int) -> Dict[str, Any]:
+        from src.research.paper_trades import build_trades_feed
+        return {"rows": build_trades_feed(limit)}
+
+    def _overview_shadow_panel() -> Dict[str, Any]:
+        """evaluate=1 (what the frontend polls) through the same cache the
+        standalone endpoint uses."""
+        from src.research.shadow_panel import build_shadow_panel_payload
+        from src.utils.config import get_strategy_section, load_config
+        cache_key, ttl = "eval", _SHADOW_CACHE_TTL_EVAL_S
+        now = time.time()
+        with _shadow_panel_lock:
+            cached = _shadow_panel_cache.get(cache_key)
+            if cached and (now - float(cached.get("ts", 0))) < ttl:
+                return cached["payload"]
+        try:
+            if _engine is not None and getattr(_engine, "_config", None) is not None:
+                cfg = _engine._config
+            else:
+                from pathlib import Path
+                cfg = load_config(Path("config/settings.yaml"))
+            p08 = get_strategy_section(cfg, "phase08")
+            shadow_names = [str(x) for x in (p08.get("shadow_strategies") or [])]
+            live_shadow = getattr(_engine, "_shadow_strategies", None) if _engine else None
+            live_names = {getattr(x, "name", None) for x in (live_shadow or [])}
+            live_names.discard(None)
+            if live_names:
+                shadow_names = [n for n in shadow_names if n in live_names]
+                for n in sorted(live_names):
+                    if n not in shadow_names:
+                        shadow_names.append(n)
+            payload = build_shadow_panel_payload(
+                shadow_names=shadow_names, config=cfg, evaluate=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("overview shadow_panel failed: %s", exc)
+            return {"error": str(exc)[:200], "rows": []}
+        with _shadow_panel_lock:
+            _shadow_panel_cache[cache_key] = {"ts": now, "payload": payload}
+        return payload
+
+    @app.route("/api/overview")
+    def api_overview():
+        """Polling consolidation bundle for the Principal view.
+
+        One request returns every section the 5-second poll needs
+        (``status``/``portfolio``/``topbar``/``feed``); ``?include=research``
+        adds the slower research sections the 60-second poll renders.
+        Sections are produced by the same builders and the same TTL cache
+        keys as the standalone endpoints — identical shapes, shared cache,
+        zero extra computation. The standalone endpoints stay live for the
+        Avancado view, modals and ops tooling."""
+        out: Dict[str, Any] = {}
+        if _engine is None:
+            out["status"] = {"status": "no_engine", "online": False}
+            out["portfolio"] = {}
+        else:
+            out["status"] = {
+                "status": "ok",
+                "online": True,
+                "mode": getattr(_engine, "_config", {}).get("mode", "paper") if hasattr(_engine, "_config") else "paper",
+                "uptime": getattr(_engine, "uptime_sec", 0),
+                "memory_mb": getattr(_engine, "memory_mb", 0),
+                "circuit_breaker": "ON" if _is_cb_tripped(getattr(_engine, "_risk", None)) else "OFF",
+                "running": getattr(_engine, "_running", False),
+            }
+            out["portfolio"] = build_portfolio_payload(_engine) or {}
+        out["topbar"] = _topbar_payload()
+        out["feed"] = _overview_section(
+            "paper_trades_feed", _MD_HEALTH_TTL_S,
+            lambda: _build_feed_rows(60),
+            {"rows": []})
+        if request.args.get("include") == "research":
+            from src.research.paper_trades import (
+                build_strategies_payload, build_liquidatefun_payload,
+                build_liquidatefun_models_payload)
+            from src.research.paper_ledger import build_paper_ledger_payload
+            from src.research.research_watchdog_status import (
+                build_research_watchdogs_payload)
+            out["paper_strategies"] = _overview_section(
+                "paper_strategies", _RESEARCH_CACHE_TTL_S,
+                build_strategies_payload, {"rows": []})
+            out["hypotheses"] = _overview_section(
+                "hypotheses", _RESEARCH_CACHE_TTL_S,
+                build_hypotheses, {"hypotheses": []})
+            out["paper_ledger"] = _overview_section(
+                "paper_ledger", _RESEARCH_CACHE_TTL_S,
+                build_paper_ledger_payload, {"rows": []})
+            out["execution_pnl"] = _overview_section(
+                "execution_pnl", _RESEARCH_CACHE_TTL_S,
+                build_execution_pnl, {"rows": []})
+            out["execution_divergence"] = _overview_section(
+                "execution_divergence", _FEED_SPARK_TTL_S,
+                build_execution_divergence, {"n_pairs": 0})
+            out["research_watchdogs"] = _overview_section(
+                "research_watchdogs", _RESEARCH_CACHE_TTL_S,
+                build_research_watchdogs_payload, {"watchdogs": []})
+            out["liquidatefun_status"] = _overview_section(
+                "liquidatefun_status", _RESEARCH_CACHE_TTL_S,
+                build_liquidatefun_payload, {"state": "error"})
+            out["liquidatefun_models"] = _overview_section(
+                "liquidatefun_models", _RESEARCH_CACHE_TTL_S,
+                build_liquidatefun_models_payload, {"state": "error"})
+            out["shadow_panel"] = _overview_shadow_panel()
+            out["dvol"] = _dvol_payload()
+            out["gate"] = _gate_payload()
+        return jsonify(out)
 
     @app.route("/api/execution_pnl")
     def api_execution_pnl():
@@ -2898,17 +3030,13 @@ def create_app(config: Dict[str, Any]) -> tuple:
             payload = {"n_pairs": 0, "error": str(exc)[:200]}
         return jsonify(_ttl_put("execution_divergence", payload, _FEED_SPARK_TTL_S))
 
-    @app.route("/api/dvol")
-    def api_dvol():
-        """DVOL daily series + trailing-30d percentile per symbol (IV gate).
-
-        Read-only research-feed data — never touches execution. BTC/ETH use
-        their own Deribit index; SOL/HYPE classify against BTC (global proxy),
-        mirroring the backtest evidence (docs/archive/IV_HIGH_ONLY_AB_SPLIT.md).
-        """
+    def _dvol_payload() -> Dict[str, Any]:
+        """DVOL payload — shared by /api/dvol and the /api/overview bundle.
+        Error shape carries ``error`` so the standalone route can keep its
+        500 contract."""
         cached = _ttl_get("dvol")
         if cached is not None:
-            return jsonify(cached)
+            return cached
         try:
             from src.data.dvol_feed import (
                 DVOL_WINDOW_DAYS,
@@ -2961,13 +3089,19 @@ def create_app(config: Dict[str, Any]) -> tuple:
                     "window_days": DVOL_WINDOW_DAYS,
                     "asof_ms": now_ms,
                 }
-                return jsonify(_ttl_put("dvol", payload, _RESEARCH_CACHE_TTL_S))
+                return _ttl_put("dvol", payload, _RESEARCH_CACHE_TTL_S)
             finally:
                 rdb.close()
         except Exception as exc:  # noqa: BLE001
             logger.warning("dvol endpoint failed: %s", exc)
-            return jsonify({"error": str(exc), "series": {}, "current": {}}), 500
+            return {"error": str(exc), "series": {}, "current": {}}
 
+    @app.route("/api/dvol")
+    def api_dvol():
+        payload = _dvol_payload()
+        if "error" in payload and not payload.get("series"):
+            return jsonify(payload), 500
+        return jsonify(payload)
 
     @app.route("/api/strategy/<name>")
     def api_strategy_detail(name):

@@ -395,7 +395,8 @@ def test_lf_frontend_hooked_in_template():
         encoding="utf-8")
     assert 'id="lf-panel"' in html
     assert "RECOLHA — sem trades" in html
-    assert "/api/liquidatefun_status" in html
+    # consolidated polling: the section arrives in the /api/overview bundle
+    assert "d.liquidatefun_status" in html
     assert "renderLiquidateFun" in html
 
 # -- boros: frozen marks during a data gap (2026-12-18) -------------------

@@ -491,7 +491,9 @@ def test_lf_template_has_models_card_route_experiment_badge_and_s3_units():
     assert 'id="lfm-panel"' in html
     assert "Liquidate.Fun · modelos" in html
     assert "EXPERIMENT — sem evidência" in html
-    assert "/api/liquidatefun_models" in html
+    # consolidated polling: the section arrives in the /api/overview
+    # bundle — the pin is the bundle consumer key, not the standalone URL
+    assert "d.liquidatefun_models" in html
     assert "renderLiquidateFunModels" in html
     assert "B1" in html and "B2" in html
     assert "janela" in html
@@ -499,7 +501,7 @@ def test_lf_template_has_models_card_route_experiment_badge_and_s3_units():
     assert "pp/8h" in html
     assert "±0.50%" in html  # percent units, coherent with the signals
     assert "theta1" in html and "theta2" in html
-    assert "dashboard.css?v=21" in html
+    assert "dashboard.css?v=22" in html
 
 
 def test_liquidatefun_models_endpoint_registered():
