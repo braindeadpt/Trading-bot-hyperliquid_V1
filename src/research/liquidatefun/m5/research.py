@@ -85,7 +85,15 @@ MAX_TOKENS_PER_CALL = 64000  # Owner decision 2026-12-22: 16000 -> 64000.
 # reasoning really is consuming the budget. The Marin docs state no maximum
 # output for deepseek-v4.1-flash-1214 ("Max output: not stated" —
 # docs.marin.io/api/models.md, consulted 2026-12-22), so the owner's 64 000
-# stands. Cost cap unchanged — it is the budget.
+# stands. The daily cost cap is the budget.
+
+# 2026-12-22 19:00 session: one step spent exactly 64 000 tokens reasoning and
+# answered nothing, twice — an identical retry at temperature 0 repeats the
+# failure whatever the ceiling. Marin's documented fix for an empty reply with
+# finish_reason="length" is to turn reasoning off (docs.marin.io/api/
+# behavior.md, troubleshooting.md), so ONLY the retry of an empty response
+# does; every normal call keeps reasoning on.
+RETRY_EXTRA_BODY: Dict[str, Any] = {"chat_template_kwargs": {"enable_thinking": False}}
 TOOL_RESULT_CHARS = 12_000  # per-result cap inside the conversation
 #: Owner directive 2026-12-19 (data diet) — what lf_m5_steps may PERSIST is
 #: not what the conversation may carry: web text never lands in the db at
@@ -396,6 +404,7 @@ class ResearchSession:
                     logger.warning("M5 research session %s stopped: %s", self.uuid, cause)
                     break
                 step_start = self._now_ms()
+                reasoning = "on"
                 try:
                     resp = self.marin.chat_completion(
                         messages, max_tokens=MAX_TOKENS_PER_CALL,
@@ -421,10 +430,11 @@ class ResearchSession:
                         logger.warning("M5 research session %s stopped: %s", self.uuid, cause)
                         break
                     retry_start = self._now_ms()
+                    reasoning = "off"
                     try:
                         resp = self.marin.chat_completion(
                             messages, max_tokens=MAX_TOKENS_PER_CALL,
-                            tools=tool_schemas())
+                            tools=tool_schemas(), extra_body=RETRY_EXTRA_BODY)
                     except MarinEmptyResponseError as exc2:
                         self._account_empty_response(exc2, step_n, attempt=2,
                                                      latency_ms=self._now_ms() - retry_start)
@@ -458,6 +468,7 @@ class ResearchSession:
                     self._record_step(step_n, "message", tokens_in=tin,
                                       tokens_out=tout, cost_usd=cost, latency_ms=latency,
                                       detail={"content_excerpt": (resp.content or "")[:STEP_EXCERPT_CHARS],
+                                              "reasoning": reasoning,
                                               "finish_reason": resp.finish_reason})
                     messages.append({"role": "assistant", "content": resp.content})
                     outcome = "no_change" if not self._spec_proposed_this_session() \
@@ -480,6 +491,7 @@ class ResearchSession:
                                   tokens_out=tout, cost_usd=cost, latency_ms=latency,
                                   detail={"n_tool_calls": len(calls),
                                           "finish_reason": resp.finish_reason,
+                                          "reasoning": reasoning,
                                           "content_excerpt": (resp.content or "")[:500]})
                 for i, tc in enumerate(calls):
                     fn = tc.get("function") or {}
@@ -588,7 +600,7 @@ class ResearchSession:
                           detail={
                               "error": type(exc).__name__, "message": str(exc)[:300],
                               "attempt": attempt,
-                              "retry": "immediate" if attempt == 1 else "exhausted",
+                              "retry": "immediate_reasoning_off" if attempt == 1 else "exhausted",
                               "finish_reason": exc.finish_reason,
                               "usage_present": has_usage,
                               "prompt_tokens": usage.get("prompt_tokens"),

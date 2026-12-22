@@ -842,3 +842,15 @@ varredura de saída começa no primeiro minuto completo após a entrada
   fechadas do M4 não são recalculadas. As réplicas das trades antigas do M4
   usam a regra nova.
 - Os sinais recusados antes desta nota não geram trades retroactivas.
+
+## Nota datada — 2026-12-22 (quarta)
+
+M5: a repetição de uma resposta vazia passa a ser feita sem raciocínio
+
+- Na sessão das 19:00 UTC, um passo gastou os 64 000 tokens a raciocinar e não
+  respondeu, nas duas tentativas (`finish_reason="length"`). Repetir o mesmo
+  pedido repete a falha.
+- Só essa repetição passa a levar `chat_template_kwargs.enable_thinking=false`,
+  a solução documentada pela Marin para este caso. Todas as outras chamadas
+  mantêm o raciocínio ligado, e cada passo regista em que modo foi feito.
+- Aplica-se apenas à investigação do M5. M1–M4 e o tecto de custo não mudam.
