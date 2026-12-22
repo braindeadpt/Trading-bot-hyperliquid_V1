@@ -89,7 +89,10 @@ class JevJudge(Strategy):
         self.WARMUP_LOG_MS = int(cfg.get("warmup_log_ms", 300_000))
 
         # mtime-cached verdict file: {symbol: {ts_ms, action, confidence, ...}}
-        self._file_mtime: float = -1.0
+        # nanosecond-resolution cache key: with float seconds a rewrite inside
+        # the same wall-clock second compares equal to the cached value and the
+        # fresh verdict stays invisible until the next write (Issue #7)
+        self._file_mtime_ns: int = -1
         self._verdicts: Dict[str, Dict[str, Any]] = {}
         self._last_signaled: Dict[str, int] = {}  # symbol -> decision ts_ms
         self._last_warn_ms = 0
@@ -128,15 +131,15 @@ class JevJudge(Strategy):
 
     def _verdict(self, symbol: str, now_ms: int) -> Optional[Dict[str, Any]]:
         try:
-            mtime = os.stat(self.LATEST_PATH).st_mtime
+            mtime_ns = os.stat(self.LATEST_PATH).st_mtime_ns
         except OSError:
             self._maybe_warn(now_ms, f"verdict file missing: {self.LATEST_PATH}")
             return None
-        if mtime != self._file_mtime:
+        if mtime_ns != self._file_mtime_ns:
             try:
                 raw = json.loads(self.LATEST_PATH.read_text(encoding="utf-8"))
                 self._verdicts = raw if isinstance(raw, dict) else {}
-                self._file_mtime = mtime
+                self._file_mtime_ns = mtime_ns
             except (OSError, ValueError) as exc:
                 self._maybe_warn(now_ms, f"verdict file unreadable: {exc}")
                 return None
