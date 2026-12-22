@@ -863,7 +863,8 @@ class FakeMarin:
         msg = payload["choices"][0]["message"]
         return MarinResponse(
             model=payload["model"], content=msg.get("content") or "",
-            finish_reason="stop", usage=payload["usage"],
+            finish_reason=payload["choices"][0].get("finish_reason") or "stop",
+            usage=payload["usage"],
             tool_calls=msg.get("tool_calls") or [], raw=payload)
 
 
@@ -939,14 +940,14 @@ class TestResearchPrompt:
 
 class TestResearchLoop:
     def test_cost_cap_stops_session(self, research_harness):
-        """Behavior 5 (Marin half): daily cost at/over 0.20 USD ends the
-        session BEFORE any further Marin call — enforced in code."""
+        """Behavior 5 (Marin half): daily cost at/over the 0.50 USD cap ends
+        the session BEFORE any further Marin call — enforced in code."""
         store, clock = research_harness["store"], research_harness["clock"]
         # seed today's steps with cost already at the cap
         store.insert_session("seeded", "startup", clock["t"] - 1000)
         store.insert_step("seeded", 1, clock["t"] - 900, "message",
-                          tokens_in=1, tokens_out=1, cost_usd=0.21)
-        store.finish_session("seeded", clock["t"] - 800, "cost_cap", 1, 0.21, 1, 1)
+                          tokens_in=1, tokens_out=1, cost_usd=0.51)
+        store.finish_session("seeded", clock["t"] - 800, "cost_cap", 1, 0.51, 1, 1)
         marin = FakeMarin([_marin_response(content="never reached")])
         session = research_harness["make_session"](marin, kind="scheduled")
         result = session.run()
@@ -1455,6 +1456,145 @@ class TestEmptyResponseRetry:
         assert result["cause"] == "marin_MarinUnavailable"
 
 
+class TestEmptyResponseCostAccounting:
+    """Owner directive 2026-12-22: an empty response still COSTS money — its
+    usage joins the session totals and the daily cap, on BOTH attempts, and
+    the cap is re-verified before the retry is even spent."""
+
+    def test_failed_attempt_usage_joins_session_totals_and_step_row(self, research_harness):
+        from src.research.liquidatefun.agent import compute_cost_usd
+        marin = RaisingMarin([_empty_marin_error(finish_reason="length",
+                                                 reasoning_tokens=7900,
+                                                 completion_tokens=8000)])
+        session = research_harness["make_session"](marin, kind="scheduled")
+        result = session.run()
+        assert marin.calls == 2  # retry happened — far from the cap
+        empty_cost = compute_cost_usd(12345, 8000)
+        # the error STEP ROW carries the tokens and cost — not just the detail json
+        steps = research_harness["store"].session_steps(session.uuid)
+        err = [st for st in steps if st["kind"] == "error"][0]
+        assert err["tokens_in"] == 12345 and err["tokens_out"] == 8000
+        assert err["cost_usd"] == pytest.approx(empty_cost)
+        detail = json.loads(err["detail_json"])
+        assert detail["usage_present"] is True
+        # session totals include BOTH the failed and the successful call
+        final_cost = compute_cost_usd(10, 5)  # RaisingMarin's fallback end response
+        assert session.cost_usd == pytest.approx(empty_cost + final_cost)
+        assert session.tokens_out == 8000 + 5
+        # and the daily-cap input sees the spend (same UTC day in the harness)
+        day = datetime.fromtimestamp(research_harness["clock"]["t"] / 1000,
+                                     tz=timezone.utc).date().isoformat()
+        assert research_harness["store"].daily_cost_usd(day) >= empty_cost
+
+    def test_daily_cap_reverified_before_retry(self, research_harness):
+        """Empty-response cost pushing the day over the cap => NO retry
+        spend — the session ends cost_cap after exactly ONE Marin call."""
+        from src.research.liquidatefun.agent import compute_cost_usd
+        store, clock = research_harness["store"], research_harness["clock"]
+        empty_cost = compute_cost_usd(12345, 8000)
+        # seed today so that seeded + empty-cost lands past the 0.50 cap
+        seed = 0.50 - empty_cost + 0.0001
+        store.insert_session("seeded", "scheduled", clock["t"] - 1000)
+        store.insert_step("seeded", 1, clock["t"] - 900, "message",
+                          tokens_in=1, tokens_out=1, cost_usd=seed)
+        store.finish_session("seeded", clock["t"] - 800, "no_change", 1, seed, 1, 1)
+        marin = RaisingMarin([_empty_marin_error(completion_tokens=8000)])
+        session = research_harness["make_session"](marin, kind="scheduled")
+        result = session.run()
+        assert seed < 0.50  # the session was allowed to START
+        assert marin.calls == 1  # ...but the retry was never spent
+        assert result["outcome"] == "cost_cap"
+        assert "after empty response" in result["cause"]
+
+    def test_missing_usage_recorded_as_such(self, research_harness):
+        """Provider sends no usage on the empty response -> usage_present
+        False persisted, zero cost invented, session continues after retry."""
+        from src.research.liquidatefun.marin_client import MarinEmptyResponseError
+        marin = RaisingMarin([MarinEmptyResponseError(
+            "Marin assistant message has no string content",
+            finish_reason="length", usage={})])
+        session = research_harness["make_session"](marin, kind="scheduled")
+        result = session.run()
+        assert marin.calls == 2
+        steps = research_harness["store"].session_steps(session.uuid)
+        err = [st for st in steps if st["kind"] == "error"][0]
+        detail = json.loads(err["detail_json"])
+        assert detail["usage_present"] is False
+        assert err["tokens_in"] == 0 and err["tokens_out"] == 0
+        assert err["cost_usd"] == pytest.approx(0.0)
+
+    def test_both_attempts_accounted_when_retry_also_empty(self, research_harness):
+        from src.research.liquidatefun.agent import compute_cost_usd
+        e1 = _empty_marin_error(completion_tokens=8000)
+        e2 = _empty_marin_error(completion_tokens=4000)
+        # distinct prompt tokens so the two rows are distinguishable
+        e2.usage = {"prompt_tokens": 20000, "completion_tokens": 4000}
+        marin = RaisingMarin([e1, e2])
+        session = research_harness["make_session"](marin, kind="scheduled")
+        result = session.run()
+        assert result["outcome"] == "error" and marin.calls == 2
+        steps = research_harness["store"].session_steps(session.uuid)
+        errs = [st for st in steps if st["kind"] == "error"]
+        assert len(errs) == 2
+        total_expected = compute_cost_usd(12345, 8000) + compute_cost_usd(20000, 4000)
+        assert session.cost_usd == pytest.approx(total_expected)
+        assert sum(st["cost_usd"] or 0.0 for st in errs) == pytest.approx(total_expected)
+        assert errs[1]["tokens_in"] == 20000
+
+
+class TestToolCallStepFinishReason:
+    def test_tool_calling_step_records_finish_reason(self, research_harness):
+        """finish_reason was only persisted on the final message — the 2026-12-22
+        directive extends it to tool-calling turns, so a 'length' mid-session
+        becomes visible instead of silent."""
+        payload = json.dumps({
+            "model": "deepseek-v4.1-flash-1214",
+            "choices": [{"message": {"content": "", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "read_doc", "arguments": json.dumps({"name": "prereg"})}}]},
+                "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+        }).encode()
+        marin = FakeMarin([payload])  # fallback end-response finishes the session
+        session = research_harness["make_session"](marin, kind="scheduled")
+        session.run()
+        steps = research_harness["store"].session_steps(session.uuid)
+        msgs = [st for st in steps if st["kind"] == "message"]
+        first = json.loads(msgs[0]["detail_json"])
+        assert first["n_tool_calls"] == 1
+        assert first["finish_reason"] == "tool_calls"
+        # the final message still records its own
+        last = json.loads(msgs[-1]["detail_json"])
+        assert last["finish_reason"] == "stop"
+
+
+class TestM5RunnerClientWiring:
+    def test_runner_constructs_1200s_timeout_single_retry_client(self):
+        """Owner decision 2026-12-22: with max_tokens at 64000 a reasoning-heavy
+        answer generates for many minutes — the default 120 s would amputate it."""
+        src = (Path(__file__).resolve().parent.parent
+               / "scripts/research/run_liquidatefun_m5.py").read_text(encoding="utf-8")
+        assert "MarinClient(timeout_s=1200, max_retries=1)" in src
+
+    def test_marin_client_defaults_untouched(self):
+        """The long timeout is M5-only — M4 keeps the shared client defaults."""
+        from src.research.liquidatefun.marin_client import (
+            DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_S)
+        assert DEFAULT_TIMEOUT_S == 120.0
+        assert DEFAULT_MAX_RETRIES == 3
+
+    def test_research_runs_in_own_thread_separate_from_trading(self):
+        """A long Marin call blocks only the research thread — pin the
+        structural fact that trading and research are separate threads with
+        separate ledger/store connections."""
+        src = (Path(__file__).resolve().parent.parent
+               / "scripts/research/run_liquidatefun_m5.py").read_text(encoding="utf-8")
+        assert 'threading.Thread(target=trading_thread, name="m5-trading"' in src
+        assert 'threading.Thread(target=research_thread, name="m5-research"' in src
+        # research dying must not kill trading — the guard is in the file
+        assert "research dying NEVER stops trading" in src
+
+
 class TestEmptyResponseClientValidation:
     """The client itself must surface the diagnostics — no secrets, just
     response metadata."""
@@ -1496,13 +1636,14 @@ class TestEmptyResponseClientValidation:
         assert resp.content == "" and len(resp.tool_calls) == 1
 
 
-def test_max_tokens_per_call_is_16000():
-    """Owner decision 2026-12-22: doubled from 8000 — the reasoning budget
-    hypothesis fix. The 0.20 USD/day cap is the real budget and is unchanged."""
+def test_max_tokens_per_call_is_64000_and_cap_is_050():
+    """Owner decisions 2026-12-22: max_tokens 8000 -> 16000 -> 64000 as the
+    reasoning-exhaustion evidence hardened (the Marin docs state no lower
+    maximum output for the model); daily cost cap 0.20 -> 0.50 USD."""
     from src.research.liquidatefun.m5.research import (
         DAILY_COST_CAP_USD, MAX_TOKENS_PER_CALL)
-    assert MAX_TOKENS_PER_CALL == 16000
-    assert DAILY_COST_CAP_USD == 0.20
+    assert MAX_TOKENS_PER_CALL == 64000
+    assert DAILY_COST_CAP_USD == 0.50
 
 
 # ---------------------------------------------------------------------------
@@ -1634,7 +1775,7 @@ class TestTimeFeatures:
 
 class TestFixedResearchSchedule:
     """Owner directive 2026-12-22: sessions at fixed UTC hours 00:30, 07:30,
-    13:00, 19:00 — never 'since boot'. The 0.20 USD/day cap is unchanged."""
+    13:00, 19:00 — never 'since boot'."""
 
     def test_slots_are_the_directed_four(self):
         assert SESSION_SLOTS_UTC == ((0, 30), (7, 30), (13, 0), (19, 0))

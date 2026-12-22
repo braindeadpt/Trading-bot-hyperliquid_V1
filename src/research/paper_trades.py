@@ -2090,11 +2090,15 @@ def _lf_m5_stats(now_ms: int) -> Dict[str, Any]:
     timeline with clickable sources, current research session, Marin
     cost/day, LF quota use, benchmark verdict. m5.db missing or partial
     degrades per fragment — never raises into the dashboard."""
+    try:
+        from src.research.liquidatefun.m5.research import DAILY_COST_CAP_USD as cost_cap  # noqa: PLC0415 — lazy import keeps the panel independent of m5 import health
+    except Exception:  # noqa: BLE001 — the fragment never raises into the dashboard
+        cost_cap = 0.5  # owner decision 2026-12-22 — last-resort fallback
     out: Dict[str, Any] = {
         "available": False,
         "spec": None, "pending": None, "changes": [],
         "session": None, "cost_today_usd": 0.0, "cost_total_usd": 0.0,
-        "cost_cap_usd": 0.20,
+        "cost_cap_usd": cost_cap,
         "lf_quota": None, "benchmark": None, "n_specs": 0,
     }
     m5_path = _LF_DIR / "m5" / "m5.db"

@@ -311,7 +311,7 @@ class M5Store:
         self.connect().commit()
 
     def daily_cost_usd(self, day: str) -> float:
-        """M5-only Marin spend of one UTC day — the 0.20 USD/day ceiling input."""
+        """M5-only Marin spend of one UTC day — the daily cost ceiling input."""
         row = self.connect().execute(
             "SELECT COALESCE(SUM(s.cost_usd),0) AS c FROM lf_m5_steps s"
             " WHERE s.cost_usd IS NOT NULL"

@@ -6,8 +6,9 @@ TWO LOOPS in one process, strictly separated:
   spec to recorded data and decides through paper.py model='M5' — same
   frozen §3 costs, 1 000 USD notional, one position per symbol, the
   experiment_start.json gate, dry without it;
-- research (Marin deepseek-v4.1-flash-1214, tool-calling): sessions every
-  6 h, max 30 steps, 0.20 USD/day ceiling enforced in code. First session
+- research (Marin deepseek-v4.1-flash-1214, tool-calling): sessions at
+  fixed UTC hours 00:30/07:30/13:00/19:00, max 60 steps, 0.50 USD/day
+  ceiling enforced in code (owner decisions 2026-12-22). First session
   is the mandatory-reading startup session.
 
 Isolation (fail-closed): this process writes ONLY data/liquidatefun/m5/
@@ -142,8 +143,16 @@ def main() -> int:
             # the LF client is constructed with consumer='m5' — the 150/day
             # sub-cap of §7.5/§7.6 is enforced inside the client itself
             lf = LiquidateFunClient(consumer="m5")
+            # Owner decision 2026-12-22: 1200 s timeout + a single transport
+            # retry — with max_tokens at 64000 a reasoning-heavy answer can
+            # legitimately generate for many minutes, and the default 120 s
+            # would cut it off. This blocks ONLY this thread: trading runs in
+            # t_trade (separate connections, no shared lock) and a research
+            # crash never stops it (the except below).
             loop = ResearchLoop(store, ledger, Path(args.recorder_db),
-                                Path(args.bot_db), marin=MarinClient(), lf_client=lf)
+                                Path(args.bot_db),
+                                marin=MarinClient(timeout_s=1200, max_retries=1),
+                                lf_client=lf)
             loop.run_forever(stop_flag=stop.is_set)
         except Exception as exc:  # noqa: BLE001 — research dying NEVER stops trading
             logger.error("M5 research thread died (trading continues): %s: %s",

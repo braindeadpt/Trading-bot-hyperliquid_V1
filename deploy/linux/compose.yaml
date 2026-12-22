@@ -228,7 +228,7 @@ services:
   # experiment_start.json gate, dry without it; (2) research — Marin
   # deepseek-v4.1-flash-1214 tool-calling sessions at fixed UTC hours
   # 00:30/07:30/13:00/19:00 (owner directive 2026-12-22), max 60
-  # steps, 0.20 USD/day ceiling enforced in code. Writes ONLY
+  # steps, 0.50 USD/day ceiling enforced in code. Writes ONLY
   # data/liquidatefun/m5/ (lf_m5_*/lf_agent_changes) plus the shared
   # paper.db ledger rows with model='M5' through paper.py itself. Zero
   # orders, no order-client import; the Liquidate.Fun client runs with

@@ -795,4 +795,28 @@ Detalhe da implementação (M5 apenas):
 - Sessões de investigação do M5 passam a horas fixas UTC — **00:30, 07:30,
   13:00, 19:00** — em vez de 6 h desde o arranque. Slots perdidos com o
   daemon parado são saltados, nunca recuperados em rajada. O tecto de
-  0,20 USD/dia é inalterado.
+  custo diário passa a 0,50 USD/dia por decisão do dono da mesma data
+  (ver a segunda nota de 2026-12-22).
+
+## Nota datada — 2026-12-22 (segunda)
+
+M5 a 64000 tokens por resposta, timeout de 1200 s; M1–M4 inalterados
+
+Detalhe da implementação (M5 apenas):
+
+- `MAX_TOKENS_PER_CALL` 16 000 → **64 000**. A documentação da Marin não
+  declara máximo de saída para `deepseek-v4.1-flash-1214` ("Max output: not
+  stated" — docs.marin.io/api/models.md e models.json `max_output_tokens:
+  null`, consultado 2026-12-22), pelo que vale a decisão do dono. M4 mantém
+  os seus 8 000 do prereg — intocado.
+- `MarinClient(timeout_s=1200, max_retries=1)` apenas no runner do M5; os
+  defaults do cliente (120 s, 3 retries) continuam a servir o M4. O research
+  corre em thread própria (`m5-research`) com ligações SQLite separadas — um
+  call longo não bloqueia o trading do M5.
+- Respostas vazias passam a contar para o custo: o usage de cada tentativa
+  falha entra nos totais da sessão e no `daily_cost_usd`; o tecto diário é
+  re-verificado antes de gastar o retry; ausência de usage é registada como
+  tal. `finish_reason` passa a gravar-se também nos passos com tool_calls.
+- **Tecto de custo diário 0,20 → 0,50 USD/dia** (decisão do dono
+  2026-12-22): `DAILY_COST_CAP_USD`, system prompt, painel e comentários
+  passam a ler/refletir o novo valor.
