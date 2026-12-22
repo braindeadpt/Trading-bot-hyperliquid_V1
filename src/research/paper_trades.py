@@ -2370,6 +2370,85 @@ def _lf_storage(now_ms: int) -> Dict[str, Any]:
     return state
 
 
+def build_liquidatefun_nav_payload(now_ms: Optional[int] = None,
+                                   max_points: int = 240) -> Dict[str, Any]:
+    """NAV chart + PnL waterfall payload for the Liquidate.Fun paper models.
+
+    Two views over the same experiment truth (paper.db, read-only):
+
+    - ``series``: per-model NAV trajectory ``[ts_ms, nav]`` downsampled to at
+      most ``max_points`` evenly spaced points — enough for the SVG chart
+      without shipping the whole table over the wire.
+    - ``waterfall``: per-model PnL decomposition over non-dry closed trades —
+      gross, fees (entry+exit), funding, net — so the owner sees WHERE the
+      edge (or the bleed) lives. Fees and funding are reported as their
+      signed drag (negative when they cost money).
+
+    Missing/empty paper.db degrades to an explicit error state; a present DB
+    never raises into the dashboard.
+    """
+    now = now_ms or int(time.time() * 1000)
+    payload: Dict[str, Any] = {
+        "state": "error", "state_detail": "paper.db ausente",
+        "generated_ms": now,
+        "series": {}, "waterfall": {},
+    }
+    db_path = _LF_DIR / "paper.db"
+    con = _ro(db_path)
+    if con is None:
+        if db_path.exists():
+            payload["state_detail"] = "paper.db ilegível ou bloqueada"
+        return payload
+    try:
+        any_data = False
+        for model in _LF_MODEL_ORDER:
+            rows = con.execute(
+                "SELECT ts_ms, nav FROM lf_nav WHERE model=? ORDER BY ts_ms",
+                (model,)).fetchall()
+            if len(rows) >= 2:
+                step = max(1, len(rows) // max_points)
+                sampled = rows[::step]
+                if sampled[-1] is not rows[-1] and rows[-1] != sampled[-1]:
+                    sampled.append(rows[-1])  # always end at the live edge
+                payload["series"][model] = [
+                    [int(r[0]), round(float(r[1]), 4)] for r in sampled]
+                any_data = True
+            wf = con.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(pnl_gross_usd),0) AS gross,"
+                " COALESCE(SUM(entry_fee_usd + exit_fee_usd),0) AS fees,"
+                " COALESCE(SUM(funding_usd),0) AS funding,"
+                " COALESCE(SUM(pnl_net_usd),0) AS net"
+                " FROM lf_trades WHERE model=? AND dry=0",
+                (model,)).fetchone()
+            if wf and wf[0]:
+                payload["waterfall"][model] = {
+                    "n_trades": int(wf[0]),
+                    "gross": round(float(wf[1]), 4),
+                    # fees are stored positive-as-cost: flip to signed drag
+                    "fees": round(-float(wf[2]), 4),
+                    # funding_usd is stored as signed COST (positive = paid;
+                    # long pays positive funding — see paper.py close_position
+                    # net = gross - fees - funding). Flip to signed drag so the
+                    # waterfall reconciles: gross + fees + funding == net.
+                    "funding": round(-float(wf[3]), 4),
+                    "net": round(float(wf[4]), 4),
+                }
+                any_data = True
+        if any_data:
+            payload["state"] = "ok"
+            payload["state_detail"] = "a ler paper.db"
+        else:
+            payload["state"] = "empty"
+            payload["state_detail"] = "paper.db sem nav/trades ainda"
+        return payload
+    except sqlite3.Error as exc:
+        logger.warning("liquidatefun_nav build failed: %s", exc)
+        payload["state_detail"] = f"erro a ler paper.db: {type(exc).__name__}"
+        return payload
+    finally:
+        con.close()
+
+
 def build_liquidatefun_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
     """Card payload for the 'Liquidate.Fun · recolha' panel.
 

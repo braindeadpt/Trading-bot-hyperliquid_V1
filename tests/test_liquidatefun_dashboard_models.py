@@ -513,3 +513,75 @@ def test_liquidatefun_models_endpoint_registered():
     body = r.get_json()
     assert "rows" in body
     assert body["badge"] == "EXPERIMENT — sem evidência"
+
+
+# ── NAV chart + waterfall payload (Phase 3 add-on) ──
+
+
+def test_nav_payload_series_and_waterfall(tmp_path, monkeypatch):
+    paper = tmp_path / "paper.db"
+    con = mk_paper_db(paper)
+    seed_three_states(con)
+    insert_nav(con, "M1", NOW - 3 * HOUR_MS, 10_000.0)
+    insert_nav(con, "M1", NOW - 2 * HOUR_MS, 10_010.0)
+    insert_nav(con, "M1", NOW - HOUR_MS, 10_005.5)
+    insert_trade(con, "M1", pnl_net=5.0, funding=0.12)
+    insert_trade(con, "M1", pnl_net=-3.0, funding=-0.05)
+    con.close()
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+
+    p = pt.build_liquidatefun_nav_payload(NOW)
+    assert p["state"] == "ok"
+    series = p["series"]["M1"]
+    # seed_three_states already inserted one nav row per model at NOW-5min —
+    # the series carries the 3 test rows plus that seeded live edge, in order
+    assert [pt_[1] for pt_ in series] == [10_000.0, 10_010.0, 10_005.5, 10_000.0]
+    assert series[-1][0] == NOW - 5 * 60_000  # live edge = most recent row
+    wf = p["waterfall"]["M1"]
+    assert wf["n_trades"] == 2
+    # net = 5 - 3 = 2.0; fees = -(0.45+0.45) * 2 trades = -1.8
+    assert wf["net"] == pytest.approx(2.0, abs=1e-6)
+    assert wf["fees"] == pytest.approx(-1.8, abs=1e-6)
+    # funding displayed as signed drag: stored cost 0.12 + (-0.05) = 0.07 → -0.07
+    assert wf["funding"] == pytest.approx(-0.07, abs=1e-6)
+    # gross = net + fees_cost - funding → consistency: net == gross + fees + funding
+    assert wf["gross"] + wf["fees"] + wf["funding"] == pytest.approx(wf["net"], abs=1e-6)
+
+
+def test_nav_payload_excludes_dry_trades_from_waterfall(tmp_path, monkeypatch):
+    paper = tmp_path / "paper.db"
+    con = mk_paper_db(paper)
+    seed_three_states(con)
+    insert_nav(con, "M1", NOW - 2 * HOUR_MS, 10_000.0)
+    insert_nav(con, "M1", NOW - HOUR_MS, 10_000.0)
+    insert_trade(con, "M1", pnl_net=5.0, dry=False)
+    insert_trade(con, "M1", pnl_net=99.0, dry=True)
+    con.close()
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+
+    wf = pt.build_liquidatefun_nav_payload(NOW)["waterfall"]["M1"]
+    assert wf["n_trades"] == 1
+    assert wf["net"] == pytest.approx(5.0, abs=1e-6)
+
+
+def test_nav_payload_missing_db_is_explicit_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path / "absent")
+    p = pt.build_liquidatefun_nav_payload(NOW)
+    assert p["state"] == "error"
+    assert "ausente" in p["state_detail"]
+    assert p["series"] == {} and p["waterfall"] == {}
+
+
+def test_nav_payload_downsamples_and_keeps_live_edge(tmp_path, monkeypatch):
+    paper = tmp_path / "paper.db"
+    con = mk_paper_db(paper)
+    seed_three_states(con)
+    for i in range(600):
+        insert_nav(con, "M1", NOW - (600 - i) * 60_000, 10_000.0 + i)
+    con.close()
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+
+    series = pt.build_liquidatefun_nav_payload(NOW, max_points=100)["series"]["M1"]
+    assert len(series) <= 102  # ~100 samples + the forced live-edge point
+    # the last point is the most recent row — the chart always ends live
+    assert series[-1][1] == pytest.approx(10_000.0 + 599, abs=1e-6)

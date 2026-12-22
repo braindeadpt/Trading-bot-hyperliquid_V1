@@ -2632,6 +2632,24 @@ def create_app(config: Dict[str, Any]) -> tuple:
         return jsonify(_ttl_put(
             "liquidatefun_models", payload, _RESEARCH_CACHE_TTL_S))
 
+    @app.route("/api/liquidatefun_nav")
+    def api_liquidatefun_nav():
+        """Liquidate.Fun paper models NAV trajectory + PnL waterfall
+        (gross/fees/funding/net decomposition over non-dry closed trades).
+        Read-only over paper.db; cached like the other research payloads."""
+        cached = _ttl_get("liquidatefun_nav")
+        if cached is not None:
+            return jsonify(cached)
+        try:
+            from src.research.paper_trades import build_liquidatefun_nav_payload
+            payload = build_liquidatefun_nav_payload()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("liquidatefun_nav failed: %s", exc)
+            payload = {"state": "error", "state_detail": str(exc)[:200],
+                       "series": {}, "waterfall": {}}
+        return jsonify(_ttl_put(
+            "liquidatefun_nav", payload, _RESEARCH_CACHE_TTL_S))
+
     def _gate_payload() -> Dict[str, Any]:
         """Fase-10 gate payload — shared by /api/gate and /api/overview."""
         cached = _ttl_get("gate")
@@ -2952,7 +2970,8 @@ def create_app(config: Dict[str, Any]) -> tuple:
         if request.args.get("include") == "research":
             from src.research.paper_trades import (
                 build_strategies_payload, build_liquidatefun_payload,
-                build_liquidatefun_models_payload)
+                build_liquidatefun_models_payload,
+                build_liquidatefun_nav_payload)
             from src.research.paper_ledger import build_paper_ledger_payload
             from src.research.research_watchdog_status import (
                 build_research_watchdogs_payload)
@@ -2980,6 +2999,9 @@ def create_app(config: Dict[str, Any]) -> tuple:
             out["liquidatefun_models"] = _overview_section(
                 "liquidatefun_models", _RESEARCH_CACHE_TTL_S,
                 build_liquidatefun_models_payload, {"state": "error"})
+            out["liquidatefun_nav"] = _overview_section(
+                "liquidatefun_nav", _RESEARCH_CACHE_TTL_S,
+                build_liquidatefun_nav_payload, {"state": "error"})
             out["shadow_panel"] = _overview_shadow_panel()
             out["dvol"] = _dvol_payload()
             out["gate"] = _gate_payload()

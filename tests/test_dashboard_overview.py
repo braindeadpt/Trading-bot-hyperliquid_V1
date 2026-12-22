@@ -42,7 +42,7 @@ def test_overview_research_sections_with_include(client):
     for key in ("paper_strategies", "hypotheses", "paper_ledger",
                 "execution_pnl", "execution_divergence", "shadow_panel",
                 "research_watchdogs", "liquidatefun_status",
-                "liquidatefun_models", "dvol", "gate"):
+                "liquidatefun_models", "liquidatefun_nav", "dvol", "gate"):
         assert key in data, f"research section {key} missing"
 
 

@@ -283,6 +283,7 @@ th { font-size: 10px; }
     <div class="panel-body" id="lfm-body">
         <span class="muted">Waiting...</span>
     </div>
+    <div class="panel-body" id="lfm-nav" style="border-top:1px solid var(--border);padding-top:8px;"></div>
 </div>
 
 <!-- FEED ÚNICO — últimas trades de todas as estratégias -->
@@ -1928,6 +1929,7 @@ pollResearch = function pollResearch() {
         if (d.research_watchdogs) renderResearchWatchdogs(d.research_watchdogs);
         if (d.liquidatefun_status) renderLiquidateFun(d.liquidatefun_status);
         if (d.liquidatefun_models) renderLiquidateFunModels(d.liquidatefun_models);
+        if (d.liquidatefun_nav) renderLiquidateFunNav(d.liquidatefun_nav);
         if (d.dvol) renderDvolPanel(d.dvol);
         if (d.gate) renderGate(d.gate);
     }).catch(() => {});
@@ -2257,6 +2259,129 @@ function _lfmBenchmarkHtml(bench) {
         + `<span class="lfm-bench" title="B1 — direção aleatória; timing real fixo; SL/TP/hold replayed pelas velas 1m"><b>B1</b> direção · p99 ${_lfmBenchVal(b1.p99)} · percentil ${b1Pct} · ${b1.n_replicas || 0} réplicas</span>`
         + `<span class="lfm-bench" title="B2 — timing aleatório; lado, símbolo e SL/TP/hold da trade fixos"><b>B2</b> timing · p95 ${_lfmBenchVal(b2.p95)} · percentil ${b2Pct} · ${b2.n_replicas || 0} réplicas</span>`
         + `</span>`;
+}
+
+// ── Liquidate.Fun NAV chart + PnL waterfall ──
+// Self-contained inline SVG (the CSP forbids external scripts; the
+// lightweight-charts bundle is reserved for the Advanced candle chart).
+// Two honest views of the same experiment truth: WHERE the nav went
+// (trajectory vs the $10k allocation line) and WHY (gross → fees →
+// funding → net decomposition over non-dry closed trades).
+const LFM_COLORS = { M1: "#58a6ff", M2: "#bc8cff", M3: "#3fb950", M4: "#d29922", M5: "#f778ba" };
+
+function _lfmNavSvg(series) {
+    const W = 760, H = 150, PADL = 8, PADR = 46, PADT = 8, PADB = 18;
+    const models = Object.keys(series || {}).filter(m => (series[m] || []).length >= 2);
+    if (!models.length) return "";
+    let tMin = Infinity, tMax = -Infinity, vMin = Infinity, vMax = -Infinity;
+    for (const m of models) {
+        for (const [t, v] of series[m]) {
+            if (t < tMin) tMin = t;
+            if (t > tMax) tMax = t;
+            if (v < vMin) vMin = v;
+            if (v > vMax) vMax = v;
+        }
+    }
+    // include the $10k allocation line in the scale so drift is visible
+    vMin = Math.min(vMin, 10000); vMax = Math.max(vMax, 10000);
+    if (vMax - vMin < 1) { vMax += 0.5; vMin -= 0.5; }
+    if (tMax - tMin < 1) tMax = tMin + 1;
+    const xs = t => PADL + (t - tMin) / (tMax - tMin) * (W - PADL - PADR);
+    const ys = v => PADT + (1 - (v - vMin) / (vMax - vMin)) * (H - PADT - PADB);
+    const parts = [];
+    // $10k reference line
+    const yRef = ys(10000);
+    parts.push('<line x1="' + PADL + '" y1="' + yRef.toFixed(1) + '" x2="' + (W - PADR) + '" y2="' + yRef.toFixed(1) + '" stroke="var(--dim, #8b949e)" stroke-dasharray="4,3" stroke-width="1" opacity="0.6"/>');
+    parts.push('<text x="' + (W - PADR + 4) + '" y="' + (yRef + 3).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="8">$10k</text>');
+    // scale extremes
+    parts.push('<text x="' + (W - PADR + 4) + '" y="' + (ys(vMax) + 7).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="8">$' + fmtNum(vMax, 0) + '</text>');
+    parts.push('<text x="' + (W - PADR + 4) + '" y="' + ys(vMin).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="8">$' + fmtNum(vMin, 0) + '</text>');
+    const legends = [];
+    for (const m of models) {
+        const pts = series[m];
+        const color = LFM_COLORS[m] || "#58a6ff";
+        const dAttr = pts.map((pt, i) => (i ? "L" : "M") + xs(pt[0]).toFixed(1) + " " + ys(pt[1]).toFixed(1)).join(" ");
+        parts.push('<path d="' + dAttr + '" fill="none" stroke="' + color + '" stroke-width="1.5" opacity="0.9"/>');
+        const last = pts[pts.length - 1][1];
+        const diff = last - 10000;
+        const cls = diff >= 0 ? "up" : "down";
+        legends.push('<span style="color:' + color + ';font-size:9px;margin-right:10px;">' + escHtml(m) +
+            ' <span class="' + cls + '">' + (diff >= 0 ? "+" : "") + "$" + fmtNum(diff, 2) + '</span></span>');
+    }
+    // date range
+    const fmtD = t => { const dt = new Date(t); return dt.getUTCDate() + "/" + (dt.getUTCMonth() + 1); };
+    parts.push('<text x="' + PADL + '" y="' + (H - 4) + '" fill="var(--dim, #8b949e)" font-size="8">' + fmtD(tMin) + '</text>');
+    parts.push('<text x="' + (W - PADR) + '" y="' + (H - 4) + '" fill="var(--dim, #8b949e)" font-size="8" text-anchor="end">' + fmtD(tMax) + '</text>');
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" preserveAspectRatio="xMidYMid meet" style="border:1px solid var(--border);border-radius:4px;">' + parts.join("") + '</svg>' +
+        '<div style="margin:2px 0 6px;">' + legends.join("") + '</div>';
+}
+
+function _lfmWaterfallSvg(waterfall) {
+    // classic floating-column waterfall per model, shared scale across
+    // models so magnitudes compare honestly: gross → fees → funding → net.
+    const models = Object.keys(waterfall || {});
+    if (!models.length) return "";
+    let vMax = 0;
+    for (const m of models) {
+        const w = waterfall[m];
+        for (const v of [w.gross, w.gross + w.fees, w.gross + w.fees + w.funding, w.net]) {
+            if (Math.abs(v) > vMax) vMax = Math.abs(v);
+        }
+    }
+    if (vMax < 0.01) vMax = 0.01;
+    const CW = 132, H = 96, PADT = 8, PADB = 20, ZERO_Y = H / 2;
+    const scale = v => v / vMax * (H / 2 - PADT - 2);
+    const cells = models.map(m => {
+        const w = waterfall[m];
+        const color = LFM_COLORS[m] || "#58a6ff";
+        const parts = [];
+        parts.push('<line x1="4" y1="' + ZERO_Y + '" x2="' + (CW - 4) + '" y2="' + ZERO_Y + '" stroke="var(--border, #30363d)" stroke-width="1"/>');
+        const cols = [];
+        // [label, value, startValue, isTotal]
+        cols.push(["bruto", w.gross, 0, false]);
+        cols.push(["taxas", w.fees, w.gross, false]);
+        cols.push(["fund.", w.funding, w.gross + w.fees, false]);
+        cols.push(["net", w.net, 0, true]);
+        const bw = 22, gap = 6;
+        cols.forEach((c, i) => {
+            const [label, val, start, isTotal] = c;
+            const x = 8 + i * (bw + gap);
+            const y0 = ZERO_Y - scale(start);
+            const y1 = ZERO_Y - scale(start + val);
+            const top = Math.min(y0, y1), hgt = Math.max(1, Math.abs(y1 - y0));
+            const positive = val >= 0;
+            const fill = isTotal ? color : (positive ? "var(--green, #3fb950)" : "var(--red, #f85149)");
+            parts.push('<rect x="' + x + '" y="' + top.toFixed(1) + '" width="' + bw + '" height="' + hgt.toFixed(1) + '" fill="' + fill + '" opacity="' + (isTotal ? "0.85" : "0.65") + '"' + (isTotal ? ' stroke="' + color + '" stroke-width="1"' : "") + '/>');
+            parts.push('<text x="' + (x + bw / 2) + '" y="' + (H - 8) + '" fill="var(--dim, #8b949e)" font-size="7" text-anchor="middle">' + label + '</text>');
+            const valY = top - 2 < 8 ? top + hgt + 8 : top - 2;
+            parts.push('<text x="' + (x + bw / 2) + '" y="' + valY.toFixed(1) + '" fill="' + (positive ? "var(--green, #3fb950)" : "var(--red, #f85149)") + '" font-size="7" text-anchor="middle">' + (val >= 0 ? "+" : "") + fmtNum(val, 1) + '</text>');
+            // connector to the next floating column
+            if (!isTotal && i < 3) {
+                parts.push('<line x1="' + (x + bw) + '" y1="' + y1.toFixed(1) + '" x2="' + (x + bw + gap) + '" y2="' + y1.toFixed(1) + '" stroke="var(--dim, #8b949e)" stroke-width="0.5" stroke-dasharray="2,2"/>');
+            }
+        });
+        return '<div style="display:inline-block;margin-right:8px;" title="' + escHtml(m) + ' — decomposição de PnL sobre ' + (w.n_trades || 0) + ' trades fechadas (não-dry)">' +
+            '<div style="font-size:9px;color:' + color + ';margin-bottom:1px;">' + escHtml(m) + ' · ' + (w.n_trades || 0) + ' trades</div>' +
+            '<svg width="' + CW + '" height="' + H + '" viewBox="0 0 ' + CW + ' ' + H + '" style="border:1px solid var(--border);border-radius:4px;">' + parts.join("") + '</svg></div>';
+    });
+    return '<div style="overflow-x:auto;white-space:nowrap;">' + cells.join("") + '</div>';
+}
+
+function renderLiquidateFunNav(d) {
+    const el = document.getElementById("lfm-nav");
+    if (!el) return;
+    if (!d || d.state === "error") {
+        el.innerHTML = "";
+        return;  // silent degrade — the models card above carries the error state
+    }
+    const chartHtml = _lfmNavSvg(d.series || {});
+    const wfHtml = _lfmWaterfallSvg(d.waterfall || {});
+    if (!chartHtml && !wfHtml) {
+        el.innerHTML = '<span class="muted" style="font-size:10px;">NAV/waterfall: sem dados ainda — o gráfico aparece com as primeiras trades fechadas.</span>';
+        return;
+    }
+    el.innerHTML = (chartHtml ? '<div class="lfm-micro" style="margin-bottom:2px;">trajetória NAV vs alocação $10k</div>' + chartHtml : "") +
+        (wfHtml ? '<div class="lfm-micro" style="margin:4px 0 2px;">decomposição PnL — bruto → taxas → funding → net</div>' + wfHtml : "");
 }
 
 function renderLiquidateFunModels(d) {
