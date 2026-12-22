@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ..agent import compute_cost_usd
 from ..client import LiquidateFunClient
-from ..marin_client import MarinClient, MarinError
+from ..marin_client import MarinClient, MarinEmptyResponseError, MarinError
 from ..retention import StoragePathError, storage_state
 from ..paper import PaperLedger
 from .features import FEATURE_NAMES
@@ -53,7 +53,11 @@ SESSION_INTERVAL_H = 6
 # burns money and hits the 0.20 USD/day wall long before steps matter).
 MAX_STEPS_PER_SESSION = 60
 DAILY_COST_CAP_USD = 0.20  # unchanged — the real budget (owner decision 2026-12-22)
-MAX_TOKENS_PER_CALL = 8000
+MAX_TOKENS_PER_CALL = 16000  # Owner decision 2026-12-22: 8000 -> 16000.
+# The 2026-12-21 sessions died with neither content nor tool_calls — if
+# reasoning really is consuming the budget, doubling the ceiling is the
+# direct fix; the new empty-response telemetry (same decision) will say
+# for certain on the next failure. Cost cap unchanged — it is the budget.
 TOOL_RESULT_CHARS = 12_000  # per-result cap inside the conversation
 #: Owner directive 2026-12-19 (data diet) — what lf_m5_steps may PERSIST is
 #: not what the conversation may carry: web text never lands in the db at
@@ -361,6 +365,43 @@ class ResearchSession:
                     resp = self.marin.chat_completion(
                         messages, max_tokens=MAX_TOKENS_PER_CALL,
                         tools=tool_schemas())
+                except MarinEmptyResponseError as exc:
+                    # 2026-12-21 failure mode — persist WHAT the model returned
+                    # (never secrets: finish_reason, token usage, tool_calls
+                    # shape) so the next failure explains itself, then ONE
+                    # immediate retry (owner directive 2026-12-22); a second
+                    # empty response ends the session exactly as before.
+                    self._record_step(step_n, "error", detail={
+                        "error": type(exc).__name__, "message": str(exc)[:300],
+                        "attempt": 1, "retry": "immediate",
+                        "finish_reason": exc.finish_reason,
+                        "prompt_tokens": (exc.usage or {}).get("prompt_tokens"),
+                        "completion_tokens": (exc.usage or {}).get("completion_tokens"),
+                        "reasoning_tokens": exc.reasoning_tokens,
+                        "tool_calls_present": exc.tool_calls_present,
+                        "tool_calls_malformed": exc.tool_calls_malformed,
+                        "n_tool_calls": exc.n_tool_calls})
+                    try:
+                        resp = self.marin.chat_completion(
+                            messages, max_tokens=MAX_TOKENS_PER_CALL,
+                            tools=tool_schemas())
+                    except MarinError as exc2:
+                        detail2: Dict[str, Any] = {
+                            "error": type(exc2).__name__, "message": str(exc2)[:300],
+                            "attempt": 2, "retry": "exhausted"}
+                        if isinstance(exc2, MarinEmptyResponseError):
+                            detail2.update({
+                                "finish_reason": exc2.finish_reason,
+                                "prompt_tokens": (exc2.usage or {}).get("prompt_tokens"),
+                                "completion_tokens": (exc2.usage or {}).get("completion_tokens"),
+                                "reasoning_tokens": exc2.reasoning_tokens,
+                                "tool_calls_present": exc2.tool_calls_present,
+                                "tool_calls_malformed": exc2.tool_calls_malformed,
+                                "n_tool_calls": exc2.n_tool_calls})
+                        self._record_step(step_n, "error", detail=detail2)
+                        outcome = "error"
+                        cause = f"marin_{type(exc2).__name__}"
+                        break
                 except MarinError as exc:
                     self._record_step(step_n, "error", detail={
                         "error": type(exc).__name__, "message": str(exc)[:300]})
