@@ -6,7 +6,10 @@ Feature sources allowed by the owner directive (2026-12-19):
 - S1/S2/S3 — computed from those same fragments with the frozen math of
   ``signals.py``;
 - the bot's own recorded Hyperliquid 1m candles and aggregations over them;
-- funding (LF carry rates + snapshot funding).
+- funding (LF carry rates + snapshot funding);
+- clock time at t — utc_hour / utc_weekday / session / min_to_funding_reset
+  (owner directive 2026-12-22); pure functions of t_ms, structurally
+  incapable of look-ahead.
 
 Point-in-time contract — identical for live trading and backtests:
 - a recorder row is visible at ``t`` only when ``ts_fetch_ms <= t`` (it
@@ -31,6 +34,7 @@ import json
 import logging
 import math
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -509,6 +513,69 @@ def compute_candle_features(candles: List[Tuple[int, float, float, float, float,
     return out
 
 
+# ---------------------------------------------------------------------------
+# Time features — pure functions of t_ms (owner directive 2026-12-22).
+# By construction they can never look ahead: the clock at t is knowable at t
+# and depends on no market data at all. They are available in live trading
+# and backtests identically because compute_features is the single path.
+#
+# ``session`` encodes the overlapping trading sessions as an ordinal in
+# chronological order — the spec operators are pure inequalities (gt/gte/lt/
+# lte), and this ordering makes every session membership test expressible as
+# one contiguous range:
+#   0 = no session        — [21:00, 24:00) UTC
+#   1 = asia only         — [00:00, 07:00) UTC
+#   2 = asia + europe     — [07:00, 08:00) UTC   (overlap, own value)
+#   3 = europe only       — [08:00, 13:30) UTC
+#   4 = europe + us       — [13:30, 16:00) UTC   (overlap, own value)
+#   5 = us only           — [16:00, 21:00) UTC
+#   asia 00:00–08:00 · europe 07:00–16:00 · us 13:30–21:00 UTC, half-open.
+#   asia active ⟺ 1<=v<=2 · europe active ⟺ 2<=v<=4 · us active ⟺ v>=4.
+#
+# ``min_to_funding_reset`` is minutes (float) until the next STRICTLY future
+# funding boundary at 00/08/16 UTC — range (0, 480]; exactly at a boundary
+# the next reset is 8 h ahead, so the value is 480, not 0.
+FUNDING_BOUNDARY_HOURS_UTC: Tuple[int, ...] = (0, 8, 16)
+
+
+def compute_time_features(t_ms: int) -> Dict[str, float]:
+    """Clock features at time t — pure function of t_ms, zero look-ahead."""
+    dt = datetime.fromtimestamp(t_ms / 1000, tz=timezone.utc)
+    minute_of_day = dt.hour * 60 + dt.minute + dt.second / 60 + dt.microsecond / 60e6
+    asia = 0 <= minute_of_day < 8 * 60
+    europe = 7 * 60 <= minute_of_day < 16 * 60
+    us = 13 * 60 + 30 <= minute_of_day < 21 * 60
+    if asia and europe:
+        session = 2.0
+    elif europe and us:
+        session = 4.0
+    elif asia:
+        session = 1.0
+    elif europe:
+        session = 3.0
+    elif us:
+        session = 5.0
+    else:
+        session = 0.0
+    midnight_ms = int(datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp() * 1000)
+    candidates = [
+        midnight_ms + h * HOUR_MS + day * 24 * HOUR_MS
+        for day in (0, 1) for h in FUNDING_BOUNDARY_HOURS_UTC
+    ]
+    next_boundary = min(b for b in candidates if b > t_ms)
+    return {
+        "utc_hour": float(dt.hour),
+        "utc_weekday": float(dt.weekday()),  # Monday 0 .. Sunday 6
+        "session": session,
+        "min_to_funding_reset": (next_boundary - t_ms) / MINUTE_MS,
+    }
+
+
+TIME_FEATURE_NAMES: Tuple[str, ...] = (
+    "utc_hour", "utc_weekday", "session", "min_to_funding_reset",
+)
+
+
 LF_FEATURE_NAMES: Tuple[str, ...] = (
     "lf_price_chg_1h_pct", "lf_price_chg_24h_pct",
     "lf_liq_long_1h_usd", "lf_liq_short_1h_usd", "lf_liq_imbalance_1h_usd",
@@ -531,7 +598,7 @@ CANDLE_FEATURE_NAMES: Tuple[str, ...] = (
 )
 
 #: The closed registry — validate_spec accepts exactly these names.
-FEATURE_NAMES: Tuple[str, ...] = LF_FEATURE_NAMES + CANDLE_FEATURE_NAMES
+FEATURE_NAMES: Tuple[str, ...] = LF_FEATURE_NAMES + CANDLE_FEATURE_NAMES + TIME_FEATURE_NAMES
 
 #: Longest candle lookback any feature needs (drives backtest preloading).
 MAX_LOOKBACK_MS = 24 * HOUR_MS
@@ -545,5 +612,6 @@ def compute_features(source: FeatureSource, coin: str, t_ms: int) -> Dict[str, O
     out = compute_lf_features(snap, orders, carry)
     candles = source.candles(coin, t_ms - MAX_LOOKBACK_MS - MINUTE_MS, t_ms + MINUTE_MS)
     out.update(compute_candle_features(candles, t_ms))
+    out.update(compute_time_features(t_ms))
     # guarantee every registry key exists, None when uncomputable
     return {name: out.get(name) for name in FEATURE_NAMES}

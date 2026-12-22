@@ -774,3 +774,25 @@ Estes θ entram em `data/liquidatefun/thetas.json` (`{"theta1": {...},
 "theta2": {...}}`) no servidor; M1 e M2 começam a decidir com entradas a
 partir daí. A janela de M1/M2 começa na sua primeira trade válida e termina
 no `window_end` da Emenda 3. Os θ ficam fixos até ao fim da janela.
+
+## Nota datada — 2026-12-22
+
+2026-12-22 — M5: features de tempo e horário fixo de investigação; regras de M1–M4 inalteradas
+
+Detalhe da implementação (M5 apenas):
+
+- Quatro features de tempo entram na lista fechada do spec M5, funções
+  puras do instante t (estruturalmente incapazes de look-ahead), disponíveis
+  no backtest e no trading pelo mesmo `compute_features`:
+  - `utc_hour` (0–23), `utc_weekday` (0–6, segunda=0);
+  - `session` — codificação ordinal cronológica: 0 = sem sessão
+    (21:00–24:00), 1 = asia só (00:00–07:00), 2 = asia+europa (07:00–08:00),
+    3 = europa só (08:00–13:30), 4 = europa+eua (13:30–16:00), 5 = eua só
+    (16:00–21:00); sessões asia 00–08, europa 07–16, eua 13:30–21 UTC,
+    intervalos semi-abertos, sobreposições como valores próprios;
+  - `min_to_funding_reset` — minutos até à próxima fronteira de funding
+    00/08/16 UTC estritamente futura; exactamente numa fronteira vale 480.
+- Sessões de investigação do M5 passam a horas fixas UTC — **00:30, 07:30,
+  13:00, 19:00** — em vez de 6 h desde o arranque. Slots perdidos com o
+  daemon parado são saltados, nunca recuperados em rajada. O tecto de
+  0,20 USD/dia é inalterado.

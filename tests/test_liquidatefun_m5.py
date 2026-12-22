@@ -926,6 +926,16 @@ class TestResearchPrompt:
         assert "SL/TP/hold" in prompt
         assert "same trade count and durations" not in prompt
 
+    def test_system_prompt_documents_time_feature_semantics(self):
+        """Bare feature names in the registry are opaque — the agent needs
+        the session encoding and funding-reset meaning to use them."""
+        from src.research.liquidatefun.m5.research import system_prompt
+
+        prompt = system_prompt(False, FEATURE_NAMES)
+        assert "utc_hour" in prompt and "utc_weekday" in prompt
+        assert "asia+europe" in prompt and "europe+us" in prompt
+        assert "min_to_funding_reset" in prompt
+
 
 class TestResearchLoop:
     def test_cost_cap_stops_session(self, research_harness):
@@ -1493,3 +1503,191 @@ def test_max_tokens_per_call_is_16000():
         DAILY_COST_CAP_USD, MAX_TOKENS_PER_CALL)
     assert MAX_TOKENS_PER_CALL == 16000
     assert DAILY_COST_CAP_USD == 0.20
+
+
+# ---------------------------------------------------------------------------
+# Time features + fixed research schedule (owner directive 2026-12-22)
+# ---------------------------------------------------------------------------
+
+from src.research.liquidatefun.m5.features import (
+    MemoryFeatureSource, SqlFeatureSource, TIME_FEATURE_NAMES,
+    compute_features, compute_time_features)
+from src.research.liquidatefun.m5.research import (
+    SESSION_SLOTS_UTC, next_session_ms)
+
+
+class TestTimeFeatures:
+    """Owner directive 2026-12-22: clock features in the closed registry,
+    point-in-time by construction, identical in live and backtest paths."""
+
+    def test_session_encoding_boundaries(self):
+        """The ordinal encoding sweeps the full clock — half-open boundaries,
+        overlaps as their own values (2 = asia+europe, 4 = europe+us)."""
+        cases = [
+            ("2026-12-22T00:00:00Z", 1.0), ("2026-12-22T06:59:59Z", 1.0),
+            ("2026-12-22T07:00:00Z", 2.0), ("2026-12-22T07:59:59Z", 2.0),
+            ("2026-12-22T08:00:00Z", 3.0), ("2026-12-22T13:29:59Z", 3.0),
+            ("2026-12-22T13:30:00Z", 4.0), ("2026-12-22T15:59:59Z", 4.0),
+            ("2026-12-22T16:00:00Z", 5.0), ("2026-12-22T20:59:59Z", 5.0),
+            ("2026-12-22T21:00:00Z", 0.0), ("2026-12-22T23:59:59Z", 0.0),
+        ]
+        for iso, want in cases:
+            got = compute_time_features(ms(iso))["session"]
+            assert got == want, (iso, got, want)
+
+    def test_session_membership_expressible_as_contiguous_range(self):
+        """The encoding exists so the inequality-only spec operators can
+        express each session membership exactly:
+        asia ⟺ 1<=v<=2 · europe ⟺ 2<=v<=4 · us ⟺ v>=4."""
+        cases = [
+            # (iso, asia_active, europe_active, us_active)
+            ("2026-12-22T03:00:00Z", True, False, False),   # asia only, v=1
+            ("2026-12-22T07:30:00Z", True, True, False),    # overlap, v=2
+            ("2026-12-22T10:00:00Z", False, True, False),   # europe only, v=3
+            ("2026-12-22T14:00:00Z", False, True, True),    # overlap, v=4
+            ("2026-12-22T18:00:00Z", False, False, True),   # us only, v=5
+            ("2026-12-22T22:00:00Z", False, False, False),  # none, v=0
+        ]
+        for iso, asia, europe, us in cases:
+            v = compute_time_features(ms(iso))["session"]
+            assert (1 <= v <= 2) == asia, (iso, v, "asia")
+            assert (2 <= v <= 4) == europe, (iso, v, "europe")
+            assert (v >= 4) == us, (iso, v, "us")
+
+    def test_utc_hour_and_weekday(self):
+        # 2026-12-22 is a Tuesday (weekday 1); 12-21 Monday (0), 12-27 Sunday (6)
+        assert compute_time_features(ms("2026-12-22T12:00:00Z"))["utc_hour"] == 12.0
+        assert compute_time_features(ms("2026-12-22T00:00:00Z"))["utc_hour"] == 0.0
+        assert compute_time_features(ms("2026-12-22T23:59:59Z"))["utc_hour"] == 23.0
+        assert compute_time_features(ms("2026-12-21T12:00:00Z"))["utc_weekday"] == 0.0
+        assert compute_time_features(ms("2026-12-22T12:00:00Z"))["utc_weekday"] == 1.0
+        assert compute_time_features(ms("2026-12-27T12:00:00Z"))["utc_weekday"] == 6.0
+
+    def test_min_to_funding_reset(self):
+        # 03:30 -> 270 min to 08:00; exactly at a boundary the NEXT one is 8h out
+        assert compute_time_features(ms("2026-12-22T03:30:00Z"))["min_to_funding_reset"] == 270.0
+        assert compute_time_features(ms("2026-12-22T08:00:00Z"))["min_to_funding_reset"] == 480.0
+        assert compute_time_features(ms("2026-12-22T16:00:00Z"))["min_to_funding_reset"] == 480.0
+        assert compute_time_features(ms("2026-12-22T23:00:00Z"))["min_to_funding_reset"] == 60.0
+        assert compute_time_features(ms("2026-12-22T23:59:00Z"))["min_to_funding_reset"] == 1.0
+        # never zero, never above 480, across the whole day
+        for minute in range(0, 24 * 60, 7):
+            t = ms("2026-12-22T00:00:00Z") + minute * MINUTE_MS
+            v = compute_time_features(t)["min_to_funding_reset"]
+            assert 0.0 < v <= 480.0, (minute, v)
+
+    def test_closed_registry_accepts_time_features(self):
+        for name in TIME_FEATURE_NAMES:
+            assert name in FEATURE_NAMES
+        spec, causes = spec_mod.validate_spec(
+            make_spec(feature="session", op="gte", value=4.0), FEATURE_NAMES)
+        assert spec is not None and causes == []
+        # negative control: an unknown clock-ish name is still rejected
+        spec2, causes2 = spec_mod.validate_spec(
+            make_spec(feature="utc_minute", op="gt", value=1.0), FEATURE_NAMES)
+        assert spec2 is None and any("unknown_feature" in c for c in causes2)
+
+    def test_time_features_never_none(self):
+        """Unlike market features the clock is always knowable — no data
+        source at all and the values are still present and correct."""
+        src = MemoryFeatureSource()
+        out = compute_features(src, "BTC", ms("2026-12-22T13:45:00Z"))
+        for name in TIME_FEATURE_NAMES:
+            assert out[name] is not None
+        assert out["session"] == 4.0  # europe+us overlap
+        # market features are None in the same call — the conservative direction
+        assert out["hl_ret_15m_pct"] is None
+        assert out["lf_funding_pct"] is None
+
+    def test_identical_in_live_and_backtest_paths(self, harness):
+        """The SAME compute_features serves SqlFeatureSource (live trading)
+        and MemoryFeatureSource (backtest) — time features must agree."""
+        t = ms("2026-12-22T19:30:00Z")  # us-only session, Tuesday
+        mem = compute_features(MemoryFeatureSource(), "BTC", t)
+        sql_src = SqlFeatureSource(harness["tmp"] / "recorder.db", harness["tmp"] / "bot.db")
+        try:
+            live = compute_features(sql_src, "BTC", t)
+        finally:
+            sql_src.close()
+        for name in TIME_FEATURE_NAMES:
+            assert mem[name] == live[name] == compute_time_features(t)[name]
+
+    def test_lookahead_future_data_changes_nothing(self):
+        """Point-in-time pin: inject rows dated AFTER t into every series —
+        the full feature vector at t must be bit-identical."""
+        src = MemoryFeatureSource()
+        t = ms("2026-12-22T10:00:00Z")
+        # a little real history so market features are non-None
+        hist = [(t - (60 - i) * MINUTE_MS, 100.0 + i * 0.01, 100.1 + i * 0.01,
+                 99.9 + i * 0.01, 100.05 + i * 0.01, 10.0) for i in range(60)]
+        src.load_candles("BTC", hist)
+        base = compute_features(src, "BTC", t)
+        assert base["hl_ret_15m_pct"] is not None  # real signal present
+        future = t + 24 * HOUR_MS
+        src.snapshot_rows["BTC"] = [(future, future, {"price": 999.0})]
+        src.hl_orders_rows["BTC"] = [(future, future, {"x": 1})]
+        src.carry_rows["BTC"] = [(future, future, {"y": 2})]
+        src.load_candles("BTC", hist + [(future, 1.0, 1.0, 1.0, 1.0, 1.0)])
+        after = compute_features(src, "BTC", t)
+        assert after == base
+
+
+class TestFixedResearchSchedule:
+    """Owner directive 2026-12-22: sessions at fixed UTC hours 00:30, 07:30,
+    13:00, 19:00 — never 'since boot'. The 0.20 USD/day cap is unchanged."""
+
+    def test_slots_are_the_directed_four(self):
+        assert SESSION_SLOTS_UTC == ((0, 30), (7, 30), (13, 0), (19, 0))
+
+    def test_next_slot_basic(self):
+        assert next_session_ms(ms("2026-12-22T00:29:00Z")) == ms("2026-12-22T00:30:00Z")
+        assert next_session_ms(ms("2026-12-22T07:31:00Z")) == ms("2026-12-22T13:00:00Z")
+        assert next_session_ms(ms("2026-12-22T12:59:59Z")) == ms("2026-12-22T13:00:00Z")
+
+    def test_exact_slot_time_yields_the_following_slot(self):
+        """Strictly-after semantics: firing at 13:00 must not re-fire 13:00."""
+        assert next_session_ms(ms("2026-12-22T13:00:00Z")) == ms("2026-12-22T19:00:00Z")
+
+    def test_wraps_past_midnight(self):
+        assert next_session_ms(ms("2026-12-22T19:00:00Z")) == ms("2026-12-23T00:30:00Z")
+        assert next_session_ms(ms("2026-12-22T23:59:59Z")) == ms("2026-12-23T00:30:00Z")
+        # month boundary too
+        assert next_session_ms(ms("2026-12-31T20:00:00Z")) == ms("2027-01-01T00:30:00Z")
+
+    def test_missed_slots_are_skipped_never_caught_up(self):
+        """Daemon down 07:00–13:45: the next session is 19:00, not a
+        catch-up burst of the missed 07:30/13:00 slots."""
+        assert next_session_ms(ms("2026-12-22T13:45:00Z")) == ms("2026-12-22T19:00:00Z")
+
+    def test_loop_fires_at_fixed_slots_not_since_boot(self, research_harness):
+        """Boot at 10:15 — the first scheduled session fires at 13:00 sharp,
+        not at 16:15 (boot+6h under the old rule)."""
+        from src.research.liquidatefun.m5.research import ResearchLoop
+        harness = research_harness
+        boot = ms("2026-12-22T10:15:00Z")
+        clock = {"t": boot}
+        fired_at = []
+
+        def now_ms():
+            return clock["t"]
+
+        def sleep_s(s):
+            clock["t"] += int(s * 1000)
+
+        loop = ResearchLoop(harness["store"], harness["ledger"],
+                            harness["tmp"] / "recorder.db", harness["tmp"] / "bot.db",
+                            marin=FakeMarin([]), now_ms=now_ms, sleep_s=sleep_s)
+
+        def spy_run_one(kind):
+            fired_at.append((clock["t"], kind))
+            return {"outcome": "error"}  # cheap — scheduling is what matters
+
+        loop.run_one = spy_run_one
+        loop.startup_done = lambda: True  # isolate the scheduled cadence
+        stop_after = ms("2026-12-22T19:05:00Z")
+        loop.run_forever(stop_flag=lambda: clock["t"] > stop_after)
+        assert (ms("2026-12-22T13:00:00Z"), "scheduled") in fired_at
+        assert (ms("2026-12-22T19:00:00Z"), "scheduled") in fired_at
+        # nothing fired before the first slot, nothing extra
+        assert all(t >= ms("2026-12-22T13:00:00Z") for t, _ in fired_at)
+        assert len(fired_at) == 2

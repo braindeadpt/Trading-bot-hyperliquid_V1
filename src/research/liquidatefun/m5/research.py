@@ -1,6 +1,8 @@
 """M5 research loop — Marin deepseek-v4.1-flash-1214 with tool-calling.
 
-Owner directive (2026-12-19): sessions every 6 h, max 30 steps each;
+Owner directives: sessions at fixed UTC hours 00:30 / 07:30 / 13:00 / 19:00
+(2026-12-22 — before that, every 6 h since boot per the 2026-12-19
+directive), max 60 steps each (owner decision 2026-12-22 — before that 30);
 first session = mandatory reading + first spec; Marin cost ceiling
 0.20 USD/day enforced IN CODE — once hit, research stops for the day and
 the trading loop simply continues with the active spec.
@@ -46,13 +48,34 @@ from .tools import DOC_PATHS, M5Tools, TOOL_NAMES
 
 logger = logging.getLogger(__name__)
 
-SESSION_INTERVAL_H = 6
+# Research sessions fire at fixed UTC clock times (owner directive 2026-12-22)
+# — four slots a day, independent of when the daemon booted or restarted.
+# Slots missed while the daemon is down or a session is still running are
+# skipped, never caught up: the schedule is strictly the next future slot.
+SESSION_SLOTS_UTC = ((0, 30), (7, 30), (13, 0), (19, 0))
 # Owner decision 2026-12-22: 30 -> 60 steps. The 2026-12-21 error sessions
 # showed productive work still in flight when the step ceiling cut the
 # session (the cost cap is the real budget — a session that wastes steps
 # burns money and hits the 0.20 USD/day wall long before steps matter).
 MAX_STEPS_PER_SESSION = 60
 DAILY_COST_CAP_USD = 0.20  # unchanged — the real budget (owner decision 2026-12-22)
+
+
+def next_session_ms(now_ms: int) -> int:
+    """The next fixed UTC research slot STRICTLY after now_ms.
+
+    Pure function — the loop, the tests and any dashboard countdown all read
+    the same clock arithmetic.
+    """
+    dt = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc)
+    midnight_ms = int(
+        datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp() * 1000)
+    for day in (0, 1):
+        for hh, mm in SESSION_SLOTS_UTC:
+            slot = midnight_ms + day * 24 * 3_600_000 + hh * 3_600_000 + mm * 60_000
+            if slot > now_ms:
+                return slot
+    raise AssertionError("unreachable — tomorrow's first slot always qualifies")
 MAX_TOKENS_PER_CALL = 16000  # Owner decision 2026-12-22: 8000 -> 16000.
 # The 2026-12-21 sessions died with neither content nor tool_calls — if
 # reasoning really is consuming the budget, doubling the ceiling is the
@@ -221,7 +244,7 @@ def system_prompt(startup: bool, feature_names: tuple) -> str:
         " the next cycle; positions already open keep the SL/TP/hold they"
         " were opened with. NAV is continuous — changing the spec NEVER"
         " resets anything.\n"
-        "- You are the research loop. You run in sessions of at most 30"
+        "- You are the research loop. You run in sessions of at most 60"
         " steps. Between sessions the trading loop trades whatever spec is"
         " active. If you propose nothing, nothing changes.\n"
         "\n"
@@ -251,6 +274,13 @@ def system_prompt(startup: bool, feature_names: tuple) -> str:
         "\n"
         f"CLOSED FEATURE REGISTRY (the only features a spec may use):\n"
         f"{', '.join(feature_names)}\n"
+        "Time-feature legend: utc_hour is 0-23 UTC; utc_weekday is 0-6"
+        " (Monday=0); session is ordinal in clock order — 0 none (21-24h),"
+        " 1 asia only (00-07h), 2 asia+europe (07-08h), 3 europe only"
+        " (08-13:30h), 4 europe+us (13:30-16h), 5 us only (16-21h) — so"
+        " europe-active is 2<=session<=4 and us-active is session>=4;"
+        " min_to_funding_reset is minutes to the next funding boundary at"
+        " 00/08/16 UTC (480 right after one).\n"
         "\n"
         "HARD RULES:\n"
         "- You cannot write or execute code. A spec is declarative JSON"
@@ -543,7 +573,6 @@ class ResearchLoop:
         bot_db: Path,
         marin: Optional[MarinClient] = None,
         lf_client: Optional[LiquidateFunClient] = None,
-        interval_h: float = SESSION_INTERVAL_H,
         now_ms: Callable[[], int] = lambda: int(time.time() * 1000),
         sleep_s: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -553,7 +582,6 @@ class ResearchLoop:
         self.bot_db = Path(bot_db)
         self.marin = marin
         self.lf = lf_client
-        self.interval_h = float(interval_h)
         self._now_ms = now_ms
         self._sleep = sleep_s
 
@@ -653,7 +681,8 @@ class ResearchLoop:
         return need <= done
 
     def run_forever(self, stop_flag: Optional[Callable[[], bool]] = None) -> None:
-        logger.info("M5 research loop starting — interval %sh", self.interval_h)
+        logger.info("M5 research loop starting — fixed UTC slots %s",
+                    ["%02d:%02d" % s for s in SESSION_SLOTS_UTC])
         missing_docs = [name for name, path in DOC_PATHS.items() if not path.exists()]
         if missing_docs:
             logger.error("M5 mandatory-reading docs MISSING from this image: %s —"
@@ -661,11 +690,13 @@ class ResearchLoop:
                          sorted(missing_docs))
         if not self.startup_done():
             self.run_one("startup")
-        next_ms = self._now_ms() + int(self.interval_h * 3_600_000)
+        next_ms = next_session_ms(self._now_ms())
         while not (stop_flag and stop_flag()):
             now = self._now_ms()
             if now >= next_ms:
                 self.run_one("scheduled")
-                next_ms = self._now_ms() + int(self.interval_h * 3_600_000)
+                # strictly-after-now: slots missed during a long session are
+                # skipped, never caught up
+                next_ms = next_session_ms(self._now_ms())
             else:
                 self._sleep(min(60.0, max(1.0, (next_ms - now) / 1000.0)))
