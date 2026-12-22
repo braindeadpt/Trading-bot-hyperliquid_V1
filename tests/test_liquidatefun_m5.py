@@ -1056,11 +1056,12 @@ class TestResearchLoop:
     def test_max_steps(self, research_harness):
         marin = FakeMarin([])  # empty script -> always the fallback "end" content
         # fallback is a final message, so instead script exactly 30 tool calls
+        from src.research.liquidatefun.m5.research import MAX_STEPS_PER_SESSION
         marin.responses = [_marin_response(content="", tool_calls=_tool_call(
-            "read_spec", {}, f"c{i}")) for i in range(40)]
+            "read_spec", {}, f"c{i}")) for i in range(MAX_STEPS_PER_SESSION + 10)]
         session = research_harness["make_session"](marin, kind="scheduled")
         result = session.run()
-        assert result["steps"] == 30
+        assert result["steps"] == MAX_STEPS_PER_SESSION
         assert result["outcome"] in ("max_steps", "no_change")
 
     def test_scheduled_session_no_reading_gate(self, research_harness):

@@ -47,8 +47,12 @@ from .tools import DOC_PATHS, M5Tools, TOOL_NAMES
 logger = logging.getLogger(__name__)
 
 SESSION_INTERVAL_H = 6
-MAX_STEPS_PER_SESSION = 30
-DAILY_COST_CAP_USD = 0.20
+# Owner decision 2026-12-22: 30 -> 60 steps. The 2026-12-21 error sessions
+# showed productive work still in flight when the step ceiling cut the
+# session (the cost cap is the real budget — a session that wastes steps
+# burns money and hits the 0.20 USD/day wall long before steps matter).
+MAX_STEPS_PER_SESSION = 60
+DAILY_COST_CAP_USD = 0.20  # unchanged — the real budget (owner decision 2026-12-22)
 MAX_TOKENS_PER_CALL = 8000
 TOOL_RESULT_CHARS = 12_000  # per-result cap inside the conversation
 #: Owner directive 2026-12-19 (data diet) — what lf_m5_steps may PERSIST is
