@@ -563,7 +563,9 @@ class ResearchSession:
 
 
 class ResearchLoop:
-    """The 6-hour scheduler. Startup session first, then every 6 h."""
+    """The fixed-slot scheduler. Startup session first, then at the fixed
+    UTC times of SESSION_SLOTS_UTC (00:30 / 07:30 / 13:00 / 19:00 —
+    owner directive 2026-12-22), independent of when the daemon booted."""
 
     def __init__(
         self,
