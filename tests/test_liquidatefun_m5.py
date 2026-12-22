@@ -1420,7 +1420,7 @@ class TestEmptyResponseRetry:
         err = [st for st in steps if st["kind"] == "error"]
         assert len(err) == 1
         detail = json.loads(err[0]["detail_json"])
-        assert detail["attempt"] == 1 and detail["retry"] == "immediate"
+        assert detail["attempt"] == 1 and detail["retry"] == "immediate_reasoning_off"
         assert detail["finish_reason"] == "length"
         assert detail["reasoning_tokens"] == 7900
         assert detail["completion_tokens"] == 8000
@@ -1866,3 +1866,36 @@ def test_m5_loop_runs_once_per_slot_at_b45(harness):
     engine.run_forever(stop_flag=lambda: len(seen) >= 3, sleep_s=sleep_s)
     first = ms("2026-12-18T11:05:45Z")
     assert seen == [first + i * 5 * MINUTE_MS for i in range(3)]
+
+
+def test_empty_response_retry_turns_reasoning_off_for_that_call_only(research_harness):
+    """2026-12-22 19:00: 64 000 tokens of reasoning, zero answer, twice. The
+    retry must differ from the failed call, and later steps must reason again."""
+    from src.research.liquidatefun.marin_client import MarinEmptyResponseError
+
+    class RunawayOnce(FakeMarin):
+        def chat_completion(self, messages, **kwargs):
+            if self.calls == 0:
+                self.calls += 1
+                self.requests.append({"messages": list(messages), "kwargs": kwargs})
+                raise MarinEmptyResponseError(
+                    "Marin assistant message has no string content",
+                    finish_reason="length",
+                    usage={"prompt_tokens": 30_680, "completion_tokens": 64_000})
+            return super().chat_completion(messages, **kwargs)
+
+    marin = RunawayOnce([
+        _marin_response(tool_calls=[{"id": "c1", "type": "function", "function": {
+            "name": "read_spec", "arguments": "{}"}}]),
+        _marin_response(content="done"),
+    ])
+    session = research_harness["make_session"](marin, kind="scheduled")
+    result = session.run()
+    assert result["outcome"] == "no_change" and marin.calls == 3
+    failed, retry, following = [r["kwargs"] for r in marin.requests]
+    assert "extra_body" not in failed and "extra_body" not in following
+    assert retry["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    details = [json.loads(s["detail_json"]) for s in
+               research_harness["store"].session_steps(session.uuid)
+               if s["kind"] == "message"]
+    assert [d["reasoning"] for d in details] == ["off", "on"]
