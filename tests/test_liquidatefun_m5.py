@@ -887,11 +887,14 @@ class TestStorageCapResearch:
         # 2 MB cap — the fixture dbs are negligible beside the blob sizes
         monkeypatch.setattr(ret, "CAP_BYTES", 2_000_000)
         harness = research_harness
-        blob = harness["tmp"] / "blob.bin"
-        # recorder_db lives at tmp/recorder.db → the measured dir is tmp
+        # production layout: recorder.db lives inside a liquidatefun/ dir —
+        # the measurement guard (2026-12-22) refuses anything else
+        lf_dir = harness["tmp"] / "liquidatefun"
+        lf_dir.mkdir(exist_ok=True)
+        blob = lf_dir / "blob.bin"
         blob.write_bytes(b"x" * 1_850_000)  # >90% of 2 MB even counting the dbs
         loop = ResearchLoop(harness["store"], harness["ledger"],
-                            harness["tmp"] / "recorder.db", harness["tmp"] / "bot.db",
+                            lf_dir / "recorder.db", harness["tmp"] / "bot.db",
                             marin=FakeMarin([_marin_response(content="never reached")]),
                             now_ms=harness["now_ms"], sleep_s=lambda s: None)
         out = loop.run_one("scheduled")
@@ -1053,11 +1056,12 @@ class TestResearchLoop:
     def test_max_steps(self, research_harness):
         marin = FakeMarin([])  # empty script -> always the fallback "end" content
         # fallback is a final message, so instead script exactly 30 tool calls
+        from src.research.liquidatefun.m5.research import MAX_STEPS_PER_SESSION
         marin.responses = [_marin_response(content="", tool_calls=_tool_call(
-            "read_spec", {}, f"c{i}")) for i in range(40)]
+            "read_spec", {}, f"c{i}")) for i in range(MAX_STEPS_PER_SESSION + 10)]
         session = research_harness["make_session"](marin, kind="scheduled")
         result = session.run()
-        assert result["steps"] == 30
+        assert result["steps"] == MAX_STEPS_PER_SESSION
         assert result["outcome"] in ("max_steps", "no_change")
 
     def test_scheduled_session_no_reading_gate(self, research_harness):
@@ -1351,3 +1355,141 @@ class TestStartupDoneDerivation:
         self._seed_session(store, "good", reading_ok=True)
         assert self._make(store).startup_done() is True
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# empty-response telemetry + single immediate retry — owner directive
+# 2026-12-22 (M5 only): the 2026-12-21 sessions died with neither content
+# nor tool_calls and we could not say why. Now the evidence is persisted.
+# ---------------------------------------------------------------------------
+
+def _empty_marin_error(finish_reason="length", reasoning_tokens=None,
+                       completion_tokens=None, malformed=False):
+    from src.research.liquidatefun.marin_client import MarinEmptyResponseError
+    usage = {"prompt_tokens": 12345, "completion_tokens": completion_tokens}
+    if reasoning_tokens is not None:
+        usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    return MarinEmptyResponseError(
+        "Marin assistant message has no string content",
+        finish_reason=finish_reason, usage=usage,
+        tool_calls_present=malformed, tool_calls_malformed=malformed,
+        n_tool_calls=0)
+
+
+class RaisingMarin:
+    """Marin stub that raises scripted exceptions, then falls back to a
+    scripted FakeMarin-style end response."""
+
+    def __init__(self, errors):
+        self.errors = list(errors)
+        self.calls = 0
+
+    def chat_completion(self, messages, **kwargs):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        from src.research.liquidatefun.marin_client import MarinResponse
+        return MarinResponse(model="m", content="end", finish_reason="stop",
+                             usage={"prompt_tokens": 10, "completion_tokens": 5},
+                             tool_calls=[], raw={})
+
+
+class TestEmptyResponseRetry:
+    def test_first_empty_retried_session_continues(self, research_harness):
+        """One empty response -> diagnostic step persisted, ONE immediate
+        retry, session continues normally when the retry succeeds."""
+        marin = RaisingMarin([_empty_marin_error(finish_reason="length",
+                                                 reasoning_tokens=7900,
+                                                 completion_tokens=8000)])
+        session = research_harness["make_session"](marin, kind="scheduled")
+        result = session.run()
+        assert marin.calls == 2  # exactly one retry, never more
+        assert result["outcome"] in ("no_change", "spec_proposed")
+        steps = research_harness["store"].session_steps(session.uuid)
+        err = [st for st in steps if st["kind"] == "error"]
+        assert len(err) == 1
+        detail = json.loads(err[0]["detail_json"])
+        assert detail["attempt"] == 1 and detail["retry"] == "immediate"
+        assert detail["finish_reason"] == "length"
+        assert detail["reasoning_tokens"] == 7900
+        assert detail["completion_tokens"] == 8000
+        assert detail["tool_calls_malformed"] is False
+        # no secrets in the persisted evidence
+        assert "sk-" not in err[0]["detail_json"] and "Bearer" not in err[0]["detail_json"]
+
+    def test_second_empty_ends_session_with_cause(self, research_harness):
+        """Retry also empty -> session ends exactly as before (outcome
+        error), both attempts' evidence persisted."""
+        marin = RaisingMarin([_empty_marin_error(), _empty_marin_error(malformed=True)])
+        session = research_harness["make_session"](marin, kind="scheduled")
+        result = session.run()
+        assert marin.calls == 2
+        assert result["outcome"] == "error"
+        assert result["cause"] == "marin_MarinEmptyResponseError"
+        steps = research_harness["store"].session_steps(session.uuid)
+        errs = [st for st in steps if st["kind"] == "error"]
+        assert len(errs) == 2
+        second = json.loads(errs[-1]["detail_json"])
+        assert second["attempt"] == 2 and second["retry"] == "exhausted"
+        assert second["tool_calls_malformed"] is True
+
+    def test_non_empty_marin_error_not_retried(self, research_harness):
+        """Only the empty-response class gets the retry — other Marin
+        failures end the session on the first strike, as before."""
+        from src.research.liquidatefun.marin_client import MarinUnavailable
+        marin = RaisingMarin([MarinUnavailable("boom")])
+        session = research_harness["make_session"](marin, kind="scheduled")
+        result = session.run()
+        assert marin.calls == 1
+        assert result["outcome"] == "error"
+        assert result["cause"] == "marin_MarinUnavailable"
+
+
+class TestEmptyResponseClientValidation:
+    """The client itself must surface the diagnostics — no secrets, just
+    response metadata."""
+
+    def _client(self, payload):
+        from src.research.liquidatefun.marin_client import MarinClient
+        body = json.dumps(payload).encode()
+        c = MarinClient.__new__(MarinClient)
+        return c._validate(200, body)
+
+    def test_empty_content_raises_rich_error(self):
+        from src.research.liquidatefun.marin_client import MarinEmptyResponseError
+        payload = {"choices": [{"finish_reason": "length", "message": {"content": None}}],
+                   "usage": {"prompt_tokens": 100, "completion_tokens": 8000,
+                             "completion_tokens_details": {"reasoning_tokens": 7950}}}
+        with pytest.raises(MarinEmptyResponseError) as ei:
+            self._client(payload)
+        assert ei.value.finish_reason == "length"
+        assert ei.value.reasoning_tokens == 7950
+        assert (ei.value.usage or {}).get("completion_tokens") == 8000
+
+    def test_malformed_tool_calls_detected(self):
+        from src.research.liquidatefun.marin_client import MarinEmptyResponseError
+        payload = {"choices": [{"finish_reason": "stop",
+                                "message": {"content": None, "tool_calls": [{"no_function": 1}]}}],
+                   "usage": {}}
+        with pytest.raises(MarinEmptyResponseError) as ei:
+            self._client(payload)
+        assert ei.value.tool_calls_present is True
+        assert ei.value.tool_calls_malformed is True
+
+    def test_valid_tool_calling_turn_still_passes(self):
+        payload = {"choices": [{"finish_reason": "tool_calls",
+                                "message": {"content": None,
+                                            "tool_calls": [{"id": "c1", "type": "function",
+                                                            "function": {"name": "x", "arguments": "{}"}}]}}],
+                   "usage": {}, "model": "m"}
+        resp = self._client(payload)
+        assert resp.content == "" and len(resp.tool_calls) == 1
+
+
+def test_max_tokens_per_call_is_16000():
+    """Owner decision 2026-12-22: doubled from 8000 — the reasoning budget
+    hypothesis fix. The 0.20 USD/day cap is the real budget and is unchanged."""
+    from src.research.liquidatefun.m5.research import (
+        DAILY_COST_CAP_USD, MAX_TOKENS_PER_CALL)
+    assert MAX_TOKENS_PER_CALL == 16000
+    assert DAILY_COST_CAP_USD == 0.20

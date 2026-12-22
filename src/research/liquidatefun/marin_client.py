@@ -75,6 +75,35 @@ class MarinResponseError(MarinError):
     """200 with invalid JSON or without the contracted chat-completions shape."""
 
 
+class MarinEmptyResponseError(MarinResponseError):
+    """200 with a well-formed envelope but an assistant message carrying
+    neither string content nor usable tool_calls — the 2026-12-21 failure
+    mode. Carries response metadata (never secrets) so the research loop
+    can persist WHAT the model actually returned before deciding to retry:
+    finish_reason, token usage incl. reasoning tokens when the provider
+    reports them, and whether tool_calls arrived malformed."""
+
+    def __init__(self, message: str, *, finish_reason: Optional[str] = None,
+                 usage: Optional[Dict[str, Any]] = None,
+                 tool_calls_present: bool = False,
+                 tool_calls_malformed: bool = False,
+                 n_tool_calls: int = 0) -> None:
+        super().__init__(message)
+        self.finish_reason = finish_reason
+        self.usage = usage or {}
+        self.tool_calls_present = tool_calls_present
+        self.tool_calls_malformed = tool_calls_malformed
+        self.n_tool_calls = n_tool_calls
+
+    @property
+    def reasoning_tokens(self) -> Optional[int]:
+        details = self.usage.get("completion_tokens_details")
+        if isinstance(details, dict):
+            val = details.get("reasoning_tokens")
+            return int(val) if val is not None else None
+        return None
+
+
 def _urllib_post_transport(url: str, headers: Dict[str, str], body: bytes,
                            timeout: float) -> Tuple[int, Dict[str, str], bytes]:
     """Default POST transport over urllib."""
@@ -241,17 +270,22 @@ class MarinClient:
                 "Marin payload lacks choices[] — not a chat-completions shape")
         message = choices[0].get("message") or {}
         content = message.get("content")
-        tool_calls = message.get("tool_calls")
-        if not isinstance(tool_calls, list):
-            tool_calls = []
+        raw_tool_calls = message.get("tool_calls")
+        tool_calls = raw_tool_calls if isinstance(raw_tool_calls, list) else []
+        malformed = raw_tool_calls is not None and (
+            not isinstance(raw_tool_calls, list)
+            or any(not isinstance(tc, dict) or "function" not in tc for tc in raw_tool_calls))
         if not isinstance(content, str):
-            if tool_calls:
+            if tool_calls and not malformed:
                 content = ""  # tool-calling turn: the answer IS the calls
             else:
-                raise MarinResponseError(
-                    "Marin assistant message has no string content (possible "
-                    "reasoning-exhaustion — the prereg warns a low max_tokens "
-                    "can be consumed entirely by thinking)")
+                raise MarinEmptyResponseError(
+                    "Marin assistant message has no string content",
+                    finish_reason=choices[0].get("finish_reason"),
+                    usage=payload.get("usage") or {},
+                    tool_calls_present=raw_tool_calls is not None,
+                    tool_calls_malformed=bool(malformed),
+                    n_tool_calls=len(tool_calls))
         reasoning = message.get("reasoning_content") or message.get("reasoning")
         return MarinResponse(
             model=str(payload.get("model") or ""),

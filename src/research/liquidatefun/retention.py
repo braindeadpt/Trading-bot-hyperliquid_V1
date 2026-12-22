@@ -56,26 +56,90 @@ CREATE INDEX IF NOT EXISTS idx_storage_measurements_ts
 # size accounting
 # ---------------------------------------------------------------------------
 
-def dir_size_bytes(path: Path) -> int:
-    """Recursive byte total of the Liquidate.Fun data directory. Missing
-    files are zero — a partially populated tree is a truthful small size."""
-    root = Path(path)
+class StoragePathError(RuntimeError):
+    """The measurement root does not resolve to a ``liquidatefun`` directory.
+    Raised loudly instead of measuring the wrong tree — incident 2026-12-22
+    showed how much damage a mis-scoped measurement does in both directions."""
+
+
+#: Subdirectories the experiment itself writes inside data/liquidatefun.
+#: Everything else at depth >= 1 is FOREIGN material (owner/ops copies such
+#: as the snap3/ pre-emenda database backup) — visible in reports, but it
+#: does not count toward the experiment's data-diet cap. The cap measures
+#: the diet the experiment controls; host disk protection is disk_guard's
+#: job, not this module's. If future code writes a new subdirectory, it must
+#: be added here deliberately — the frozen-experiment way.
+LF_OWNED_SUBDIRS = frozenset({"m5", "probe", "calibration"})
+
+
+def resolve_lf_dir(lf_dir: Path) -> Path:
+    """Strict resolution of the measurement root. The cap only makes sense
+    on the liquidatefun data directory — a mount shift or refactor that
+    leaves this pointing at ``data/`` or ``research/`` must fail loudly,
+    never silently measure a foreign tree."""
+    resolved = Path(lf_dir).resolve()
+    if resolved.name != "liquidatefun":
+        raise StoragePathError(
+            f"measurement root resolves to {resolved} — not a 'liquidatefun' "
+            "directory; refusing to measure the wrong tree")
+    return resolved
+
+
+def lf_storage_bytes(lf_dir: Path) -> Dict[str, Any]:
+    """Split the tree into experiment-owned and foreign bytes.
+
+    Owned: every root-level file plus the LF_OWNED_SUBDIRS subtrees. Foreign:
+    anything else at depth >= 1 (a subdirectory the experiment never writes).
+    Root-level files are owned by construction — the experiment's outputs
+    (recorder/paper databases, calls-*.jsonl, thetas/experiment json) all
+    land at the root, and a foreign file dropped at the root is both rare
+    and small; misattributing it does not move the cap."""
+    root = resolve_lf_dir(lf_dir)
     if not root.exists():
-        return 0
-    total = 0
-    for p in root.rglob("*"):
+        return {"owned_bytes": 0, "foreign_bytes": 0, "foreign_items": []}
+    owned = 0
+    foreign = 0
+    foreign_items: List[str] = []
+    for child in sorted(root.iterdir()):
         try:
-            if p.is_file() and not p.is_symlink():
-                total += p.stat().st_size
+            if child.is_symlink():
+                continue  # never follow — same rule as the flat scan
+            if child.is_file():
+                owned += child.stat().st_size
+            elif child.is_dir():
+                subtotal = 0
+                for p in child.rglob("*"):
+                    try:
+                        if p.is_file() and not p.is_symlink():
+                            subtotal += p.stat().st_size
+                    except OSError:
+                        continue  # a file vanishing mid-scan is not a crash
+                if child.name in LF_OWNED_SUBDIRS:
+                    owned += subtotal
+                else:
+                    foreign += subtotal
+                    foreign_items.append(f"{child.name}/={round(subtotal / 1e6, 1)}MB")
         except OSError:
-            continue  # a file vanishing mid-scan is not a crash
-    return total
+            continue
+    return {"owned_bytes": owned, "foreign_bytes": foreign,
+            "foreign_items": foreign_items}
+
+
+def dir_size_bytes(path: Path) -> int:
+    """Experiment-owned byte total of the Liquidate.Fun data directory —
+    what the cap measures. Foreign material in the tree is reported by
+    ``lf_storage_bytes`` but never counted here. Missing files are zero —
+    a partially populated tree is a truthful small size."""
+    return lf_storage_bytes(path)["owned_bytes"]
 
 
 def storage_state(lf_dir: Path, now_ms: Optional[int] = None) -> Dict[str, Any]:
     """The cap verdict every consumer shares: 70% alert, 90% blocks M5
-    research. Trading and collection never read this — they never stop."""
-    total = dir_size_bytes(lf_dir)
+    research — measured on experiment-owned bytes. Trading and collection
+    never read this — they never stop. Foreign bytes surface in the report
+    so a heavy foreign object is never invisible."""
+    sizes = lf_storage_bytes(lf_dir)
+    total = sizes["owned_bytes"]
     pct = total / CAP_BYTES if CAP_BYTES else 0.0
     return {
         "total_bytes": total,
@@ -84,6 +148,9 @@ def storage_state(lf_dir: Path, now_ms: Optional[int] = None) -> Dict[str, Any]:
         "pct": round(100.0 * pct, 1),
         "alert": total >= int(CAP_BYTES * ALERT_FRACTION),
         "block_research": total >= int(CAP_BYTES * BLOCK_RESEARCH_FRACTION),
+        "foreign_bytes": sizes["foreign_bytes"],
+        "foreign_mb": round(sizes["foreign_bytes"] / 1e6, 2),
+        "foreign_items": sizes["foreign_items"],
     }
 
 
