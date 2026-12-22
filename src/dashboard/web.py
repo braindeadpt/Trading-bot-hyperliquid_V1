@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Callable, Deque
 
-from flask import Flask, jsonify, request, abort, render_template, has_request_context
+from flask import Flask, jsonify, request, abort, render_template
 from flask_socketio import SocketIO, emit
 
 from src.dashboard.auth import (
@@ -1286,26 +1286,6 @@ def _is_cb_tripped(risk_obj: Any) -> bool:
     )
 
 
-def _is_direct_local_request() -> bool:
-    """True only for direct loopback hits — never for proxied traffic.
-
-    The dashboard binds 127.0.0.1, so a direct loopback peer is the local
-    machine (trusted). Tunnel/proxy traffic also arrives from loopback but
-    always carries X-Forwarded-* headers injected upstream (ngrok), which a
-    remote client cannot suppress — so "loopback AND no X-Forwarded-*"
-    cleanly separates local from public.
-    """
-    if not has_request_context():
-        return False
-    peer = (request.remote_addr or "").strip()
-    if peer not in ("127.0.0.1", "::1", "localhost"):
-        return False
-    h = request.headers
-    return not (
-        h.get("X-Forwarded-For") or h.get("X-Forwarded-Host") or h.get("Forwarded")
-    )
-
-
 def _socket_connect_auth(auth, enabled: bool, token: Optional[str]) -> Optional[bool]:
     """Token gate for the Socket.IO ``connect`` event.
 
@@ -1314,8 +1294,6 @@ def _socket_connect_auth(auth, enabled: bool, token: Optional[str]) -> Optional[
     (flask-socketio's ``test_client`` cannot run against Flask 3.1).
     """
     if not enabled or not token:
-        return None
-    if _is_direct_local_request():
         return None
     provided = None
     if isinstance(auth, dict):
@@ -2097,6 +2075,22 @@ def create_app(config: Dict[str, Any]) -> tuple:
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
+        # Security headers — the dashboard is fully self-contained (no CDN,
+        # no external fonts), so a restrictive CSP is viable. Inline script/
+        # style allowances are structural: the templates embed their JS/CSS.
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "connect-src 'self' ws: wss:; "
+            "img-src 'self' data:; "
+            "frame-ancestors 'none'; "
+            "base-uri 'none'; "
+            "form-action 'self'"
+        )
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
     # CRIT-001: SECRET_KEY - generate random if not configured (no hardcoded fallback)
@@ -2229,11 +2223,11 @@ def create_app(config: Dict[str, Any]) -> tuple:
 
         @app.before_request
         def _require_auth():
-            if request.path in ("/", "/health", "/api/auth/check"):
+            # Page shells (/ and /ops render the auth gate themselves; every
+            # data route and the Socket.IO connect stays token-gated).
+            if request.path in ("/", "/ops", "/health", "/api/auth/check"):
                 return None
             if request.path.startswith(("/socket.io", "/static/")):
-                return None
-            if _is_direct_local_request():
                 return None
             token = _extract_token()
             if not validate_dashboard_token(token, _dashboard_token):
@@ -2260,7 +2254,6 @@ def create_app(config: Dict[str, Any]) -> tuple:
             auth_required=(
                 _auth_enabled
                 and bool(_dashboard_token)
-                and not _is_direct_local_request()
             ),
             symbols=symbols,
         )
@@ -2316,8 +2309,6 @@ def create_app(config: Dict[str, Any]) -> tuple:
     @app.route("/api/auth/check", methods=["GET", "POST"])
     def api_auth_check():
         if not _auth_enabled or not _dashboard_token:
-            return jsonify({"ok": True, "auth_required": False})
-        if _is_direct_local_request():
             return jsonify({"ok": True, "auth_required": False})
         token = _extract_token()
         if request.method == "POST" and request.is_json:
@@ -2687,7 +2678,6 @@ def create_app(config: Dict[str, Any]) -> tuple:
             auth_required=(
                 _auth_enabled
                 and bool(_dashboard_token)
-                and not _is_direct_local_request()
             ),
             symbols=sorted(_allowed_symbols()) or ["BTC", "ETH", "SOL"],
         )
