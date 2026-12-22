@@ -752,3 +752,25 @@ Motivo: o dono quer trades já. M3, M4 e M5 não dependem da calibração do
    - frescura por feed: snapshot ≤ 15 min, hl_orders ≤ 30 min, carry
      ≤ 10 min para M3 e ≤ 70 min no pacote M4 (Emenda 1), allMids ≤ 60 s.
 5. Sem outras alterações a regras, limiares ou critérios.
+
+## Emenda 4 — 2026-12-22 (θ de M1/M2; antes de qualquer trade de M1/M2)
+
+Calibração §7.3 corrida a 2026-12-22T02:10:16Z por
+`scripts/research/liquidatefun_calibrate.py` (só leitura do recorder,
+artefacto `data/liquidatefun/calibration/calibration_20261222T021016Z.{json,md}`
+no servidor). Dias utilizáveis: **2026-12-19, 20 e 21** (cobertura 100–102 %);
+18/12 e 22/12 parciais, excluídos. Regra cumprida: sem retornos, alvo
+~1,5 entradas/moeda/dia em [1, 2], empate → θ maior. Taxa simulada resultante
+**1,333 entradas/dia** em todos os pares.
+
+| Modelo | BTC | ETH | SOL |
+|---|---|---|---|
+| **θ1 (M1, S1)** | 0.02547391 | 0.01089570 | 0.00869288 |
+| **θ2 (M2, S2)** | 0.00046183 | 0.00053874 | 0.00064593 |
+
+Candidatos avaliados: M1 290 por moeda; M2 434–437 por moeda.
+
+Estes θ entram em `data/liquidatefun/thetas.json` (`{"theta1": {...},
+"theta2": {...}}`) no servidor; M1 e M2 começam a decidir com entradas a
+partir daí. A janela de M1/M2 começa na sua primeira trade válida e termina
+no `window_end` da Emenda 3. Os θ ficam fixos até ao fim da janela.
