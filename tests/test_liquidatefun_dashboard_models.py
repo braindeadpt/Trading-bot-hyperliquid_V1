@@ -460,8 +460,10 @@ def _mk_collection_db(path: Path, first_ts: int, last_ts: int) -> None:
 def test_collection_mb_per_day_is_measuring_until_one_hour_of_data(
         tmp_path, monkeypatch):
     first = NOW - 30 * 60_000
-    _mk_collection_db(tmp_path / "recorder.db", first, NOW)
-    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+    lf_dir = tmp_path / "liquidatefun"
+    lf_dir.mkdir()
+    _mk_collection_db(lf_dir / "recorder.db", first, NOW)
+    monkeypatch.setattr(pt, "_LF_DIR", lf_dir)
     p = pt.build_liquidatefun_payload(NOW + 5 * 60_000)
     assert p["est_mb_per_day"] is None
     assert p["est_mb_per_day_state"] == "a medir"
@@ -472,9 +474,11 @@ def test_collection_mb_per_day_is_measuring_until_one_hour_of_data(
 def test_collection_mb_per_day_uses_real_db_growth_after_one_hour(
         tmp_path, monkeypatch):
     first = NOW - 2 * HOUR_MS
-    db_path = tmp_path / "recorder.db"
+    lf_dir = tmp_path / "liquidatefun"
+    lf_dir.mkdir()
+    db_path = lf_dir / "recorder.db"
     _mk_collection_db(db_path, first, NOW)
-    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+    monkeypatch.setattr(pt, "_LF_DIR", lf_dir)
     p = pt.build_liquidatefun_payload(NOW + 5 * 60_000)
     size_mb = os.path.getsize(db_path) / 1e6
     elapsed_h = 2 + 5 / 60

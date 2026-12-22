@@ -153,7 +153,9 @@ class TestStorageCap:
         big.unlink()
 
     def test_missing_dir_is_zero_not_crash(self, tmp_path):
-        st = storage_state(tmp_path / "nothing", T0)
+        # a liquidatefun dir that does not exist yet (first boot) measures
+        # zero — but a path not NAMED liquidatefun is a wrong tree and raises
+        st = storage_state(tmp_path / "liquidatefun", T0)
         assert st["total_bytes"] == 0 and st["alert"] is False
 
 
@@ -257,3 +259,88 @@ class TestCollectionCardStorage:
         assert st["mb_per_day"] is None
         assert st["mb_per_day_state"] == "a medir"
         assert st["total_bytes"] > 0  # size is still truthful
+
+
+# ---------------------------------------------------------------------------
+# foreign bytes + measurement-root guard — incident 2026-12-22: a 9.5 GB
+# manual pre-emenda database snapshot (snap3/) inside data/liquidatefun
+# pushed the measured tree over 90% of cap and blocked M5 research even
+# though the experiment itself only owned ~48 MB.
+# ---------------------------------------------------------------------------
+
+def test_measurement_root_must_be_liquidatefun(tmp_path):
+    """If the path resolves to anything not named 'liquidatefun' — a mount
+    shift pointing at data/ or research/, a refactor passing the parent —
+    the measurement must fail loudly, never measure the wrong tree."""
+    from src.research.liquidatefun.retention import StoragePathError, resolve_lf_dir
+    wrong = tmp_path / "data"
+    wrong.mkdir()
+    with pytest.raises(StoragePathError):
+        resolve_lf_dir(wrong)
+    with pytest.raises(StoragePathError):
+        resolve_lf_dir(tmp_path)  # parent of the tree is not the tree
+    right = tmp_path / "liquidatefun"
+    right.mkdir()
+    assert resolve_lf_dir(right) == right.resolve()
+
+
+def test_measurement_root_guard_applies_inside_storage_state(tmp_path):
+    """storage_state raises rather than reporting numbers for a wrong tree."""
+    from src.research.liquidatefun.retention import StoragePathError
+    wrong = tmp_path / "research"
+    wrong.mkdir()
+    with pytest.raises(StoragePathError):
+        storage_state(wrong)
+
+
+def test_foreign_subdir_excluded_from_cap_but_reported(world):
+    """The incident itself: a heavy foreign snapshot dir inside the tree
+    must not move the cap — and must never be invisible either."""
+    lf = world["lf_dir"]
+    (lf / "recorder.db").write_bytes(b"x" * 1000)
+    snap = lf / "snap3"
+    snap.mkdir()
+    (snap / "hyperliquid.db").write_bytes(b"x" * (CAP_BYTES + 1))
+    state = storage_state(lf)
+    assert state["block_research"] is False       # foreign bytes do not block
+    assert state["alert"] is False
+    assert state["total_bytes"] < CAP_BYTES       # owned bytes only
+    assert state["foreign_bytes"] > CAP_BYTES     # …but the foreign mass shows
+    assert any(item.startswith("snap3/") for item in state["foreign_items"])
+
+
+def test_owned_subdirs_count_toward_cap(world):
+    """m5/ (and probe/ calibration/) are experiment-owned — they count."""
+    from src.research.liquidatefun.retention import lf_storage_bytes
+    lf = world["lf_dir"]
+    payload = b"x" * 5000
+    (lf / "m5" / "big.bin").write_bytes(payload)
+    sizes = lf_storage_bytes(lf)
+    assert sizes["owned_bytes"] >= 5000
+    assert sizes["foreign_bytes"] == 0
+
+
+def test_cap_still_blocks_on_owned_bytes(world):
+    """The guard must not weaken the diet: experiment-owned bytes past 90%
+    still block research exactly as the directive says."""
+    lf = world["lf_dir"]
+    (lf / "recorder.db").write_bytes(b"x" * int(CAP_BYTES * 0.95))
+    state = storage_state(lf)
+    assert state["block_research"] is True
+
+
+def test_storage_blocked_fail_closed_on_path_error(tmp_path):
+    """M5 research pauses (fail-closed) when the measurement root is broken —
+    never crashes the daemon, never silently investigates unmeasured."""
+    from src.research.liquidatefun.m5.store import M5Store
+    from src.research.liquidatefun.m5.research import ResearchLoop
+    store = M5Store(db_path=tmp_path / "liquidatefun" / "m5" / "m5.db")
+    # recorder_db whose parent is NOT named liquidatefun
+    wrong_recorder = tmp_path / "data" / "recorder.db"
+    loop = ResearchLoop.__new__(ResearchLoop)
+    loop.store = store
+    loop.recorder_db = wrong_recorder
+    state = loop.storage_blocked()
+    assert state["block_research"] is True
+    assert state["cause"] == "storage_path_error"
+    store.close()

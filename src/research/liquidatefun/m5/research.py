@@ -37,7 +37,7 @@ from typing import Any, Callable, Dict, List, Optional
 from ..agent import compute_cost_usd
 from ..client import LiquidateFunClient
 from ..marin_client import MarinClient, MarinError
-from ..retention import storage_state
+from ..retention import StoragePathError, storage_state
 from ..paper import PaperLedger
 from .features import FEATURE_NAMES
 from .spec import OPERATORS, SPEC_VERSION
@@ -524,8 +524,17 @@ class ResearchLoop:
     def storage_blocked(self) -> Dict[str, Any]:
         """Owner directive 2026-12-19: at 90% of the 500 MB data/liquidatefun
         cap the INVESTIGATION stops — trading and collection never do. The
-        check is in code at session launch, not in the prompt."""
-        return storage_state(self.recorder_db.parent)
+        check is in code at session launch, not in the prompt. Fail-closed:
+        if the measurement root does not resolve to the liquidatefun tree,
+        research pauses until a human looks — a broken measurement must
+        never silently allow OR silently measure the wrong tree."""
+        try:
+            return storage_state(self.recorder_db.parent)
+        except StoragePathError as exc:
+            logger.error("storage measurement path broken — research blocked: %s", exc)
+            return {"total_bytes": -1, "total_mb": -1, "cap_bytes": 0, "pct": -1,
+                    "alert": True, "block_research": True,
+                    "cause": "storage_path_error", "error": str(exc)}
 
     def run_one(self, kind: str) -> Dict[str, Any]:
         state = self.storage_blocked()

@@ -887,11 +887,14 @@ class TestStorageCapResearch:
         # 2 MB cap — the fixture dbs are negligible beside the blob sizes
         monkeypatch.setattr(ret, "CAP_BYTES", 2_000_000)
         harness = research_harness
-        blob = harness["tmp"] / "blob.bin"
-        # recorder_db lives at tmp/recorder.db → the measured dir is tmp
+        # production layout: recorder.db lives inside a liquidatefun/ dir —
+        # the measurement guard (2026-12-22) refuses anything else
+        lf_dir = harness["tmp"] / "liquidatefun"
+        lf_dir.mkdir(exist_ok=True)
+        blob = lf_dir / "blob.bin"
         blob.write_bytes(b"x" * 1_850_000)  # >90% of 2 MB even counting the dbs
         loop = ResearchLoop(harness["store"], harness["ledger"],
-                            harness["tmp"] / "recorder.db", harness["tmp"] / "bot.db",
+                            lf_dir / "recorder.db", harness["tmp"] / "bot.db",
                             marin=FakeMarin([_marin_response(content="never reached")]),
                             now_ms=harness["now_ms"], sleep_s=lambda s: None)
         out = loop.run_one("scheduled")

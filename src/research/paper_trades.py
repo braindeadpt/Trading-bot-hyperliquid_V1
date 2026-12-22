@@ -2409,8 +2409,16 @@ def _lf_storage(now_ms: int) -> Dict[str, Any]:
     against the 500 MB cap, measured 3-day MB/day, alert/block flags.
     Read-only: measurements are written by the recorder's retention job,
     never from the dashboard."""
-    from src.research.liquidatefun.retention import mb_per_day, storage_state
-    state = storage_state(_LF_DIR, now_ms)
+    from src.research.liquidatefun.retention import (
+        StoragePathError, mb_per_day, storage_state)
+    try:
+        state = storage_state(_LF_DIR, now_ms)
+    except StoragePathError as exc:
+        # a broken measurement root must not take the dashboard bundle down —
+        # surface it in the card instead (research itself fails closed in M5)
+        return {"total_bytes": -1, "total_mb": -1, "pct": -1, "alert": True,
+                "block_research": True, "mb_per_day": None,
+                "mb_per_day_state": "erro", "error": str(exc)}
     rate = None
     con = _ro(_LF_DIR / "recorder.db", timeout=2.0)
     if con is not None:
