@@ -36,6 +36,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -427,8 +428,22 @@ class _DailyBudget:
     def _save_locked(self, state: Dict[str, Any]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-        tmp.write_text(json.dumps(state, indent=1), encoding="utf-8")  # audit-ok: AUDIT-004 — in-project relative budget state file (data/liquidatefun/), atomic tmp+replace, required by frozen prereg §7.6
+        # write + fsync the file, atomic replace, then fsync the directory —
+        # without both fsyncs a power loss can still lose the rename even
+        # though tmp+replace is atomic at the VFS level.
+        with tmp.open("w", encoding="utf-8") as fh:  # audit-ok: AUDIT-004 — in-project relative budget state file (data/liquidatefun/), atomic tmp+replace+fsync, required by frozen prereg §7.6
+            fh.write(json.dumps(state, indent=1))
+            fh.flush()
+            os.fsync(fh.fileno())
         tmp.replace(self._path)
+        try:
+            dir_fd = os.open(str(self._path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass  # directory fsync unsupported on some platforms — file fsync stands
 
     def _append_journal_locked(self, day: str, consumer: str, endpoint: str) -> None:
         journal = self.journal_path(day)
@@ -520,7 +535,8 @@ class LiquidateFunClient:
             raise LiquidateFunKeyMissing(
                 f"{KEY_ENV_NAME} not found in vault or environment — "
                 f"refusing to call {path} without a key")
-        query = "&".join(f"{k}={v}" for k, v in params.items() if v not in (None, ""))
+        query = urllib.parse.urlencode({k: v for k, v in params.items()
+                                        if v not in (None, "")})
         url = f"{self._base_url}{path}?{query}" if query else f"{self._base_url}{path}"
         headers = {
             "Authorization": f"Bearer {self._key}",
