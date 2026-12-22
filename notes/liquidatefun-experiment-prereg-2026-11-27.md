@@ -820,3 +820,25 @@ Detalhe da implementação (M5 apenas):
 - **Tecto de custo diário 0,20 → 0,50 USD/dia** (decisão do dono
   2026-12-22): `DAILY_COST_CAP_USD`, system prompt, painel e comentários
   passam a ler/refletir o novo valor.
+
+## Nota datada — 2026-12-22 (terceira)
+
+M1, M2, M3 e M5 passam a decidir 45 s após cada fronteira de 5 min; a
+varredura de saída começa no primeiro minuto completo após a entrada
+
+- **Defeito corrigido.** M1–M3 e M5 avaliavam com o instante arredondado à
+  fronteira de 5 min, mas o recorder só grava o mid `allMids` segundos depois
+  dela. O único mid visível tinha ~5 min e a regra congelada dos 60 s recusava
+  todas as entradas (`mid_stale`). Nenhum destes quatro modelos tem trades
+  anteriores a esta nota. M4 já decidia a +45 s e não foi afectado.
+- **Correcção.** O instante de decisão, de frescura, de entrada e de fecho é o
+  instante real, 45 s após a fronteira, como no M4. A cadência de cada modelo
+  mantém-se. A frescura do mid mantém-se em ≤ 60 s e nenhuma linha gravada
+  depois do instante de decisão é usada. Sinais, θ, SL/TP, hold, custos e
+  critério de veredicto não mudam.
+- **Varredura de saída (M1–M5 e réplicas B1/B2).** Uma entrada a meio de um
+  minuto deixa de varrer a vela desse minuto, cujos máximo e mínimo incluem
+  preços anteriores à entrada. Aplica-se daqui para a frente; as trades já
+  fechadas do M4 não são recalculadas. As réplicas das trades antigas do M4
+  usam a regra nova.
+- Os sinais recusados antes desta nota não geram trades retroactivas.

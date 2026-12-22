@@ -680,11 +680,11 @@ def test_m4_real_decision_instant_uses_rows_collected_after_slot_boundary(tmp_pa
         thetas_path=tmp_path / "thetas.json",
         start_path=tmp_path / "experiment_start.json",
         models=("M4",), now_ms=lambda: eval_now, sleep_s=lambda s: None)
-    daemon.run_cycle(eval_now, floor_to_cycle=False,
+    daemon.run_cycle(eval_now,
                      agent_cycle_ts_ms=out["cycle_ts_ms"],
                      m4_entries_enabled=False)
     assert ledger.get_open_position("M4", "BTC") is None  # existing rows never re-enter
-    daemon.run_cycle(eval_now, floor_to_cycle=False,
+    daemon.run_cycle(eval_now,
                      agent_cycle_ts_ms=out["cycle_ts_ms"],
                      m4_entries_enabled=True)
     pos = ledger.get_open_position("M4", "BTC")

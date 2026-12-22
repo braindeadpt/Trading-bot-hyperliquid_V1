@@ -1052,3 +1052,89 @@ def test_open_position_reopens_after_close_across_connections(tmp_path):
     led.close_position(pos, 2_000_000, 40100.0, "tp", 0.0, [], 0)
     assert led.get_open_position("M1", "BTC") is None
     assert led.open_position("M1", "BTC", "long", 3_000_000, 40000.0) is not None
+
+
+# ---------------------------------------------------------------------------
+# Evaluation instant — B+45 s, the real recorder timing (2026-12-22)
+# ---------------------------------------------------------------------------
+
+class TestEvaluationInstant:
+    """The recorder writes the allMids row seconds AFTER each 5-min boundary B.
+    Evaluating at t=B could therefore only ever see the previous period's mid
+    (~5 min old), so every M1/M2/M3 entry died as mid_stale."""
+
+    LAGS_MS = (1_000, 19_000, 40_000)  # 19 s = observed in production
+
+    def _seed(self, world, boundary, lag):
+        write_thetas(world.tmp)
+        write_start(world.tmp)
+        as_of = datetime.fromtimestamp(
+            (boundary - 10_000) / 1000, tz=timezone.utc).isoformat()
+        insert_health(world.rec, boundary - 60_000)
+        insert_hl_orders(world.rec, "BTC", boundary - 5_000, as_of, buy=25e6, sell=5e6)
+        insert_snapshot(world.rec, "BTC", boundary - 5_000, as_of,
+                        long_liq=1e9, short_liq=0.0)
+        insert_carry(world.rec, "BTC", boundary - 5_000, as_of,
+                     hl_rate_8h=0.05, med_others=0.004)
+        # exactly what production has: last period's mid and this period's
+        insert_mid(world.rec, "BTC", boundary - 5 * MINUTE_MS + lag, 39000.0)
+        insert_mid(world.rec, "BTC", boundary + lag, 40000.0)
+
+    @pytest.mark.parametrize("lag", LAGS_MS)
+    def test_m1_m2_m3_enter_with_real_recorder_timing(self, world, lag):
+        boundary = ms("2026-12-18T11:05:00Z")  # the M3 slot too
+        self._seed(world, boundary, lag)
+        world.now["t"] = boundary + 45_000
+        world.daemon.run_cycle()
+        for model in ("M1", "M2", "M3"):
+            pos = world.ledger.get_open_position(model, "BTC")
+            assert pos is not None, model
+            assert pos["entry_mid"] == 40000.0
+            assert pos["entry_ts_ms"] == boundary + 45_000
+
+    def test_mid_recorded_after_the_instant_is_never_used(self, world):
+        boundary = ms("2026-12-18T11:05:00Z")
+        self._seed(world, boundary, 50_000)
+        world.now["t"] = boundary + 45_000
+        world.daemon.run_cycle()
+        assert world.ledger.open_positions() == []
+
+    def test_closeout_completes_with_real_recorder_timing(self, world):
+        boundary = ms("2026-12-18T11:05:00Z")
+        self._seed(world, boundary, 19_000)
+        world.ledger.open_position("M1", "BTC", "long", boundary - 60_000, 40000.0)
+        world.ledger.set_state("M1", "closing", "kill_dd")
+        world.now["t"] = boundary + 45_000
+        world.daemon.run_cycle()
+        assert world.ledger.open_positions("M1") == []
+
+    def test_loop_evaluates_each_slot_once_at_b45(self, world):
+        from src.research.liquidatefun.daemon import CYCLE_MS
+        start = ms("2026-12-18T11:00:50Z")
+        world.now["t"] = start
+        seen = []
+
+        def sleep_s(seconds):
+            # wake 5 ms early, like a coarse OS timer can
+            world.now["t"] += max(1, int(seconds * 1000) - 5)
+
+        world.daemon._sleep = sleep_s
+        world.daemon.run_cycle = lambda: seen.append(world.now["t"])
+        world.daemon.run_forever(stop_flag=lambda: len(seen) >= 4)
+        slots = [round((t - 45_000) / CYCLE_MS) for t in seen]
+        assert slots == [slots[0] + i for i in range(4)]  # none skipped/repeated
+        assert all(abs(t - (s * CYCLE_MS + 45_000)) <= 5 for t, s in zip(seen, slots))
+        assert seen[0] > start
+
+    def test_entry_minute_is_not_scanned_before_the_entry(self):
+        """Entry at :45 — that minute's low predates the entry and must not
+        stop the position out; the next full minute does count."""
+        pos = {"entry_ts_ms": T0 + 45_000, "side": "long",
+               "sl_price": 39600.0, "tp_price": 40600.0}
+        pre = (T0, 40100.0, 39000.0, 40000.0)
+        ev, missing, _ = scan_exit(pos, [pre], T0 + 5 * MINUTE_MS)
+        assert ev is None and missing == 0
+        ev, missing, _ = scan_exit(
+            pos, [pre, (T0 + MINUTE_MS, 40100.0, 39000.0, 39500.0)], T0 + 5 * MINUTE_MS)
+        assert ev is not None and ev.reason == "sl"
+        assert ev.ts_ms == T0 + MINUTE_MS and missing == 0

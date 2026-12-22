@@ -1832,3 +1832,37 @@ class TestFixedResearchSchedule:
         # nothing fired before the first slot, nothing extra
         assert all(t >= ms("2026-12-22T13:00:00Z") for t, _ in fired_at)
         assert len(fired_at) == 2
+
+
+@pytest.mark.parametrize("lag", [1_000, 19_000, 40_000])
+def test_m5_enters_with_real_recorder_timing(harness, lag):
+    """The allMids row lands seconds after the boundary; evaluating at B+45 s
+    on an hourly cadence must still enter (2026-12-22: 100% mid_stale)."""
+    boundary = ms("2026-12-18T11:00:00Z")
+    (harness["tmp"] / "experiment_start.json").write_text(json.dumps({
+        "start_date": "2026-12-18", "amendment_commit": "abc",
+        "window_end": "2027-02-07T00:00:00Z"}), encoding="utf-8")
+    insert_candles(harness["bot"], "BTC", boundary - 120 * MINUTE_MS, 120)
+    insert_mid(harness["rec"], "BTC", boundary - 5 * MINUTE_MS + lag, 99.0)
+    insert_mid(harness["rec"], "BTC", boundary + lag, 100.0)
+    stage_valid_spec(harness["store"], make_spec(cadence=60), boundary - MINUTE_MS)
+    harness["clock"]["t"] = boundary + 45_000
+    summary = harness["engine"].run_cycle()
+    assert summary["evaluated"] is True
+    pos = harness["ledger"].get_open_position("M5", "BTC")
+    assert pos is not None and pos["entry_mid"] == 100.0
+    assert pos["entry_ts_ms"] == boundary + 45_000
+
+
+def test_m5_loop_runs_once_per_slot_at_b45(harness):
+    engine, clock = harness["engine"], harness["clock"]
+    clock["t"] = ms("2026-12-18T11:00:50Z")
+    seen = []
+    engine.run_cycle = lambda: seen.append(clock["t"])
+
+    def sleep_s(seconds):
+        clock["t"] += int(seconds * 1000)
+
+    engine.run_forever(stop_flag=lambda: len(seen) >= 3, sleep_s=sleep_s)
+    first = ms("2026-12-18T11:05:45Z")
+    assert seen == [first + i * 5 * MINUTE_MS for i in range(3)]
