@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from ..daemon import CYCLE_MS, MINUTE_MS, PaperDaemon
+from ..daemon import CYCLE_MS, MINUTE_MS, PaperDaemon, next_eval_ms
 from ..models import COINS, EXPERIMENT_START_PATH, entries_open, experiment_started, experiment_window_end_ms
 from ..paper import MATURITY_MS, PaperLedger
 from .features import FEATURE_NAMES, SqlFeatureSource, compute_features
@@ -277,7 +277,8 @@ class M5TradingEngine:
         """One 5-min cycle: activate → exits → nav → kills → entries.
         Same ordering as the M1–M4 daemon, same terminal states."""
         now = t_ms if t_ms is not None else self._now_ms()
-        t = (int(now) // CYCLE_MS) * CYCLE_MS
+        t = int(now)  # real instant — see daemon.EVAL_OFFSET_MS
+        slot = (t // CYCLE_MS) * CYCLE_MS  # cadence grid only
         summary: Dict[str, Any] = {"ts_ms": t, "model": MODEL}
         led = self.ledger
         dry = not experiment_started(self.start_path)
@@ -379,7 +380,7 @@ class M5TradingEngine:
                 summary["cause"] = "no_spec"
             else:
                 cadence_ms = int(spec["cadence_minutes"]) * MINUTE_MS
-                if t % cadence_ms == 0:
+                if slot % cadence_ms == 0:
                     for coin in spec["coins"]:
                         self._evaluate_entry(spec, sha, coin, t, dry,
                                              entries_allowed=open_for_entries)
@@ -394,12 +395,15 @@ class M5TradingEngine:
     def run_forever(self, stop_flag: Optional[Callable[[], bool]] = None,
                     sleep_s: Callable[[float], None] = time.sleep) -> None:
         logger.info("M5 trading loop starting — ledger=%s", self.ledger.db_path)
+        target = 0
         while not (stop_flag and stop_flag()):
+            # same schedule as the M1–M3 daemon: wait first, one run per slot
+            now = self._now_ms()
+            target = next_eval_ms(max(now, target))
+            sleep_s(max(0.0, (target - now) / 1000.0))
+            if stop_flag and stop_flag():
+                break
             try:
                 self.run_cycle()
             except Exception as exc:  # noqa: BLE001 — a crashed cycle never kills the loop
                 logger.error("M5 run_cycle crashed: %s: %s", type(exc).__name__, exc)
-            now = self._now_ms()
-            cycle_boundary = (now // CYCLE_MS + 1) * CYCLE_MS
-            wait = max(1.0, (cycle_boundary - now) / 1000.0 + 8.0)
-            sleep_s(wait)

@@ -14,7 +14,7 @@ Contract (notes/liquidatefun-experiment-prereg-2026-11-27.md §7.7):
 - 401/403 non-retry; 429/5xx and network failures retried with backoff,
   ``Retry-After`` respected.
 
-The client is transport-only: cost caps (0.20 USD/day for M5, the 5 USD
+The client is transport-only: cost caps (the M5 daily cap, the 5 USD
 balance alert) and the input-package freeze belong to the M4/M5 phases,
 not to Phase 1. Stdlib-only at import time, same as ``client.py``.
 """

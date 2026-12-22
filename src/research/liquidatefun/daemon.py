@@ -61,6 +61,7 @@ from .paper import (
     MIN_N_INDEP_CONCLUSIVE,
     PaperLedger,
     exit_fill_price,
+    first_scan_minute,
     funding_boundaries,
     scan_exit,
 )
@@ -69,6 +70,17 @@ from .signals import s1_order_imbalance, s2_liquidation_imbalance
 logger = logging.getLogger(__name__)
 
 CYCLE_MS = 5 * MINUTE_MS
+# Evaluation instant inside each 5-min slot B. The recorder polls every 30 s
+# and writes the allMids row seconds AFTER B (B+19 s observed in production),
+# so an evaluation at t=B can only see the previous period's mid (~5 min old)
+# and the frozen 60 s rule rejects every entry. Same slack as the M4 runner.
+EVAL_OFFSET_MS = 45_000
+
+
+def next_eval_ms(after_ms: int) -> int:
+    """First evaluation instant (slot + EVAL_OFFSET_MS) strictly after *after_ms*."""
+    slot = (int(after_ms) - EVAL_OFFSET_MS) // CYCLE_MS + 1
+    return slot * CYCLE_MS + EVAL_OFFSET_MS
 AGENT_DECISION_PERIOD_MS = 15 * MINUTE_MS
 DEFAULT_RECORDER_DB = Path("data/liquidatefun/recorder.db")
 DEFAULT_BOT_DB = Path("data/live/bot.db")
@@ -285,7 +297,7 @@ class PaperDaemon:
                           dry: bool = False) -> bool:
         """Scan one open position for exit; accrue funding either way.
         Returns True when the position closed this cycle."""
-        first_minute = (int(pos["entry_ts_ms"]) // MINUTE_MS) * MINUTE_MS
+        first_minute = first_scan_minute(int(pos["entry_ts_ms"]))
         candles = self.candles_1m(pos["symbol"], first_minute, t_ms + MINUTE_MS)
         event, missing, max_gap = scan_exit(pos, candles, t_ms)
         right_ts = event.ts_ms if event else t_ms
@@ -422,7 +434,7 @@ class PaperDaemon:
         """One model+coin decision cycle — EVERY outcome is a lf_decisions row."""
         led = self.ledger
         # M3 evaluates once per hour at the :05 cycle only (see module docstring)
-        if model == "M3" and (t_ms // MINUTE_MS) % 60 != 5:
+        if model == "M3" and (t_ms // CYCLE_MS) % 12 != 1:
             return  # not an evaluation cycle for M3 — nothing to record
         # M4 entries are keyed to the agent decision slot, while t_ms remains
         # the real evaluation instant used for mid freshness and fills. The
@@ -580,16 +592,14 @@ class PaperDaemon:
     # -- the cycle -------------------------------------------------------------------
 
     def run_cycle(self, t_ms: Optional[int] = None, *,
-                  floor_to_cycle: bool = True,
                   agent_cycle_ts_ms: Optional[int] = None,
                   m4_entries_enabled: bool = True) -> Dict[str, Any]:
-        """One evaluation cycle. By default t is floored to the 5-min boundary
-        (legacy M1–M3 behaviour). The dedicated M4 runner passes the real
-        decision/evaluation instant with ``floor_to_cycle=False`` plus the
-        stable agent slot id, because recorder rows are collected seconds
-        after boundaries and the anti-look-ahead instant is the real now."""
+        """One evaluation cycle at the real instant t (never floored): the
+        recorder writes its rows seconds after each boundary, so the real now
+        is both the anti-look-ahead and the freshness instant. The M4 runner
+        additionally passes the stable agent slot id."""
         now = t_ms if t_ms is not None else self._now_ms()
-        t = (now // CYCLE_MS) * CYCLE_MS if floor_to_cycle else int(now)
+        t = int(now)
         summary: Dict[str, Any] = {"ts_ms": t, "models": {}}
         started = experiment_started(self.start_path)
         dry = not started
@@ -700,17 +710,20 @@ class PaperDaemon:
 
     def run_forever(self, stop_flag: Optional[Callable[[], bool]] = None) -> None:
         logger.info("liquidatefun paper daemon starting — db=%s", self.ledger.db_path)
+        target = 0
         while not (stop_flag and stop_flag()):
+            # wait FIRST: evaluating at an arbitrary boot instant would use a
+            # stale mid or repeat a slot. max(target) makes an early timer
+            # wake-up move on to the next slot instead of repeating this one.
+            now = self._now_ms()
+            target = next_eval_ms(max(now, target))
+            self._sleep(max(0.0, (target - now) / 1000.0))
+            if stop_flag and stop_flag():
+                break
             try:
                 self.run_cycle()
             except Exception as exc:  # noqa: BLE001 — a crashed cycle must never kill the daemon
                 logger.error("run_cycle crashed: %s: %s", type(exc).__name__, exc)
-            # sleep to the next 5-min boundary + 8 s — the recorder's own
-            # 5-min mids land at the boundary, give them time to arrive
-            now = self._now_ms()
-            next_boundary = (now // CYCLE_MS + 1) * CYCLE_MS
-            wait = max(1.0, (next_boundary - now) / 1000.0 + 8.0)
-            self._sleep(wait)
 
 
 def assert_paper_only(config: Dict[str, Any]) -> None:

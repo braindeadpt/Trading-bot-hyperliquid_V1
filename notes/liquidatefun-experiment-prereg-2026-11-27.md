@@ -774,3 +774,71 @@ Estes θ entram em `data/liquidatefun/thetas.json` (`{"theta1": {...},
 "theta2": {...}}`) no servidor; M1 e M2 começam a decidir com entradas a
 partir daí. A janela de M1/M2 começa na sua primeira trade válida e termina
 no `window_end` da Emenda 3. Os θ ficam fixos até ao fim da janela.
+
+## Nota datada — 2026-12-22
+
+2026-12-22 — M5: features de tempo e horário fixo de investigação; regras de M1–M4 inalteradas
+
+Detalhe da implementação (M5 apenas):
+
+- Quatro features de tempo entram na lista fechada do spec M5, funções
+  puras do instante t (estruturalmente incapazes de look-ahead), disponíveis
+  no backtest e no trading pelo mesmo `compute_features`:
+  - `utc_hour` (0–23), `utc_weekday` (0–6, segunda=0);
+  - `session` — codificação ordinal cronológica: 0 = sem sessão
+    (21:00–24:00), 1 = asia só (00:00–07:00), 2 = asia+europa (07:00–08:00),
+    3 = europa só (08:00–13:30), 4 = europa+eua (13:30–16:00), 5 = eua só
+    (16:00–21:00); sessões asia 00–08, europa 07–16, eua 13:30–21 UTC,
+    intervalos semi-abertos, sobreposições como valores próprios;
+  - `min_to_funding_reset` — minutos até à próxima fronteira de funding
+    00/08/16 UTC estritamente futura; exactamente numa fronteira vale 480.
+- Sessões de investigação do M5 passam a horas fixas UTC — **00:30, 07:30,
+  13:00, 19:00** — em vez de 6 h desde o arranque. Slots perdidos com o
+  daemon parado são saltados, nunca recuperados em rajada. O tecto de
+  custo diário passa a 0,50 USD/dia por decisão do dono da mesma data
+  (ver a segunda nota de 2026-12-22).
+
+## Nota datada — 2026-12-22 (segunda)
+
+M5 a 64000 tokens por resposta, timeout de 1200 s; M1–M4 inalterados
+
+Detalhe da implementação (M5 apenas):
+
+- `MAX_TOKENS_PER_CALL` 16 000 → **64 000**. A documentação da Marin não
+  declara máximo de saída para `deepseek-v4.1-flash-1214` ("Max output: not
+  stated" — docs.marin.io/api/models.md e models.json `max_output_tokens:
+  null`, consultado 2026-12-22), pelo que vale a decisão do dono. M4 mantém
+  os seus 8 000 do prereg — intocado.
+- `MarinClient(timeout_s=1200, max_retries=1)` apenas no runner do M5; os
+  defaults do cliente (120 s, 3 retries) continuam a servir o M4. O research
+  corre em thread própria (`m5-research`) com ligações SQLite separadas — um
+  call longo não bloqueia o trading do M5.
+- Respostas vazias passam a contar para o custo: o usage de cada tentativa
+  falha entra nos totais da sessão e no `daily_cost_usd`; o tecto diário é
+  re-verificado antes de gastar o retry; ausência de usage é registada como
+  tal. `finish_reason` passa a gravar-se também nos passos com tool_calls.
+- **Tecto de custo diário 0,20 → 0,50 USD/dia** (decisão do dono
+  2026-12-22): `DAILY_COST_CAP_USD`, system prompt, painel e comentários
+  passam a ler/refletir o novo valor.
+
+## Nota datada — 2026-12-22 (terceira)
+
+M1, M2, M3 e M5 passam a decidir 45 s após cada fronteira de 5 min; a
+varredura de saída começa no primeiro minuto completo após a entrada
+
+- **Defeito corrigido.** M1–M3 e M5 avaliavam com o instante arredondado à
+  fronteira de 5 min, mas o recorder só grava o mid `allMids` segundos depois
+  dela. O único mid visível tinha ~5 min e a regra congelada dos 60 s recusava
+  todas as entradas (`mid_stale`). Nenhum destes quatro modelos tem trades
+  anteriores a esta nota. M4 já decidia a +45 s e não foi afectado.
+- **Correcção.** O instante de decisão, de frescura, de entrada e de fecho é o
+  instante real, 45 s após a fronteira, como no M4. A cadência de cada modelo
+  mantém-se. A frescura do mid mantém-se em ≤ 60 s e nenhuma linha gravada
+  depois do instante de decisão é usada. Sinais, θ, SL/TP, hold, custos e
+  critério de veredicto não mudam.
+- **Varredura de saída (M1–M5 e réplicas B1/B2).** Uma entrada a meio de um
+  minuto deixa de varrer a vela desse minuto, cujos máximo e mínimo incluem
+  preços anteriores à entrada. Aplica-se daqui para a frente; as trades já
+  fechadas do M4 não são recalculadas. As réplicas das trades antigas do M4
+  usam a regra nova.
+- Os sinais recusados antes desta nota não geram trades retroactivas.

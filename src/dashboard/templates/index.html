@@ -2589,7 +2589,7 @@ function renderLiquidateFunModels(d) {
             const changesTxt = changes || '<span class="tiny dim">ainda sem mudanças de spec</span>';
             m5Block = `<div class="lfm-sub"><span class="dim">spec vigente</span>${specTxt}${pendTxt}</div>`
                 + `<div class="lfm-sub"><span class="dim">investigação</span>${sessTxt}`
-                + `<span class="tiny">custo hoje $${fmtNum(m5.cost_today_usd || 0, 6)}/$${fmtNum(m5.cost_cap_usd || 0.2, 2)}`
+                + `<span class="tiny">custo hoje $${fmtNum(m5.cost_today_usd || 0, 6)}/$${fmtNum(m5.cost_cap_usd || 0.5, 2)}`
                 + ` · total $${fmtNum(m5.cost_total_usd || 0, 6)} · ${quotaTxt}</span></div>`
                 + `<div class="lfm-sub"><span class="dim">mudanças</span><div class="lfm-changes">${changesTxt}</div></div>`;
         }

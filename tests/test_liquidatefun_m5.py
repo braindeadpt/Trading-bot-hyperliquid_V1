@@ -863,7 +863,8 @@ class FakeMarin:
         msg = payload["choices"][0]["message"]
         return MarinResponse(
             model=payload["model"], content=msg.get("content") or "",
-            finish_reason="stop", usage=payload["usage"],
+            finish_reason=payload["choices"][0].get("finish_reason") or "stop",
+            usage=payload["usage"],
             tool_calls=msg.get("tool_calls") or [], raw=payload)
 
 
@@ -926,17 +927,27 @@ class TestResearchPrompt:
         assert "SL/TP/hold" in prompt
         assert "same trade count and durations" not in prompt
 
+    def test_system_prompt_documents_time_feature_semantics(self):
+        """Bare feature names in the registry are opaque — the agent needs
+        the session encoding and funding-reset meaning to use them."""
+        from src.research.liquidatefun.m5.research import system_prompt
+
+        prompt = system_prompt(False, FEATURE_NAMES)
+        assert "utc_hour" in prompt and "utc_weekday" in prompt
+        assert "asia+europe" in prompt and "europe+us" in prompt
+        assert "min_to_funding_reset" in prompt
+
 
 class TestResearchLoop:
     def test_cost_cap_stops_session(self, research_harness):
-        """Behavior 5 (Marin half): daily cost at/over 0.20 USD ends the
-        session BEFORE any further Marin call — enforced in code."""
+        """Behavior 5 (Marin half): daily cost at/over the 0.50 USD cap ends
+        the session BEFORE any further Marin call — enforced in code."""
         store, clock = research_harness["store"], research_harness["clock"]
         # seed today's steps with cost already at the cap
         store.insert_session("seeded", "startup", clock["t"] - 1000)
         store.insert_step("seeded", 1, clock["t"] - 900, "message",
-                          tokens_in=1, tokens_out=1, cost_usd=0.21)
-        store.finish_session("seeded", clock["t"] - 800, "cost_cap", 1, 0.21, 1, 1)
+                          tokens_in=1, tokens_out=1, cost_usd=0.51)
+        store.finish_session("seeded", clock["t"] - 800, "cost_cap", 1, 0.51, 1, 1)
         marin = FakeMarin([_marin_response(content="never reached")])
         session = research_harness["make_session"](marin, kind="scheduled")
         result = session.run()
@@ -1445,6 +1456,145 @@ class TestEmptyResponseRetry:
         assert result["cause"] == "marin_MarinUnavailable"
 
 
+class TestEmptyResponseCostAccounting:
+    """Owner directive 2026-12-22: an empty response still COSTS money — its
+    usage joins the session totals and the daily cap, on BOTH attempts, and
+    the cap is re-verified before the retry is even spent."""
+
+    def test_failed_attempt_usage_joins_session_totals_and_step_row(self, research_harness):
+        from src.research.liquidatefun.agent import compute_cost_usd
+        marin = RaisingMarin([_empty_marin_error(finish_reason="length",
+                                                 reasoning_tokens=7900,
+                                                 completion_tokens=8000)])
+        session = research_harness["make_session"](marin, kind="scheduled")
+        result = session.run()
+        assert marin.calls == 2  # retry happened — far from the cap
+        empty_cost = compute_cost_usd(12345, 8000)
+        # the error STEP ROW carries the tokens and cost — not just the detail json
+        steps = research_harness["store"].session_steps(session.uuid)
+        err = [st for st in steps if st["kind"] == "error"][0]
+        assert err["tokens_in"] == 12345 and err["tokens_out"] == 8000
+        assert err["cost_usd"] == pytest.approx(empty_cost)
+        detail = json.loads(err["detail_json"])
+        assert detail["usage_present"] is True
+        # session totals include BOTH the failed and the successful call
+        final_cost = compute_cost_usd(10, 5)  # RaisingMarin's fallback end response
+        assert session.cost_usd == pytest.approx(empty_cost + final_cost)
+        assert session.tokens_out == 8000 + 5
+        # and the daily-cap input sees the spend (same UTC day in the harness)
+        day = datetime.fromtimestamp(research_harness["clock"]["t"] / 1000,
+                                     tz=timezone.utc).date().isoformat()
+        assert research_harness["store"].daily_cost_usd(day) >= empty_cost
+
+    def test_daily_cap_reverified_before_retry(self, research_harness):
+        """Empty-response cost pushing the day over the cap => NO retry
+        spend — the session ends cost_cap after exactly ONE Marin call."""
+        from src.research.liquidatefun.agent import compute_cost_usd
+        store, clock = research_harness["store"], research_harness["clock"]
+        empty_cost = compute_cost_usd(12345, 8000)
+        # seed today so that seeded + empty-cost lands past the 0.50 cap
+        seed = 0.50 - empty_cost + 0.0001
+        store.insert_session("seeded", "scheduled", clock["t"] - 1000)
+        store.insert_step("seeded", 1, clock["t"] - 900, "message",
+                          tokens_in=1, tokens_out=1, cost_usd=seed)
+        store.finish_session("seeded", clock["t"] - 800, "no_change", 1, seed, 1, 1)
+        marin = RaisingMarin([_empty_marin_error(completion_tokens=8000)])
+        session = research_harness["make_session"](marin, kind="scheduled")
+        result = session.run()
+        assert seed < 0.50  # the session was allowed to START
+        assert marin.calls == 1  # ...but the retry was never spent
+        assert result["outcome"] == "cost_cap"
+        assert "after empty response" in result["cause"]
+
+    def test_missing_usage_recorded_as_such(self, research_harness):
+        """Provider sends no usage on the empty response -> usage_present
+        False persisted, zero cost invented, session continues after retry."""
+        from src.research.liquidatefun.marin_client import MarinEmptyResponseError
+        marin = RaisingMarin([MarinEmptyResponseError(
+            "Marin assistant message has no string content",
+            finish_reason="length", usage={})])
+        session = research_harness["make_session"](marin, kind="scheduled")
+        result = session.run()
+        assert marin.calls == 2
+        steps = research_harness["store"].session_steps(session.uuid)
+        err = [st for st in steps if st["kind"] == "error"][0]
+        detail = json.loads(err["detail_json"])
+        assert detail["usage_present"] is False
+        assert err["tokens_in"] == 0 and err["tokens_out"] == 0
+        assert err["cost_usd"] == pytest.approx(0.0)
+
+    def test_both_attempts_accounted_when_retry_also_empty(self, research_harness):
+        from src.research.liquidatefun.agent import compute_cost_usd
+        e1 = _empty_marin_error(completion_tokens=8000)
+        e2 = _empty_marin_error(completion_tokens=4000)
+        # distinct prompt tokens so the two rows are distinguishable
+        e2.usage = {"prompt_tokens": 20000, "completion_tokens": 4000}
+        marin = RaisingMarin([e1, e2])
+        session = research_harness["make_session"](marin, kind="scheduled")
+        result = session.run()
+        assert result["outcome"] == "error" and marin.calls == 2
+        steps = research_harness["store"].session_steps(session.uuid)
+        errs = [st for st in steps if st["kind"] == "error"]
+        assert len(errs) == 2
+        total_expected = compute_cost_usd(12345, 8000) + compute_cost_usd(20000, 4000)
+        assert session.cost_usd == pytest.approx(total_expected)
+        assert sum(st["cost_usd"] or 0.0 for st in errs) == pytest.approx(total_expected)
+        assert errs[1]["tokens_in"] == 20000
+
+
+class TestToolCallStepFinishReason:
+    def test_tool_calling_step_records_finish_reason(self, research_harness):
+        """finish_reason was only persisted on the final message — the 2026-12-22
+        directive extends it to tool-calling turns, so a 'length' mid-session
+        becomes visible instead of silent."""
+        payload = json.dumps({
+            "model": "deepseek-v4.1-flash-1214",
+            "choices": [{"message": {"content": "", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "read_doc", "arguments": json.dumps({"name": "prereg"})}}]},
+                "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+        }).encode()
+        marin = FakeMarin([payload])  # fallback end-response finishes the session
+        session = research_harness["make_session"](marin, kind="scheduled")
+        session.run()
+        steps = research_harness["store"].session_steps(session.uuid)
+        msgs = [st for st in steps if st["kind"] == "message"]
+        first = json.loads(msgs[0]["detail_json"])
+        assert first["n_tool_calls"] == 1
+        assert first["finish_reason"] == "tool_calls"
+        # the final message still records its own
+        last = json.loads(msgs[-1]["detail_json"])
+        assert last["finish_reason"] == "stop"
+
+
+class TestM5RunnerClientWiring:
+    def test_runner_constructs_1200s_timeout_single_retry_client(self):
+        """Owner decision 2026-12-22: with max_tokens at 64000 a reasoning-heavy
+        answer generates for many minutes — the default 120 s would amputate it."""
+        src = (Path(__file__).resolve().parent.parent
+               / "scripts/research/run_liquidatefun_m5.py").read_text(encoding="utf-8")
+        assert "MarinClient(timeout_s=1200, max_retries=1)" in src
+
+    def test_marin_client_defaults_untouched(self):
+        """The long timeout is M5-only — M4 keeps the shared client defaults."""
+        from src.research.liquidatefun.marin_client import (
+            DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_S)
+        assert DEFAULT_TIMEOUT_S == 120.0
+        assert DEFAULT_MAX_RETRIES == 3
+
+    def test_research_runs_in_own_thread_separate_from_trading(self):
+        """A long Marin call blocks only the research thread — pin the
+        structural fact that trading and research are separate threads with
+        separate ledger/store connections."""
+        src = (Path(__file__).resolve().parent.parent
+               / "scripts/research/run_liquidatefun_m5.py").read_text(encoding="utf-8")
+        assert 'threading.Thread(target=trading_thread, name="m5-trading"' in src
+        assert 'threading.Thread(target=research_thread, name="m5-research"' in src
+        # research dying must not kill trading — the guard is in the file
+        assert "research dying NEVER stops trading" in src
+
+
 class TestEmptyResponseClientValidation:
     """The client itself must surface the diagnostics — no secrets, just
     response metadata."""
@@ -1486,10 +1636,233 @@ class TestEmptyResponseClientValidation:
         assert resp.content == "" and len(resp.tool_calls) == 1
 
 
-def test_max_tokens_per_call_is_16000():
-    """Owner decision 2026-12-22: doubled from 8000 — the reasoning budget
-    hypothesis fix. The 0.20 USD/day cap is the real budget and is unchanged."""
+def test_max_tokens_per_call_is_64000_and_cap_is_050():
+    """Owner decisions 2026-12-22: max_tokens 8000 -> 16000 -> 64000 as the
+    reasoning-exhaustion evidence hardened (the Marin docs state no lower
+    maximum output for the model); daily cost cap 0.20 -> 0.50 USD."""
     from src.research.liquidatefun.m5.research import (
         DAILY_COST_CAP_USD, MAX_TOKENS_PER_CALL)
-    assert MAX_TOKENS_PER_CALL == 16000
-    assert DAILY_COST_CAP_USD == 0.20
+    assert MAX_TOKENS_PER_CALL == 64000
+    assert DAILY_COST_CAP_USD == 0.50
+
+
+# ---------------------------------------------------------------------------
+# Time features + fixed research schedule (owner directive 2026-12-22)
+# ---------------------------------------------------------------------------
+
+from src.research.liquidatefun.m5.features import (
+    MemoryFeatureSource, SqlFeatureSource, TIME_FEATURE_NAMES,
+    compute_features, compute_time_features)
+from src.research.liquidatefun.m5.research import (
+    SESSION_SLOTS_UTC, next_session_ms)
+
+
+class TestTimeFeatures:
+    """Owner directive 2026-12-22: clock features in the closed registry,
+    point-in-time by construction, identical in live and backtest paths."""
+
+    def test_session_encoding_boundaries(self):
+        """The ordinal encoding sweeps the full clock — half-open boundaries,
+        overlaps as their own values (2 = asia+europe, 4 = europe+us)."""
+        cases = [
+            ("2026-12-22T00:00:00Z", 1.0), ("2026-12-22T06:59:59Z", 1.0),
+            ("2026-12-22T07:00:00Z", 2.0), ("2026-12-22T07:59:59Z", 2.0),
+            ("2026-12-22T08:00:00Z", 3.0), ("2026-12-22T13:29:59Z", 3.0),
+            ("2026-12-22T13:30:00Z", 4.0), ("2026-12-22T15:59:59Z", 4.0),
+            ("2026-12-22T16:00:00Z", 5.0), ("2026-12-22T20:59:59Z", 5.0),
+            ("2026-12-22T21:00:00Z", 0.0), ("2026-12-22T23:59:59Z", 0.0),
+        ]
+        for iso, want in cases:
+            got = compute_time_features(ms(iso))["session"]
+            assert got == want, (iso, got, want)
+
+    def test_session_membership_expressible_as_contiguous_range(self):
+        """The encoding exists so the inequality-only spec operators can
+        express each session membership exactly:
+        asia ⟺ 1<=v<=2 · europe ⟺ 2<=v<=4 · us ⟺ v>=4."""
+        cases = [
+            # (iso, asia_active, europe_active, us_active)
+            ("2026-12-22T03:00:00Z", True, False, False),   # asia only, v=1
+            ("2026-12-22T07:30:00Z", True, True, False),    # overlap, v=2
+            ("2026-12-22T10:00:00Z", False, True, False),   # europe only, v=3
+            ("2026-12-22T14:00:00Z", False, True, True),    # overlap, v=4
+            ("2026-12-22T18:00:00Z", False, False, True),   # us only, v=5
+            ("2026-12-22T22:00:00Z", False, False, False),  # none, v=0
+        ]
+        for iso, asia, europe, us in cases:
+            v = compute_time_features(ms(iso))["session"]
+            assert (1 <= v <= 2) == asia, (iso, v, "asia")
+            assert (2 <= v <= 4) == europe, (iso, v, "europe")
+            assert (v >= 4) == us, (iso, v, "us")
+
+    def test_utc_hour_and_weekday(self):
+        # 2026-12-22 is a Tuesday (weekday 1); 12-21 Monday (0), 12-27 Sunday (6)
+        assert compute_time_features(ms("2026-12-22T12:00:00Z"))["utc_hour"] == 12.0
+        assert compute_time_features(ms("2026-12-22T00:00:00Z"))["utc_hour"] == 0.0
+        assert compute_time_features(ms("2026-12-22T23:59:59Z"))["utc_hour"] == 23.0
+        assert compute_time_features(ms("2026-12-21T12:00:00Z"))["utc_weekday"] == 0.0
+        assert compute_time_features(ms("2026-12-22T12:00:00Z"))["utc_weekday"] == 1.0
+        assert compute_time_features(ms("2026-12-27T12:00:00Z"))["utc_weekday"] == 6.0
+
+    def test_min_to_funding_reset(self):
+        # 03:30 -> 270 min to 08:00; exactly at a boundary the NEXT one is 8h out
+        assert compute_time_features(ms("2026-12-22T03:30:00Z"))["min_to_funding_reset"] == 270.0
+        assert compute_time_features(ms("2026-12-22T08:00:00Z"))["min_to_funding_reset"] == 480.0
+        assert compute_time_features(ms("2026-12-22T16:00:00Z"))["min_to_funding_reset"] == 480.0
+        assert compute_time_features(ms("2026-12-22T23:00:00Z"))["min_to_funding_reset"] == 60.0
+        assert compute_time_features(ms("2026-12-22T23:59:00Z"))["min_to_funding_reset"] == 1.0
+        # never zero, never above 480, across the whole day
+        for minute in range(0, 24 * 60, 7):
+            t = ms("2026-12-22T00:00:00Z") + minute * MINUTE_MS
+            v = compute_time_features(t)["min_to_funding_reset"]
+            assert 0.0 < v <= 480.0, (minute, v)
+
+    def test_closed_registry_accepts_time_features(self):
+        for name in TIME_FEATURE_NAMES:
+            assert name in FEATURE_NAMES
+        spec, causes = spec_mod.validate_spec(
+            make_spec(feature="session", op="gte", value=4.0), FEATURE_NAMES)
+        assert spec is not None and causes == []
+        # negative control: an unknown clock-ish name is still rejected
+        spec2, causes2 = spec_mod.validate_spec(
+            make_spec(feature="utc_minute", op="gt", value=1.0), FEATURE_NAMES)
+        assert spec2 is None and any("unknown_feature" in c for c in causes2)
+
+    def test_time_features_never_none(self):
+        """Unlike market features the clock is always knowable — no data
+        source at all and the values are still present and correct."""
+        src = MemoryFeatureSource()
+        out = compute_features(src, "BTC", ms("2026-12-22T13:45:00Z"))
+        for name in TIME_FEATURE_NAMES:
+            assert out[name] is not None
+        assert out["session"] == 4.0  # europe+us overlap
+        # market features are None in the same call — the conservative direction
+        assert out["hl_ret_15m_pct"] is None
+        assert out["lf_funding_pct"] is None
+
+    def test_identical_in_live_and_backtest_paths(self, harness):
+        """The SAME compute_features serves SqlFeatureSource (live trading)
+        and MemoryFeatureSource (backtest) — time features must agree."""
+        t = ms("2026-12-22T19:30:00Z")  # us-only session, Tuesday
+        mem = compute_features(MemoryFeatureSource(), "BTC", t)
+        sql_src = SqlFeatureSource(harness["tmp"] / "recorder.db", harness["tmp"] / "bot.db")
+        try:
+            live = compute_features(sql_src, "BTC", t)
+        finally:
+            sql_src.close()
+        for name in TIME_FEATURE_NAMES:
+            assert mem[name] == live[name] == compute_time_features(t)[name]
+
+    def test_lookahead_future_data_changes_nothing(self):
+        """Point-in-time pin: inject rows dated AFTER t into every series —
+        the full feature vector at t must be bit-identical."""
+        src = MemoryFeatureSource()
+        t = ms("2026-12-22T10:00:00Z")
+        # a little real history so market features are non-None
+        hist = [(t - (60 - i) * MINUTE_MS, 100.0 + i * 0.01, 100.1 + i * 0.01,
+                 99.9 + i * 0.01, 100.05 + i * 0.01, 10.0) for i in range(60)]
+        src.load_candles("BTC", hist)
+        base = compute_features(src, "BTC", t)
+        assert base["hl_ret_15m_pct"] is not None  # real signal present
+        future = t + 24 * HOUR_MS
+        src.snapshot_rows["BTC"] = [(future, future, {"price": 999.0})]
+        src.hl_orders_rows["BTC"] = [(future, future, {"x": 1})]
+        src.carry_rows["BTC"] = [(future, future, {"y": 2})]
+        src.load_candles("BTC", hist + [(future, 1.0, 1.0, 1.0, 1.0, 1.0)])
+        after = compute_features(src, "BTC", t)
+        assert after == base
+
+
+class TestFixedResearchSchedule:
+    """Owner directive 2026-12-22: sessions at fixed UTC hours 00:30, 07:30,
+    13:00, 19:00 — never 'since boot'."""
+
+    def test_slots_are_the_directed_four(self):
+        assert SESSION_SLOTS_UTC == ((0, 30), (7, 30), (13, 0), (19, 0))
+
+    def test_next_slot_basic(self):
+        assert next_session_ms(ms("2026-12-22T00:29:00Z")) == ms("2026-12-22T00:30:00Z")
+        assert next_session_ms(ms("2026-12-22T07:31:00Z")) == ms("2026-12-22T13:00:00Z")
+        assert next_session_ms(ms("2026-12-22T12:59:59Z")) == ms("2026-12-22T13:00:00Z")
+
+    def test_exact_slot_time_yields_the_following_slot(self):
+        """Strictly-after semantics: firing at 13:00 must not re-fire 13:00."""
+        assert next_session_ms(ms("2026-12-22T13:00:00Z")) == ms("2026-12-22T19:00:00Z")
+
+    def test_wraps_past_midnight(self):
+        assert next_session_ms(ms("2026-12-22T19:00:00Z")) == ms("2026-12-23T00:30:00Z")
+        assert next_session_ms(ms("2026-12-22T23:59:59Z")) == ms("2026-12-23T00:30:00Z")
+        # month boundary too
+        assert next_session_ms(ms("2026-12-31T20:00:00Z")) == ms("2027-01-01T00:30:00Z")
+
+    def test_missed_slots_are_skipped_never_caught_up(self):
+        """Daemon down 07:00–13:45: the next session is 19:00, not a
+        catch-up burst of the missed 07:30/13:00 slots."""
+        assert next_session_ms(ms("2026-12-22T13:45:00Z")) == ms("2026-12-22T19:00:00Z")
+
+    def test_loop_fires_at_fixed_slots_not_since_boot(self, research_harness):
+        """Boot at 10:15 — the first scheduled session fires at 13:00 sharp,
+        not at 16:15 (boot+6h under the old rule)."""
+        from src.research.liquidatefun.m5.research import ResearchLoop
+        harness = research_harness
+        boot = ms("2026-12-22T10:15:00Z")
+        clock = {"t": boot}
+        fired_at = []
+
+        def now_ms():
+            return clock["t"]
+
+        def sleep_s(s):
+            clock["t"] += int(s * 1000)
+
+        loop = ResearchLoop(harness["store"], harness["ledger"],
+                            harness["tmp"] / "recorder.db", harness["tmp"] / "bot.db",
+                            marin=FakeMarin([]), now_ms=now_ms, sleep_s=sleep_s)
+
+        def spy_run_one(kind):
+            fired_at.append((clock["t"], kind))
+            return {"outcome": "error"}  # cheap — scheduling is what matters
+
+        loop.run_one = spy_run_one
+        loop.startup_done = lambda: True  # isolate the scheduled cadence
+        stop_after = ms("2026-12-22T19:05:00Z")
+        loop.run_forever(stop_flag=lambda: clock["t"] > stop_after)
+        assert (ms("2026-12-22T13:00:00Z"), "scheduled") in fired_at
+        assert (ms("2026-12-22T19:00:00Z"), "scheduled") in fired_at
+        # nothing fired before the first slot, nothing extra
+        assert all(t >= ms("2026-12-22T13:00:00Z") for t, _ in fired_at)
+        assert len(fired_at) == 2
+
+
+@pytest.mark.parametrize("lag", [1_000, 19_000, 40_000])
+def test_m5_enters_with_real_recorder_timing(harness, lag):
+    """The allMids row lands seconds after the boundary; evaluating at B+45 s
+    on an hourly cadence must still enter (2026-12-22: 100% mid_stale)."""
+    boundary = ms("2026-12-18T11:00:00Z")
+    (harness["tmp"] / "experiment_start.json").write_text(json.dumps({
+        "start_date": "2026-12-18", "amendment_commit": "abc",
+        "window_end": "2027-02-07T00:00:00Z"}), encoding="utf-8")
+    insert_candles(harness["bot"], "BTC", boundary - 120 * MINUTE_MS, 120)
+    insert_mid(harness["rec"], "BTC", boundary - 5 * MINUTE_MS + lag, 99.0)
+    insert_mid(harness["rec"], "BTC", boundary + lag, 100.0)
+    stage_valid_spec(harness["store"], make_spec(cadence=60), boundary - MINUTE_MS)
+    harness["clock"]["t"] = boundary + 45_000
+    summary = harness["engine"].run_cycle()
+    assert summary["evaluated"] is True
+    pos = harness["ledger"].get_open_position("M5", "BTC")
+    assert pos is not None and pos["entry_mid"] == 100.0
+    assert pos["entry_ts_ms"] == boundary + 45_000
+
+
+def test_m5_loop_runs_once_per_slot_at_b45(harness):
+    engine, clock = harness["engine"], harness["clock"]
+    clock["t"] = ms("2026-12-18T11:00:50Z")
+    seen = []
+    engine.run_cycle = lambda: seen.append(clock["t"])
+
+    def sleep_s(seconds):
+        clock["t"] += int(seconds * 1000)
+
+    engine.run_forever(stop_flag=lambda: len(seen) >= 3, sleep_s=sleep_s)
+    first = ms("2026-12-18T11:05:45Z")
+    assert seen == [first + i * 5 * MINUTE_MS for i in range(3)]

@@ -241,6 +241,13 @@ class ExitEvent:
         return f"ExitEvent({self.reason}@{self.price} ts={self.ts_ms})"
 
 
+def first_scan_minute(entry_ts_ms: int) -> int:
+    """First 1m candle lying entirely at/after the entry. An entry inside a
+    minute skips that candle: its high/low include prices from before the
+    entry. Minute-aligned entries scan their own minute, as always."""
+    return -(-int(entry_ts_ms) // MINUTE_MS) * MINUTE_MS
+
+
 def scan_exit(position: Dict[str, Any],
               candles: Iterable[Tuple[int, float, float, float]],
               now_ms: int) -> Tuple[Optional[ExitEvent], int]:
@@ -260,7 +267,7 @@ def scan_exit(position: Dict[str, Any],
     side = position["side"]
     sl = float(position["sl_price"])
     tp = float(position["tp_price"])
-    first_minute = (entry_ts // MINUTE_MS) * MINUTE_MS  # entry minute IS post-entry
+    first_minute = first_scan_minute(entry_ts)
     # M5 positions carry their own spec-written hold; M1–M4 rows predate the
     # column or leave it NULL and keep the frozen 4h. Per-position storage
     # means a spec change NEVER moves the exits of an already-open trade.

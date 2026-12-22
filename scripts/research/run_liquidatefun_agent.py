@@ -137,7 +137,7 @@ def main() -> int:
         # If the row already existed (restart/manual duplicate), still scan
         # exits/NAV, but do not reuse that LLM decision for another entry.
         summary = daemon.run_cycle(
-            eval_now, floor_to_cycle=False,
+            eval_now,
             agent_cycle_ts_ms=decision["cycle_ts_ms"],
             m4_entries_enabled=decision.get("status") == "written")
         return {"agent": decision, "paper": summary}
