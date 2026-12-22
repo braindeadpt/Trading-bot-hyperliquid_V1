@@ -868,14 +868,10 @@ def _resmom_detail(now_ms: int) -> Dict[str, Any]:
     if con is None:
         return out
     try:
-        # Primary lists are the registered arm A only — the descriptive
-        # BIN reference legs surface in their own block below, never
-        # mixed into the experiment's positions (PR#16 contract).
         for p in con.execute(
                 "SELECT arm, symbol, side, weight, qty, entry_px, entry_ms,"
                 " funding_usd FROM resmom_positions"
-                " WHERE arm='A' AND status='open'"
-                " ORDER BY arm, symbol").fetchall():
+                " WHERE status='open' ORDER BY arm, symbol").fetchall():
             out["open"].append({
                 "arm": p["arm"],
                 "symbol": p["symbol"], "side": p["side"],
@@ -884,7 +880,7 @@ def _resmom_detail(now_ms: int) -> Dict[str, Any]:
         for p in con.execute(
                 "SELECT arm, symbol, side, qty, entry_px, exit_px, pnl_usd,"
                 " funding_usd, entry_ms, exit_ms, close_reason"
-                " FROM resmom_positions WHERE arm='A' AND status='closed'"
+                " FROM resmom_positions WHERE status='closed'"
                 " ORDER BY exit_ms DESC LIMIT 200").fetchall():
             out["closed"].append({
                 "arm": p["arm"],
