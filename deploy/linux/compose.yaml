@@ -39,6 +39,10 @@ x-base: &base
   build:
     context: ../..
     dockerfile: Dockerfile
+  # init: a proper PID 1 (tini) inside every container — the sh -c wrapper
+  # commands otherwise leave zombie grandchildren behind every exec/fork,
+  # and a full PID table is a silent death spiral on a 16-service box.
+  init: true
   user: "1000:1000"
   env_file:
     - path: /srv/hl/secrets/bot-data.env

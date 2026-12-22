@@ -55,7 +55,10 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 SQL_ROW_LIMIT = 200
-SQL_PROGRESS_CAP = 2_000_000  # sqlite progress-handler ops before abort
+SQL_PROGRESS_CAP = 2_000  # progress callbacks (x1000 VM ops each) before abort
+# Hard per-query wall-clock deadline — the progress handler is the only reentry
+# point SQLite gives us mid-query, so the deadline is enforced there too.
+SQL_WALLCLOCK_S = 5.0
 SQL_CELL_CHARS = 300
 SQL_PAYLOAD_CHARS = 50_000
 DOC_CHARS = 40_000
@@ -165,6 +168,14 @@ def host_allowed(url: str) -> Tuple[bool, Optional[str]]:
         return False, None
     except ValueError:
         pass  # a hostname, not a literal — continue
+    # port pinning: the allowlist grants hosts, not arbitrary services on them.
+    # https://github.com:8443/... must not ride the github.com allowance.
+    try:
+        port = parts.port  # None when absent; raises on garbage like :abc
+    except ValueError:
+        return False, None
+    if port not in (None, 443):
+        return False, None
     for domain in WEB_ALLOWLIST:
         if host == domain or host.endswith("." + domain):
             return True, host
@@ -212,8 +223,88 @@ def strip_html(raw: str) -> str:
     return re.sub(r"\s+", " ", txt).strip()
 
 
+def _strip_string_literals(q: str) -> str:
+    """Replace single-quoted string literal CONTENT with spaces, keeping
+    length and positions stable so structural scans never mistake literal
+    text for SQL syntax. Doubled single quotes ('' escapes) are consumed."""
+    out = list(q)
+    i = 0
+    n = len(q)
+    while i < n:
+        if out[i] == "'":
+            j = i + 1
+            while j < n:
+                if out[j] == "'":
+                    if j + 1 < n and out[j + 1] == "'":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            for k in range(i + 1, min(j, n)):
+                out[k] = " "
+            i = j + 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _scan_top_level(q: str) -> Tuple[List[Tuple[str, int]], List[int]]:
+    """Crude structural scan over a literal-stripped query. Returns
+    (top-level keyword positions, positions of top-level commas) where
+    'top-level' means parenthesis depth 0. This is NOT a SQL parser — it
+    exists to answer exactly the two questions validate_sql cares about:
+    'is there a comma join?' and 'is there an outer LIMIT?'."""
+    keywords: List[Tuple[str, int]] = []
+    commas: List[int] = []
+    depth = 0
+    i = 0
+    n = len(q)
+    while i < n:
+        c = q[i]
+        if c == "(":
+            depth += 1
+            i += 1
+            continue
+        if c == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and c == ",":
+            commas.append(i)
+            i += 1
+            continue
+        if depth == 0 and (c.isalpha() or c == "_"):
+            j = i
+            while j < n and (q[j].isalnum() or q[j] == "_"):
+                j += 1
+            word = q[i:j].lower()
+            if word in ("select", "from", "where", "group", "order", "limit",
+                        "join", "left", "inner", "cross", "outer", "on",
+                        "having", "union", "as"):
+                keywords.append((word, i))
+            i = j
+            continue
+        i += 1
+    return keywords, commas
+
+
 def validate_sql(query: str) -> Tuple[Optional[str], Optional[str], List[str]]:
-    """The read-only gauntlet. Returns (rewritten_query, db_key, causes)."""
+    """The read-only gauntlet. Returns (rewritten_query, db_key, causes).
+
+    Fail-closed structural rules beyond the keyword blacklist — each one
+    closes a concrete evasion the regex-only version allowed:
+
+    - comments (``--``/``/*``) refused outright: SQLite treats them as
+      whitespace, so they split the keywords the validator matches on;
+    - identifier quoting (``"``, backtick, ``[``) refused: whitelisted tables
+      never need it and it hid table references from extraction
+      (``FROM "sqlite_master"``);
+    - a comma at parenthesis depth 0 inside the FROM region is a comma join
+      (``FROM lf_trades, sqlite_master``) — the second table never appeared
+      in extraction and therefore bypassed the whitelist;
+    - the row cap must bind the OUTER query: a LIMIT existing only inside a
+      subquery leaves the outer scan unbounded.
+    """
     causes: List[str] = []
     q = (query or "").strip().rstrip(";").strip()
     if not q:
@@ -222,9 +313,14 @@ def validate_sql(query: str) -> Tuple[Optional[str], Optional[str], List[str]]:
         return None, None, ["not_a_select"]
     if ";" in q:
         return None, None, ["multiple_statements"]
+    if "--" in q or "/*" in q:
+        return None, None, ["comments_not_allowed"]
+    if '"' in q or "`" in q or "[" in q:
+        return None, None, ["quoted_identifiers_not_allowed"]
     if _FORBIDDEN_SQL.search(q):
         return None, None, ["forbidden_keyword"]
-    tables = sorted({m.group(1).lower() for m in _TABLE_REF.finditer(q)})
+    stripped = _strip_string_literals(q)
+    tables = sorted({m.group(1).lower() for m in _TABLE_REF.finditer(stripped)})
     if not tables:
         return None, None, ["no_table_reference"]
     unknown = [t for t in tables if t not in TABLE_DB]
@@ -234,13 +330,58 @@ def validate_sql(query: str) -> Tuple[Optional[str], Optional[str], List[str]]:
     if len(dbs) != 1:
         return None, None, [f"cross_database_query:{sorted(dbs)}"]
     db_key = next(iter(dbs))
-    limit_match = _LIMIT_CLAUSE.search(q)
-    if limit_match:
-        if int(limit_match.group(1)) > SQL_ROW_LIMIT:
+    keywords, commas = _scan_top_level(stripped)
+    if commas:
+        # a top-level comma is legal in the SELECT column list only — once
+        # the outer FROM has started, any further depth-0 comma is a join
+        from_positions = [pos for word, pos in keywords if word == "from"]
+        if from_positions:
+            first_from = min(from_positions)
+            if any(pos > first_from for pos in commas):
+                return None, None, ["comma_join_not_allowed"]
+    limit_positions = [pos for word, pos in keywords if word == "limit"]
+    if limit_positions:
+        limit_match = _LIMIT_CLAUSE.search(stripped[min(limit_positions):])
+        if limit_match and int(limit_match.group(1)) > SQL_ROW_LIMIT:
             return None, None, [f"limit_too_large:max_{SQL_ROW_LIMIT}"]
     else:
         q = f"{q} LIMIT {SQL_ROW_LIMIT}"
     return q, db_key, causes
+
+
+# Action classes the authorizer refuses categorically — anything that writes,
+# reshapes the schema, attaches databases or loads extensions. mode=ro already
+# blocks writes structurally; the authorizer is the second independent layer so
+# a validator evasion still cannot reach outside the whitelist.
+_SQLITE_DENY_ACTIONS = {
+    getattr(sqlite3, name) for name in (
+        "SQLITE_INSERT", "SQLITE_UPDATE", "SQLITE_DELETE", "SQLITE_DROP_TABLE",
+        "SQLITE_CREATE_TABLE", "SQLITE_ALTER_TABLE", "SQLITE_ATTACH",
+        "SQLITE_DETACH", "SQLITE_PRAGMA", "SQLITE_TRANSACTION",
+        "SQLITE_CREATE_INDEX", "SQLITE_DROP_INDEX", "SQLITE_CREATE_VIEW",
+        "SQLITE_DROP_VIEW", "SQLITE_CREATE_TRIGGER", "SQLITE_DROP_TRIGGER",
+        "SQLITE_CREATE_VTABLE", "SQLITE_DROP_VTABLE", "SQLITE_SAVEPOINT",
+    ) if hasattr(sqlite3, name)
+}
+
+
+def make_readonly_authorizer(allowed_tables):
+    """sqlite3.set_authorizer callback: defense-in-depth behind validate_sql.
+    SQLITE_READ fires per table/column access — even if a crafted query slips
+    past the textual validator (comma join, subquery alias, exotic quoting),
+    the engine itself refuses to read any table outside the whitelist."""
+
+    def _authorizer(action, arg1, arg2, db_name, trigger_name):
+        if action == sqlite3.SQLITE_READ:
+            table = (arg1 or "").lower()
+            if table and table not in allowed_tables:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        if action in _SQLITE_DENY_ACTIONS:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    return _authorizer
 
 
 class M5Tools:
@@ -406,12 +547,16 @@ class M5Tools:
         except sqlite3.Error as exc:
             return _err("database_unavailable", db=db_key, detail=type(exc).__name__)
         ops = [0]
+        deadline = time.monotonic() + SQL_WALLCLOCK_S
 
         def _progress() -> int:
             ops[0] += 1
-            return 1 if ops[0] > SQL_PROGRESS_CAP else 0  # non-zero aborts
+            if ops[0] > SQL_PROGRESS_CAP:
+                return 1  # non-zero aborts
+            return 1 if time.monotonic() > deadline else 0
 
         try:
+            con.set_authorizer(make_readonly_authorizer(set(TABLE_DB)))
             con.set_progress_handler(_progress, 1000)
             cur = con.execute(q)
             cols = [d[0] for d in cur.description or []]

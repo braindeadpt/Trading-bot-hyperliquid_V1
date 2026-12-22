@@ -656,7 +656,7 @@ def _load_research_hl_candles(
     if not db_path.exists():
         return []
     uri = f"file:{db_path.as_posix()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True, timeout=15.0)  # HDD multi-writer box: the 5s default starves into SQLITE_BUSY
     conn.row_factory = sqlite3.Row
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(candles_1m)").fetchall()}
@@ -702,7 +702,7 @@ def _load_live_candles_ro(
     if not db_path.exists():
         return []
     uri = f"file:{db_path.as_posix()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True, timeout=15.0)  # HDD multi-writer box: the 5s default starves into SQLITE_BUSY
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
@@ -742,7 +742,7 @@ def _load_funding_samples(
     if not db_path.exists():
         return []
     uri = f"file:{db_path.as_posix()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True, timeout=15.0)  # HDD multi-writer box: the 5s default starves into SQLITE_BUSY
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(

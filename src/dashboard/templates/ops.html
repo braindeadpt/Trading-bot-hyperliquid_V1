@@ -170,7 +170,7 @@ th { font-size: 10px; }
         <h1>Hyperliquid Bot · OPS</h1>
     </div>
     <div class="badges">
-        <a href="/" class="badge badge-dim" style="text-decoration:none;" title="Página principal">&larr; MAIN</a>
+        <a href="./" class="badge badge-dim" style="text-decoration:none;" title="Página principal">&larr; MAIN</a>
         <span class="badge badge-blue" id="mode-badge">PAPER</span>
         <span class="badge badge-green" id="status-badge">RUNNING</span>
         <span class="badge badge-dim" id="circuit-badge">CB: OFF</span>
@@ -519,11 +519,11 @@ function renderStrategies(data) {
         const classColor = classColors[stratClass] || "var(--muted)";
         const govTag = s.governor_disabled ? '<span style="color:var(--down);font-size:8px;margin-left:4px;">GOV-OFF</span>' : '';
         const sharpeStr = s.trades_30d > 0 ? `Sharpe ${s.sharpe_30d >= 0 ? "+" : ""}${s.sharpe_30d.toFixed(2)}` : '';
-        return `<div class="strategy-card ${enabled ? 'active' : 'inactive'}" onclick="showStrategyDetail('${s.name}')">
+        return `<div class="strategy-card ${enabled ? 'active' : 'inactive'}" onclick="showStrategyDetail('${escHtml(s.name)}')">
             <div class="strategy-name">${escHtml(s.name)} ${enabled ? "●" : "○"} ${govTag}</div>
             <div class="strategy-desc">${escHtml(s.description || "")}</div>
             <div style="margin-top:2px; font-size:9px; color:var(--dim);">
-                <span style="color:${classColor};font-weight:600;">${stratClass.toUpperCase()}</span>
+                <span style="color:${classColor};font-weight:600;">${escHtml(stratClass.toUpperCase())}</span>
                 | ${s.signals_today || 0} today
                 | 30d: ${s.trades_30d || 0} trades ${sharpeStr}
             </div>
@@ -959,8 +959,8 @@ async function showStrategyDetail(name) {
         if (data.error) { content.innerHTML = '<div class="muted" style="text-align:center;color:var(--down)">' + escHtml(data.error) + '</div>'; return; }
         const s = data.stats || {};
         let html = '<div class="stat-row"><span class="stat-label">Enabled</span><span class="stat-value" style="color:' + (data.enabled ? 'var(--up)' : 'var(--muted)') + '">' + (data.enabled ? 'YES' : 'NO') + '</span></div>';
-        html += '<div class="stat-row"><span class="stat-label">Description</span><span class="stat-value" style="font-weight:400;max-width:300px;text-align:right;">' + (data.description || "—") + '</span></div>';
-        html += '<div class="stat-row"><span class="stat-label">Params</span><span class="stat-value" style="font-weight:400;max-width:300px;text-align:right;font-family:monospace;font-size:10px;">' + JSON.stringify(data.params || {}) + '</span></div>';
+        html += '<div class="stat-row"><span class="stat-label">Description</span><span class="stat-value" style="font-weight:400;max-width:300px;text-align:right;">' + escHtml(data.description || "—") + '</span></div>';
+        html += '<div class="stat-row"><span class="stat-label">Params</span><span class="stat-value" style="font-weight:400;max-width:300px;text-align:right;font-family:monospace;font-size:10px;">' + escHtml(JSON.stringify(data.params || {})) + '</span></div>';
         if (data.note) {
             html += '<div class="muted" style="font-size:10px;margin-top:6px;line-height:1.35;">' + data.note + '</div>';
         }
@@ -1102,17 +1102,35 @@ pollAll = function pollAll() {
 if (!window.__hlOpsTimers) {
     window.__hlOpsTimers = true;
     let _pingStart = null;
-    setInterval(() => {
-        if (socket && socket.connected) {
-            _pingStart = Date.now();
-            socket.emit("ping", () => {
-                lastSocketLatency = Date.now() - _pingStart;
-                document.getElementById("latency-badge").textContent = lastSocketLatency + "ms";
-                document.getElementById("latency-badge").className = "badge " + (lastSocketLatency > 500 ? "badge-yellow" : "badge-blue");
-            });
-        }
-    }, 5000);
-    setInterval(pollAll, 5000);
+    // Managed polling (same contract as the main dashboard): network timers
+    // pause entirely while the tab is hidden and restart with an immediate
+    // refresh on return — a backgrounded /ops tab used to burn the same
+    // request rate forever.
+    const _opsTimers = { poll: null, ping: null };
+    function _opsStartPolling() {
+        if (_opsTimers.poll) return;
+        pollAll();
+        _opsTimers.poll = setInterval(pollAll, 5000);
+        _opsTimers.ping = setInterval(() => {
+            if (socket && socket.connected) {
+                _pingStart = Date.now();
+                socket.emit("ping", () => {
+                    lastSocketLatency = Date.now() - _pingStart;
+                    document.getElementById("latency-badge").textContent = lastSocketLatency + "ms";
+                    document.getElementById("latency-badge").className = "badge " + (lastSocketLatency > 500 ? "badge-yellow" : "badge-blue");
+                });
+            }
+        }, 5000);
+    }
+    function _opsStopPolling() {
+        clearInterval(_opsTimers.poll);
+        clearInterval(_opsTimers.ping);
+        _opsTimers.poll = _opsTimers.ping = null;
+    }
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) _opsStopPolling(); else _opsStartPolling();
+    });
+    if (!document.hidden) _opsStartPolling();
     setInterval(() => {
         if (statusUpdate.uptime_sec != null && statusReceivedAt > 0) {
             const s = statusUpdate.uptime_sec + Math.floor((Date.now() - statusReceivedAt) / 1000);

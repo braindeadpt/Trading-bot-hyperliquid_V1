@@ -32,12 +32,16 @@ DEFAULT_TEMPLATES = [
 
 _JINJA_EXPR = re.compile(r"\{\{[^}]*\}\}")
 _JINJA_STMT = re.compile(r"\{%[^%]*%\}")
-_SCRIPT_BLOCK = re.compile(r"<script>(.*?)</script>", re.S)
+# <script\b[^>]*> — attribute-bearing tags (type="module", defer, async)
+# still contain executable inline JS and must be checked; empty bodies are
+# dropped in extract_blocks so external <script src=...> tags (nothing to
+# lint) never reach node.
+_SCRIPT_BLOCK = re.compile(r"<script\b[^>]*>(.*?)</script>", re.S)
 
 
 def extract_blocks(path: Path) -> list:
     html = path.read_text(encoding="utf-8")
-    return _SCRIPT_BLOCK.findall(html)
+    return [b for b in _SCRIPT_BLOCK.findall(html) if b.strip()]
 
 
 def neutralize(block: str) -> str:

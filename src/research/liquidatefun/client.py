@@ -57,6 +57,10 @@ DEFAULT_TIMEOUT_S = 20.0
 DEFAULT_MAX_RETRIES = 3
 BACKOFF_BASE_S = 2.0
 BACKOFF_CAP_S = 60.0
+# Ceiling for server-supplied Retry-After: a hostile or broken server
+# sending Retry-After: 86400 must not park the daemon for a day. The
+# header is still respected — just never beyond this cap.
+RETRY_AFTER_CAP_S = 120.0
 # Frozen prereg §7.5/§7.6 — per-consumer sub-caps in one shared state file.
 # collect 850/day (recolha) + m5 150/day (M5 exploration) = the bot's
 # combined 1 000/day, half the key's 2 000/day 30-day plan; the other half
@@ -559,14 +563,16 @@ class LiquidateFunClient:
                 last_error = exc
                 logger.warning("liquidate.fun %s network error (%s), attempt %d/%d",
                                path, type(exc).__name__, attempt + 1, self._max_retries + 1)
-                self._backoff(attempt, None)
+                if attempt < self._max_retries:
+                    self._backoff(attempt, None)
                 continue
             if status in RETRY_STATUSES:
                 retry_after = _retry_after_seconds(resp_headers)
                 logger.warning("liquidate.fun %s HTTP %d, attempt %d/%d (Retry-After=%s)",
                                path, status, attempt + 1, self._max_retries + 1, retry_after)
                 last_error = LiquidateFunUnavailable(f"{path} HTTP {status}")
-                self._backoff(attempt, retry_after)
+                if attempt < self._max_retries:
+                    self._backoff(attempt, retry_after)
                 continue
             return status, resp_headers, body
         raise LiquidateFunUnavailable(
@@ -615,7 +621,7 @@ def _retry_after_seconds(headers: Dict[str, str]) -> Optional[float]:
     for key, value in headers.items():
         if key.lower() == "retry-after":
             try:
-                return float(value)
+                return min(float(value), RETRY_AFTER_CAP_S)
             except (TypeError, ValueError):
                 return None
     return None

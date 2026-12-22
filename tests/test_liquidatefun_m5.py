@@ -32,6 +32,7 @@ from src.research.liquidatefun.m5.engine import M5TradingEngine
 from src.research.liquidatefun.m5.features import FEATURE_NAMES
 from src.research.liquidatefun.m5.store import IsolationError, M5Store, assert_m5_path
 from src.research.liquidatefun.m5.tools import M5Tools, host_allowed, validate_sql
+import src.research.liquidatefun.m5.tools as tools_mod
 
 pytestmark = pytest.mark.unit
 
@@ -686,6 +687,76 @@ class TestTools:
             assert q is None, bad
             assert any(part in c for c in causes), (bad, causes)
 
+    def test_sql_gauntlet_evasion_variants(self, harness):
+        """Adversarial bypasses the regex-only validator allowed — each one
+        read sqlite_master (or worse) while appearing whitelisted."""
+        for bad, part in (
+            # comma join: second table invisible to table extraction
+            ("SELECT * FROM lf_trades, sqlite_master", "comma_join"),
+            # quoted identifier hid the table reference entirely
+            ('SELECT * FROM lf_trades WHERE x IN (SELECT 1 FROM "sqlite_master")',
+             "quoted_identifiers"),
+            ("SELECT * FROM `sqlite_master`", "quoted_identifiers"),
+            # comments split keywords / hide structure (SQLite: comment == whitespace)
+            ("SELECT * FROM/**/lf_trades", "comments_not_allowed"),
+            ("SELECT * FROM lf_trades -- trailing", "comments_not_allowed"),
+        ):
+            q, db, causes = validate_sql(bad)
+            assert q is None, bad
+            assert any(part in c for c in causes), (bad, causes)
+
+    def test_sql_outer_limit_must_bind(self):
+        """A LIMIT inside a subquery does not cap the outer scan — the cap
+        must bind the outer query or be appended."""
+        q, db, causes = validate_sql(
+            "SELECT * FROM (SELECT * FROM lf_trades LIMIT 5)")
+        assert q is not None
+        # rewritten with an OUTER limit appended after the closing paren
+        assert q.rstrip().endswith(f"LIMIT {200}") or " LIMIT " in q
+        outer = q[q.rfind(")"):]
+        assert "LIMIT" in outer.upper()
+        # a genuine outer limit is respected, not duplicated
+        q2, _, _ = validate_sql("SELECT * FROM lf_trades LIMIT 10")
+        assert q2.upper().count("LIMIT") == 1
+
+    def test_sql_select_column_list_commas_stay_legal(self):
+        """Commas in the SELECT list are not comma joins — the scanner must
+        not false-positive on ordinary projection."""
+        q, db, causes = validate_sql(
+            "SELECT model, symbol, pnl_net_usd FROM lf_trades LIMIT 10")
+        assert q is not None, causes
+        assert db == "paper"
+
+    def test_authorizer_denies_non_whitelisted_reads_end_to_end(self, harness):
+        """Even if a future validator regression lets a crafted query through,
+        the engine itself refuses the read — defense in depth, tested by
+        driving the authorizer directly against sqlite_master."""
+        import sqlite3 as sq
+        auth = tools_mod.make_readonly_authorizer(set(tools_mod.TABLE_DB))
+        # reading a whitelisted table: allowed
+        assert auth(sq.SQLITE_READ, "lf_trades", "model", "main", "") == sq.SQLITE_OK
+        # reading anything else: denied
+        for table in ("sqlite_master", "lf_m5_specs", "candles_1m"):
+            pass  # per-table membership is what matters, see below
+        assert auth(sq.SQLITE_READ, "sqlite_master", "sql", "main", "") == sq.SQLITE_DENY
+        # write-class actions: denied regardless of table
+        assert auth(sq.SQLITE_DELETE, "lf_trades", "", "main", "") == sq.SQLITE_DENY
+        assert auth(sq.SQLITE_INSERT, "lf_trades", "", "main", "") == sq.SQLITE_DENY
+
+    def test_sql_query_end_to_end_still_reads_whitelisted(self, harness):
+        tools = harness["tools"]
+        out = tools.sql_query("SELECT * FROM snapshot_cycles LIMIT 5")
+        assert out["ok"] is True, out
+        assert "rows" in out["result"] if "result" in out else "rows" in out
+
+    def test_host_allowed_port_pinning(self):
+        for bad in ("https://github.com:8443/x", "https://api.marin.community:22/x"):
+            ok, host = host_allowed(bad)
+            assert ok is False, bad
+        for good in ("https://github.com/x", "https://github.com:443/x"):
+            ok, host = host_allowed(good)
+            assert ok is True, good
+
     def test_propose_requires_real_backtest(self, harness):
         """Anti-fabrication: propose_spec with an invented backtest_id, or a
         backtest of a DIFFERENT spec, is a recorded rejection."""
@@ -1223,7 +1294,7 @@ class TestStartupDoneDerivation:
             ok = "true" if reading_ok else "false"
             store.insert_step(
                 session_uuid=uuid, step_n=10 + j, kind="tool", tool_name="web_fetch",
-                tool_args_json=json.dumps({"url": f"https://raw.githubusercontent.com/RitOnchain/x/{page}.md"}),
+                tool_args_json=json.dumps({"url": f"https://raw.githubusercontent.com/RitOnchain/awesome-claude-trading/main/backtesting/{page}.md"}),
                 tool_result_excerpt='{"ok": %s, "url": "u"}' % ok,
                 ts_ms=1700000000100 + j)
 
@@ -1247,6 +1318,29 @@ class TestStartupDoneDerivation:
         store = M5Store(db_path=tmp_path / "liquidatefun" / "m5" / "m5.db")
         self._seed_session(store, "good-session", reading_ok=True)
         assert self._make(store).startup_done() is True
+        store.close()
+
+    def test_reading_outside_allowlisted_repo_not_done(self, tmp_path):
+        """web_fetch 200s from a non-allowlisted repo must not count toward
+        startup_done — same provenance requirement as _track_reading."""
+        import json as _json
+        from src.research.liquidatefun.m5.store import M5Store
+        store = M5Store(db_path=tmp_path / "liquidatefun" / "m5" / "m5.db")
+        store.insert_session("off-repo", "startup", 1700000000000)
+        docs = ("strategy_audit", "research_backlog", "agents_md", "prereg")
+        for i, name in enumerate(docs):
+            store.insert_step(
+                session_uuid="off-repo", step_n=1 + i, kind="tool", tool_name="read_doc",
+                tool_args_json=_json.dumps({"name": name}),
+                tool_result_excerpt='{"ok": true, "doc": "%s"}' % name,
+                ts_ms=1700000000000 + i)
+        for j, page in enumerate(("pitfalls", "checklist")):
+            store.insert_step(
+                session_uuid="off-repo", step_n=10 + j, kind="tool", tool_name="web_fetch",
+                tool_args_json=_json.dumps({"url": f"https://raw.githubusercontent.com/RitOnchain/x/{page}.md"}),
+                tool_result_excerpt='{"ok": true, "url": "u"}',
+                ts_ms=1700000000100 + j)
+        assert self._make(store).startup_done() is False
         store.close()
 
     def test_broken_then_good_done(self, tmp_path):

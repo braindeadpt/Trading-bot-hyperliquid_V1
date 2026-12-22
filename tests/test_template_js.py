@@ -49,6 +49,21 @@ def test_extract_blocks_finds_inline_scripts():
         assert len(blocks) >= 1, f"{tpl.name}: no inline script blocks found"
 
 
+def test_extract_blocks_catches_attribute_bearing_scripts(tmp_path):
+    """Regression pin: <script type="module"> or <script defer> used to slip
+    through the attribute-less regex unvalidated; external src-only tags
+    (nothing to lint) must be dropped as empty."""
+    mod = _load_guardrail()
+    tpl = tmp_path / "t.html"
+    tpl.write_text(
+        '<script type="module">const a = 1;</script>'
+        '<script defer>const b = 2;</script>'
+        '<script src="ext.js"></script>'
+        '<script>const c = 3;</script>', encoding="utf-8")
+    blocks = mod.extract_blocks(tpl)
+    assert len(blocks) == 3  # module + defer + plain; NOT the src-only one
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 def test_templates_have_valid_js():
     proc = subprocess.run([sys.executable, str(SCRIPT)],

@@ -18,6 +18,21 @@ from src.utils.helpers import safe_float, safe_divide, clamp, utc_now
 
 logger = logging.getLogger(__name__)
 
+# asyncio holds only WEAK references to tasks — an unreferenced create_task
+# can be garbage-collected mid-execution ("Task was destroyed but it is
+# pending"), silently dropping the alert it carried. Strong references live
+# here until the callback discards them (the documented stdlib pattern).
+_BACKGROUND_TASKS: set = set()
+
+
+def _fire_and_forget(coro) -> None:
+    """create_task for fire-and-forget notifier coroutines, with the strong
+    reference the event loop itself refuses to keep."""
+    import asyncio
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+
 # Clock returning a timezone-aware UTC datetime (live: wall clock; backtest: sim).
 NowFn = Callable[[], datetime]
 
@@ -547,8 +562,7 @@ it is not used directly in the current implementation.
             f"{self._daily_drawdown_circuit_pct * 100:.2f}%"
         )
         try:
-            import asyncio
-            asyncio.create_task(
+            _fire_and_forget(
                 self._notifier.circuit_breaker(
                     reason=msg,
                     action="halt_entries" if self._daily_dd_halt_entries else "monitor",
@@ -823,8 +837,7 @@ it is not used directly in the current implementation.
             logger.error("DAILY STOP STREAK CIRCUIT: %s", msg)
             if self._notifier is not None:
                 try:
-                    import asyncio
-                    asyncio.create_task(
+                    _fire_and_forget(
                         self._notifier.circuit_breaker(
                             reason=msg,
                             action="New entries blocked until 00:00 UTC",
@@ -846,9 +859,9 @@ it is not used directly in the current implementation.
         # Notify via alert system (best-effort)
         if self._notifier is not None:
             try:
-                import asyncio
-                asyncio.create_task(
+                _fire_and_forget(
                     self._notifier.circuit_breaker(reason=reason, action="Trading halted")
+
                 )
             except Exception:
                 pass

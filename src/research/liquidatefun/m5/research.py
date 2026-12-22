@@ -234,7 +234,8 @@ def system_prompt(startup: bool, feature_names: tuple) -> str:
         f"{reading}"
         "\n"
         "DATA: Liquidate.Fun recorder rows exist since 2026-12-18"
-        " (snapshot/hl_orders/carry every 5 min, mids); the bot's own"
+        " (snapshot every 10 min, hl_orders every 15 min, carry hourly,"
+        " hl_mids every 5 min); the bot's own"
         " Hyperliquid 1m candles (candles_1m) go back much further —"
         " candle-only features can backtest older windows, LF-dependent"
         " features are simply None before recording began. Use list_data to"
@@ -255,8 +256,8 @@ def system_prompt(startup: bool, feature_names: tuple) -> str:
         " session ends), Liquidate.Fun 150 calls/day shared across sessions,"
         " 30 steps per session. Treat them as scarce: prefer sql_query over"
         " repeated lf_api calls — the recorder already archives LF data"
-        " locally every 5 minutes since 2026-12-18 and sql_query costs"
-        " nothing.\n"
+        " locally on fixed cadences (snapshot 10m, hl_orders 15m, carry 1h,"
+        " mids 5m) since 2026-12-18 and sql_query costs nothing.\n"
         "- Every spec change is recorded with your justification, sources,"
         " backtest and pitfalls answers, plus NAV/PnL at the moment of the"
         " change. Write justifications a skeptical reviewer can audit.\n"
@@ -330,6 +331,12 @@ class ResearchSession:
         self.tools.session_uuid = self.uuid
         outcome = "error"
         cause: Optional[str] = None
+        # True until the loop exits normally — an exception anywhere in the
+        # body leaves it set, the finally below skips its finish_session and
+        # run_one() becomes the single crash finisher (before this, both
+        # finished the session: run()'s finally wrote a misleading non-crash
+        # outcome and run_one overwrote it, two writes with conflicting data).
+        crashed = True
         messages: List[Dict[str, Any]] = [
             {"role": "system",
              "content": system_prompt(self.kind == "startup", FEATURE_NAMES)},
@@ -415,12 +422,14 @@ class ResearchSession:
             else:
                 outcome = "max_steps" if not self._spec_proposed_this_session() \
                     else "spec_proposed"
+            crashed = False  # loop exited normally — the finally may finish
         finally:
-            if outcome == "spec_proposed" or (outcome == "no_change" and self._spec_proposed_this_session()):
-                outcome = "spec_proposed"
-            self.store.finish_session(self.uuid, self._now_ms(), outcome,
-                                      self.steps, self.cost_usd,
-                                      self.tokens_in, self.tokens_out, cause)
+            if not crashed:
+                if outcome == "spec_proposed" or (outcome == "no_change" and self._spec_proposed_this_session()):
+                    outcome = "spec_proposed"
+                self.store.finish_session(self.uuid, self._now_ms(), outcome,
+                                          self.steps, self.cost_usd,
+                                          self.tokens_in, self.tokens_out, cause)
         return {"session_uuid": self.uuid, "kind": self.kind, "outcome": outcome,
                 "steps": self.steps, "cost_usd": self.cost_usd,
                 "tokens_in": self.tokens_in, "tokens_out": self.tokens_out,
@@ -532,13 +541,21 @@ class ResearchLoop:
             return session.run()
         except Exception as exc:  # noqa: BLE001 — a crashed session must never kill the loop
             logger.error("M5 session crashed: %s: %s", type(exc).__name__, exc)
-            try:
-                self.store.finish_session(session.uuid, self._now_ms(), "error",
-                                          session.steps, session.cost_usd,
-                                          session.tokens_in, session.tokens_out,
-                                          f"crash_{type(exc).__name__}")
-            except Exception:  # noqa: BLE001
-                pass
+            # Session.run()'s finally ALREADY finishes the session before the
+            # exception propagates — finishing here again would overwrite the
+            # accurate outcome with a blanket "error". Only close sessions the
+            # crash caught mid-flight, before run()'s own cleanup engaged.
+            already_finished = self.store.connect().execute(
+                "SELECT 1 FROM lf_m5_sessions WHERE session_uuid=?"
+                " AND status='finished'", (session.uuid,)).fetchone()
+            if not already_finished:
+                try:
+                    self.store.finish_session(session.uuid, self._now_ms(), "error",
+                                              session.steps, session.cost_usd,
+                                              session.tokens_in, session.tokens_out,
+                                              f"crash_{type(exc).__name__}")
+                except Exception:  # noqa: BLE001
+                    pass
             return {"outcome": "error", "cause": f"crash_{type(exc).__name__}"}
 
     def startup_done(self) -> bool:
@@ -569,6 +586,11 @@ class ResearchLoop:
             if r["tool_name"] == "read_doc" and args.get("name") in STARTUP_READING_DOCS:
                 done.add(f"doc:{args['name']}")
             if r["tool_name"] == "web_fetch" and isinstance(args.get("url"), str):
+                # same provenance requirement as _track_reading: any allowlisted
+                # host can serve a URL containing 'pitfalls'/'checklist' — the
+                # reading only counts from the canonical repository.
+                if "raw.githubusercontent.com/RitOnchain/awesome-claude-trading" not in args["url"]:
+                    continue
                 if "pitfalls" in args["url"]:
                     done.add("web:pitfalls")
                 if "checklist" in args["url"]:

@@ -183,7 +183,7 @@ th { font-size: 10px; }
             <button class="vtab active" id="vtab-main" role="tab" aria-selected="true" aria-controls="view-main" onclick="switchView('main')">Principal</button>
             <button class="vtab" id="vtab-adv" role="tab" aria-selected="false" aria-controls="view-advanced" onclick="switchView('adv')">Avançado</button>
         </span>
-        <a href="/ops" class="badge badge-dim" style="text-decoration:none;" title="Logs · feeds · sistema">OPS →</a>
+        <a href="ops" class="badge badge-dim" style="text-decoration:none;" title="Logs · feeds · sistema">OPS →</a>
     </div>
 </div>
 
@@ -1299,16 +1299,16 @@ function renderDecisionFeed(data) {
               (s.trade_pnl_usd >= 0 ? '+' : '') + '$' + fmtNum(s.trade_pnl_usd) + '</span>'
             : "";
         const tradeTxt = s.trade_id != null
-            ? ' <span class="dim">#' + s.trade_id + ' ' + (s.trade_status || '') + '</span>' + pnlTxt
+            ? ' <span class="dim">#' + s.trade_id + ' ' + escHtml(s.trade_status || '') + '</span>' + pnlTxt
             : "";
         const confTxt = s.confidence != null ? ' <span class="dim">' + (s.confidence * 100).toFixed(0) + '%</span>' : "";
-        const det = s.stage_detail ? ' <span class="dim">' + s.stage_detail + '</span>' : "";
+        const det = s.stage_detail ? ' <span class="dim">' + escHtml(s.stage_detail) + '</span>' : "";
         return `<div class="stream-item">
             <span class="stream-time">${fmtDate(s.ts)}</span>
             <span class="stream-symbol">${escHtml(s.symbol)}</span>
-            <span class="${sideClass}">${(s.side || "--").toUpperCase()}</span>
-            <span class="muted">${s.strategy || "?"}${confTxt}</span>
-            <span class="pill ${stagePill[s.stage] || "pill-pending"}">${(s.stage || "emitted").toUpperCase()}</span>${det}${tradeTxt}
+            <span class="${sideClass}">${escHtml((s.side || "--").toUpperCase())}</span>
+            <span class="muted">${escHtml(s.strategy || "?")}${confTxt}</span>
+            <span class="pill ${stagePill[s.stage] || "pill-pending"}">${escHtml((s.stage || "emitted").toUpperCase())}</span>${det}${tradeTxt}
         </div>`;
     }).join('');
 }
@@ -1697,7 +1697,7 @@ function renderTrades(data) {
         const ivTip = ivTipTxt(t.iv_percentile, t.iv_threshold, t.iv_class);
         const liqBadge = t.exit_reason === "liquidation_stop_out"
             ? '<span class="pill pill-liq" style="color:var(--down);font-weight:600;" title="Flush de liquidações validou o side — stop-out forçado">LIQ STOP-OUT</span>'
-            : (t.exit_reason || (isOpen ? "● Active" : ""));
+            : escHtml(t.exit_reason || (isOpen ? "● Active" : ""));
         return `<tr style="${isOpen ? 'background:rgba(0,229,255,0.03);' : ''}" title="Funding paid: $${fund.toFixed(4)} · ${ivTip}">
             <td class="muted tiny">${entryTime}</td>
             <td><span class="highlight" title="${escHtml(t.symbol)}">${escHtml(fmtSym(t.symbol))}</span></td>
