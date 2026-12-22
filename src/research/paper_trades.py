@@ -800,12 +800,45 @@ def _resmom_card(now_ms: int) -> Dict[str, Any]:
             card["apy"] = round(
                 ((series[-1][1] / _RESMOM_NOTIONAL) ** (_MS_YEAR / span)
                  - 1.0) * 100.0, 2)
+        # BIN is the prereg's descriptive Binance reference arm — summed
+        # up beside (never inside) the registered arm-A headline numbers.
+        bin_arm = arms.get("BIN") or {}
+        bin_nav_last = bin_arm.get("nav")
+        bin_pct = (
+            round((float(bin_nav_last) / 10_000.0 - 1.0) * 100.0, 3)
+            if bin_nav_last is not None else None
+        )
+        card["descriptive_bin"] = {
+            "arm": "BIN", "n_open": bin_arm.get("n_open", 0),
+            "nav_usd": bin_nav_last, "net_pct": bin_pct,
+        }
+
+        # A failed primary rebalance is an ops emergency, not a data
+        # state — surface it as error regardless of heartbeat freshness
+        # (ported from main PR#16; the daemon poisons hb_ts_ms too).
+        failed_row = con.execute(
+            "SELECT v FROM resmom_meta WHERE k='rebalance_failed_A'"
+        ).fetchone()
+        if failed_row and failed_row["v"]:
+            card["state"] = "error"
+            card["state_detail"] = "rebalance A falhou (0 fills)"
+            _mark_apy_reliability(card)
+            return card
         last_ts = con.execute(
             "SELECT MAX(entry_ms) ts FROM resmom_positions").fetchone()["ts"]
-        # Heartbeat = freshest nav of ANY arm (daemon liveness); the
-        # headline numbers above stay arm-A only.
+        # Heartbeat: daemon-written hb_ts_ms (poisoned to 0 on failure)
+        # when present; freshest nav of ANY arm otherwise. Headline
+        # numbers above stay arm-A only.
+        hb_row = con.execute(
+            "SELECT v FROM resmom_meta WHERE k='hb_ts_ms'"
+        ).fetchone()
+        hb_meta = (
+            int(hb_row["v"])
+            if hb_row and str(hb_row["v"]).isdigit() and int(hb_row["v"]) > 0
+            else None
+        )
         navs_last = [v[-1][0] for v in nav_by_arm.values() if v]
-        hb = max(navs_last) if navs_last else last_ts
+        hb = hb_meta or (max(navs_last) if navs_last else last_ts)
         if hb is None:
             # Newborn shadow (first nav snapshot may lag deploy) — flag as
             # starting, not error.
@@ -813,6 +846,11 @@ def _resmom_card(now_ms: int) -> Dict[str, Any]:
         else:
             card["state"], card["state_detail"] = _age_state(
                 hb, card["n_open"] > 0, now_ms, _STALE_RESMOM)
+        if bin_arm.get("n_open", 0) > 0 and bin_pct is not None:
+            card["state_detail"] = (
+                f"{card['state_detail']} · ref BIN (desc): "
+                f"{bin_arm['n_open']}p ({bin_pct:+.2f}%)"
+            )
         _mark_apy_reliability(card)
         return card
     except Exception:  # noqa: BLE001
@@ -822,15 +860,22 @@ def _resmom_card(now_ms: int) -> Dict[str, Any]:
 
 
 def _resmom_detail(now_ms: int) -> Dict[str, Any]:
-    out: Dict[str, Any] = {"open": [], "closed": [], "equity": [], "dd": []}
+    out: Dict[str, Any] = {
+        "open": [], "closed": [], "equity": [], "dd": [],
+        "descriptive_bin": {"open": [], "nav": []},
+    }
     con = _ro(_RESEARCH / "resmom_shadow.db")
     if con is None:
         return out
     try:
+        # Primary lists are the registered arm A only — the descriptive
+        # BIN reference legs surface in their own block below, never
+        # mixed into the experiment's positions (PR#16 contract).
         for p in con.execute(
                 "SELECT arm, symbol, side, weight, qty, entry_px, entry_ms,"
                 " funding_usd FROM resmom_positions"
-                " WHERE status='open' ORDER BY arm, symbol").fetchall():
+                " WHERE arm='A' AND status='open'"
+                " ORDER BY arm, symbol").fetchall():
             out["open"].append({
                 "arm": p["arm"],
                 "symbol": p["symbol"], "side": p["side"],
@@ -839,7 +884,7 @@ def _resmom_detail(now_ms: int) -> Dict[str, Any]:
         for p in con.execute(
                 "SELECT arm, symbol, side, qty, entry_px, exit_px, pnl_usd,"
                 " funding_usd, entry_ms, exit_ms, close_reason"
-                " FROM resmom_positions WHERE status='closed'"
+                " FROM resmom_positions WHERE arm='A' AND status='closed'"
                 " ORDER BY exit_ms DESC LIMIT 200").fetchall():
             out["closed"].append({
                 "arm": p["arm"],
@@ -849,6 +894,20 @@ def _resmom_detail(now_ms: int) -> Dict[str, Any]:
                 "funding_usd": p["funding_usd"], "fees_usd": None,
                 "entry_ms": p["entry_ms"], "exit_ms": p["exit_ms"],
                 "reason": p["close_reason"]})
+        for p in con.execute(
+                "SELECT symbol, side, qty, entry_px, entry_ms, funding_usd"
+                " FROM resmom_positions"
+                " WHERE arm='BIN' AND status='open'").fetchall():
+            out["descriptive_bin"]["open"].append({
+                "symbol": p["symbol"], "side": p["side"],
+                "size": p["qty"], "entry": p["entry_px"],
+                "funding_usd": p["funding_usd"], "entry_ms": p["entry_ms"]})
+        bin_nav = con.execute(
+            "SELECT ts_ms, nav_usd FROM resmom_nav"
+            " WHERE arm='BIN' ORDER BY ts_ms").fetchall()
+        out["descriptive_bin"]["nav"] = [
+            (int(m["ts_ms"]), float(m["nav_usd"])) for m in bin_nav
+        ]
         # Headline equity/drawdown = registered arm A only.
         nav = con.execute(
             "SELECT ts_ms, nav_usd, dd_pct FROM resmom_nav WHERE arm=?"
