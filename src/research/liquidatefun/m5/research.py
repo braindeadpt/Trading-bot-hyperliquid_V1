@@ -105,7 +105,10 @@ SPEC_JSON_SCHEMA_DESC = (
     " entries ({long?: {logic: 'all'|'any', conditions: [{feature, op, value}, ...1-6]},"
     " short?: same} — at least one side non-empty), exit ({sl_pct 0.3-3.0,"
     " tp_pct 0.3-6.0, hold_hours 0.25-24}). feature must be one of the closed"
-    f" registry; op one of {list(OPERATORS)}; value a finite number.")
+    f" registry; op one of {list(OPERATORS)}; value a finite number."
+    " cadence_minutes is the REAL entry grid: entries are evaluated only"
+    " when the wall clock is an exact multiple of it since 00:00 UTC (max"
+    " 1440); exits (SL/TP/hold) are evaluated every cycle regardless.")
 
 
 def tool_schemas() -> List[Dict[str, Any]]:

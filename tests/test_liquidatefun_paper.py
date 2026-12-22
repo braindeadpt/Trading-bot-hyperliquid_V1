@@ -1013,3 +1013,42 @@ class TestDataGap:
         assert pos is not None
         assert pos["missing_candles"] == 3  # lifetime — not 3+3+3
         assert pos["max_gap_min"] == 3
+
+
+@pytest.mark.unit
+def test_open_position_unique_across_connections(tmp_path):
+    """Two independent PaperLedger connections on the same file (the lf-paper
+    and lf-m5 multi-process shape) cannot both open the same model+symbol —
+    the second is refused by the database itself, not just the in-process
+    check."""
+    from src.research.liquidatefun.paper import PaperLedger
+
+    db = tmp_path / "paper.db"
+    led_a = PaperLedger(db_path=db)
+    led_b = PaperLedger(db_path=db)
+    assert led_a.open_position("M1", "BTC", "long", 1_000_000, 40000.0) is not None
+    assert led_b.open_position("M1", "BTC", "long", 1_000_000, 40000.0) is None
+    rows = list(led_a.connect().execute(
+        "SELECT id FROM lf_positions WHERE model='M1' AND symbol='BTC'"
+        " AND status='open'"))
+    assert len(rows) == 1
+    # different symbol and different model still open fine through the
+    # same unique index
+    assert led_b.open_position("M1", "ETH", "long", 1_000_000, 2000.0) is not None
+    assert led_b.open_position("M5", "BTC", "long", 1_000_000, 40000.0) is not None
+
+
+@pytest.mark.unit
+def test_open_position_reopens_after_close_across_connections(tmp_path):
+    """The partial index only covers status='open' — after a close, the same
+    model+symbol opens again even with the closed rows still in the table."""
+    from src.research.liquidatefun.paper import PaperLedger
+
+    db = tmp_path / "paper.db"
+    led = PaperLedger(db_path=db)
+    pid = led.open_position("M1", "BTC", "long", 1_000_000, 40000.0)
+    assert pid is not None
+    pos = led.get_open_position("M1", "BTC")
+    led.close_position(pos, 2_000_000, 40100.0, "tp", 0.0, [], 0)
+    assert led.get_open_position("M1", "BTC") is None
+    assert led.open_position("M1", "BTC", "long", 3_000_000, 40000.0) is not None
