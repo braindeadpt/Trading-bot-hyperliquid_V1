@@ -554,6 +554,58 @@ def test_low_estimated_credit_alerts_once_per_day(tmp_path):
     agent.close()
 
 
+def test_low_credit_alert_sums_m4_and_m5_shared_credit(tmp_path):
+    """The $30 Marin credit is shared: M5 session costs must count toward the
+    alert estimate — M4-only accounting overstates the remaining balance."""
+    import sqlite3 as _sq
+    seed_world(tmp_path)
+    messages = []
+    client = FakeMarin()
+    # initial credit chosen so M4-only cost stays comfortably above the alert
+    # threshold, but M4+M5 combined crosses it
+    agent = LiquidateFunAgent(
+        client, db_path=tmp_path / "paper.db",
+        recorder_db=tmp_path / "recorder.db",
+        prompt_path=Path("prompts/lf_agent_v1.md"),
+        now_ms=lambda: T0 + 5_000,
+        notifier=messages.append,
+        initial_credit_usd=5.05)
+    # seed m5.db with session costs that push the combined total over the line
+    m5_dir = tmp_path / "m5"
+    m5_dir.mkdir(exist_ok=True)
+    con = _sq.connect(str(m5_dir / "m5.db"))
+    con.execute("CREATE TABLE lf_m5_sessions (cost_usd REAL)")
+    con.execute("INSERT INTO lf_m5_sessions VALUES (4.9)")
+    con.commit()
+    con.close()
+    m4_spend = agent._m5_cost_usd()
+    assert m4_spend == 4.9  # the reader sees the M5 half
+    agent.decide_once()
+    assert len(messages) == 1
+    assert "M4+M5" in messages[0] and "M5 4.9" in messages[0]
+    agent.close()
+
+
+def test_m5_cost_fail_soft_when_db_missing_or_migrating(tmp_path):
+    """A missing/malformed m5.db degrades to M4-only accounting — it must
+    never crash a decision cycle nor suppress the alert permanently."""
+    seed_world(tmp_path)
+    client = FakeMarin()
+    agent = LiquidateFunAgent(
+        client, db_path=tmp_path / "paper.db",
+        recorder_db=tmp_path / "recorder.db",
+        prompt_path=Path("prompts/lf_agent_v1.md"),
+        now_ms=lambda: T0 + 5_000,
+        notifier=lambda m: None,
+        initial_credit_usd=5.0)
+    assert agent._m5_cost_usd() == 0.0  # no m5/ directory at all
+    m5_dir = tmp_path / "m5"
+    m5_dir.mkdir(exist_ok=True)
+    (m5_dir / "m5.db").write_bytes(b"not a sqlite database")
+    assert agent._m5_cost_usd() == 0.0  # corrupt — fail soft, no raise
+    agent.close()
+
+
 def test_agent_module_imports_no_orders_or_execution_client():
     tree = ast.parse(Path("src/research/liquidatefun/agent.py").read_text(encoding="utf-8"))
     imported = []

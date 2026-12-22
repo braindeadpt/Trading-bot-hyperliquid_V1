@@ -201,6 +201,7 @@ class Database:
                 self._local.connection = sqlite3.connect(
                     f"file:{self.db_path.as_posix()}?mode=ro",
                     uri=True,
+                    timeout=15.0,  # read-only but still queued behind writers on HDD
                     detect_types=sqlite3.PARSE_DECLTYPES,
                     check_same_thread=False,
                 )

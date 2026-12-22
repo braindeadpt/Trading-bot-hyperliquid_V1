@@ -205,6 +205,32 @@ class TestLiquidateFunRetries:
             client.snapshot("BTC")
         assert len(transport.calls) == 3  # initial + 2 retries
 
+    def test_no_sleep_after_final_failed_attempt(self, tmp_path):
+        """The loop used to sleep THEN raise — pointless latency pinned down
+        by the daemon on every outage. After the last attempt it must raise
+        immediately."""
+        sleeps: List[float] = []
+        transport = FakeTransport([(503, {}, b"capacity")])
+        client = make_client(tmp_path, transport, max_retries=2,
+                             sleep=sleeps.append)
+        with pytest.raises(LiquidateFunUnavailable):
+            client.snapshot("BTC")
+        assert len(transport.calls) == 3
+        # sleeps only between attempts: 2 gaps for 3 attempts, never 3
+        assert len(sleeps) == 2
+
+    def test_retry_after_capped_at_120s(self, tmp_path):
+        """A hostile/misconfigured Retry-After: 86400 must not park the
+        daemon for a day — the header is respected up to the cap."""
+        sleeps: List[float] = []
+        transport = FakeTransport([
+            (429, {"Retry-After": "86400"}, b"limited"),
+            (200, {}, ok_body(fake_snapshot_payload())),
+        ])
+        client = make_client(tmp_path, transport, sleep=sleeps.append)
+        client.snapshot("BTC")
+        assert sleeps and sleeps[0] <= 120.0
+
     def test_network_error_retried(self, tmp_path):
         transport = FakeTransport([
             urllib.error.URLError("connection reset"),

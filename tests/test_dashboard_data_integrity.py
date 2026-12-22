@@ -295,8 +295,10 @@ def test_eta_after_expiry_is_flagged_not_flat():
 def test_symbols_display_normalised_in_desk_tables():
     html = _template()
     assert "function fmtSym(sym)" in html
-    assert "${fmtSym(t.symbol)}" in html
-    assert "${fmtSym(p.symbol)}" in html
+    # fmtSym output is HTML-escaped at render time (stored-XSS sweep) —
+    # the pin is on fmtSym being applied in the desk tables, escaped or not
+    assert "${escHtml(fmtSym(t.symbol))}" in html
+    assert "${escHtml(fmtSym(p.symbol))}" in html
 
 
 # -- socket resilience contracts (PR5) — template pins -----------------------

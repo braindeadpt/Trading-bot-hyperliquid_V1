@@ -205,7 +205,7 @@ def open_readonly(db_path: Path, *, fast: bool = False) -> sqlite3.Connection:
     if not db_path.exists():
         raise FileNotFoundError(f"DB not found: {db_path}")
     uri = f"file:{db_path.as_posix()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True, timeout=15.0)
     if fast:
         # Verification-only speedups: identical results, less disk pain.
         # integrity_check walks every b-tree page — effectively random I/O
@@ -263,7 +263,7 @@ def snapshot_sqlite_consistent(src: Path, dest: Path) -> None:
     for side in (dest.with_name(dest.name + "-wal"), dest.with_name(dest.name + "-shm")):
         side.unlink(missing_ok=True)
     src_conn = open_readonly(src)
-    dest_conn = sqlite3.connect(str(dest))
+    dest_conn = sqlite3.connect(str(dest), timeout=30.0)  # backup writer contends with live writers on the same HDD
     try:
         src_conn.backup(dest_conn)
         dest_conn.commit()

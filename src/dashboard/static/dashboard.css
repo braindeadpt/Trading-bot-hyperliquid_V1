@@ -11,7 +11,7 @@
     --border: #30363d;
     --text: #c9d1d9;
     --muted: #8b949e;
-    --dim: #6e7681;
+    --dim: #818c99;
     --up: #3fb950;
     --down: #f85149;
     --accent: #58a6ff;
@@ -581,7 +581,7 @@ details.fold .panel { max-height: none; }
     --text: #d3dae3;
     --text-strong: #e8edf3;
     --muted: #8b949e;
-    --dim: #6e7681;
+    --dim: #818c99;
     --mono: 'SF Mono', 'Cascadia Mono', 'Consolas', monospace;
 }
 
@@ -746,17 +746,8 @@ body { padding: 8px 14px 12px; font-size: 12.5px; line-height: 1.35; }
 }
 
 /* ── modal tweaks ── */
-.modal-overlay .modal { border-radius: 10px; }
+.modal-overlay .modal-box { border-radius: 10px; }
 
-/* ── responsivo ── */
-@media (max-width: 720px) {
-    body { padding: 6px 8px 10px; }
-    .hero { gap: 18px; padding: 8px 2px; }
-    .hero-value { font-size: 21px; }
-    .hero-value-mid { font-size: 16px; }
-    .strat-grid { grid-template-columns: 1fr; }
-    .closed-row { grid-template-columns: 1fr auto; row-gap: 2px; }
-}
 
 
 /* ═══ v2.1 — layout: distribuição e alinhamento ═══ */
@@ -776,3 +767,32 @@ body { padding: 8px 14px 12px; font-size: 12.5px; line-height: 1.35; }
 
 /* alinhamento transversal: todas as secções partilham a mesma margem esquerda */
 .section-label { padding-left: 2px; }
+
+/* ── a11y: keyboard focus + reduced motion ── */
+:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+.strat-card:focus-visible, .closed-row:focus-visible, .lfm-card-head:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+    }
+}
+
+/* ── responsivo — LAST so the mobile adaptations win the cascade over the
+   v2.x layout rules above (same specificity, media blocks do not add any) ── */
+@media (max-width: 720px) {
+    body { padding: 6px 8px 10px; }
+    .hero { gap: 18px; padding: 8px 2px; }
+    .hero-value { font-size: 21px; }
+    .hero-value-mid { font-size: 16px; }
+    .strat-grid { grid-template-columns: 1fr; }
+    .closed-row { grid-template-columns: 1fr auto; row-gap: 2px; }
+}

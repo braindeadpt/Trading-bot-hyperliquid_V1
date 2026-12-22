@@ -6,7 +6,6 @@
 <title>Hyperliquid Trading Bot Dashboard</title>
 <script src="socket.io.min.js"></script>
 <script src="static/lightweight-charts.standalone.production.js"></script>
-<link rel="stylesheet" href="static/dashboard.css?v=20">
 <style>
 /* Inline fallback — guaranteed to apply */
 :root {
@@ -16,7 +15,7 @@
     --border: #30363d;
     --text: #c9d1d9;
     --muted: #8b949e;
-    --dim: #6e7681;
+    --dim: #818c99;
     --up: #3fb950;
     --down: #f85149;
     --accent: #58a6ff;
@@ -162,6 +161,7 @@ th { font-size: 10px; }
 .panel-header { height: 28px; min-height: 28px; font-size: 11px; }
 @media (max-width: 900px) { .g-3 { grid-column: span 12; } }
 </style>
+<link rel="stylesheet" href="static/dashboard.css?v=22">
 </head>
 <body>
 
@@ -180,10 +180,10 @@ th { font-size: 10px; }
         <span class="badge badge-purple" id="uptime-badge">00:00:00</span>
         <span class="badge badge-blue" id="latency-badge">--ms</span>
         <span class="view-tabs" role="tablist">
-            <button class="vtab active" id="vtab-main" onclick="switchView('main')">Principal</button>
-            <button class="vtab" id="vtab-adv" onclick="switchView('adv')">Avançado</button>
+            <button class="vtab active" id="vtab-main" role="tab" aria-selected="true" aria-controls="view-main" onclick="switchView('main')">Principal</button>
+            <button class="vtab" id="vtab-adv" role="tab" aria-selected="false" aria-controls="view-advanced" onclick="switchView('adv')">Avançado</button>
         </span>
-        <a href="/ops" class="badge badge-dim" style="text-decoration:none;" title="Logs · feeds · sistema">OPS →</a>
+        <a href="ops" class="badge badge-dim" style="text-decoration:none;" title="Logs · feeds · sistema">OPS →</a>
     </div>
 </div>
 
@@ -283,6 +283,7 @@ th { font-size: 10px; }
     <div class="panel-body" id="lfm-body">
         <span class="muted">Waiting...</span>
     </div>
+    <div class="panel-body" id="lfm-nav" style="border-top:1px solid var(--border);padding-top:8px;"></div>
 </div>
 
 <!-- FEED ÚNICO — últimas trades de todas as estratégias -->
@@ -357,7 +358,7 @@ th { font-size: 10px; }
             <div class="gate-sub dim" id="gate-strats">—</div>
         </div>
         <div class="gate-criteria" id="gate-criteria">
-            <div class="gate-crit muted" style="grid-column:1/-1;">Loading gate…</div>
+            <div class="gate-crit muted" style="grid-column:1/-1;">A carregar gate…</div>
         </div>
         <div class="gate-right">
             <div class="gate-right-label dim">Window</div>
@@ -551,7 +552,7 @@ th { font-size: 10px; }
                         </tr>
                     </thead>
                     <tbody id="positions-tbody">
-                        <tr><td colspan="12" class="muted" style="text-align:center;">No positions</td></tr>
+                        <tr><td colspan="12" class="muted" style="text-align:center;">Sem posições</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -612,7 +613,7 @@ th { font-size: 10px; }
                 </div>
             </div>
             <div class="panel-body">
-                <div id="chart-container"><span class="muted" style="text-align:center;display:block;padding:100px 0;">Loading chart...</span></div>
+                <div id="chart-container"><span class="muted" style="text-align:center;display:block;padding:100px 0;">A carregar gráfico…</span></div>
             </div>
         </div>
     </div>
@@ -627,7 +628,7 @@ th { font-size: 10px; }
                 <span class="dim">sinal → decisão de risco → execução · últimos 40</span>
             </div>
             <div class="panel-body" style="padding:4px 6px; overflow-y:auto;">
-                <div id="decision-feed-list" class="stream-list"><span class="muted">No signals yet</span></div>
+                <div id="decision-feed-list" class="stream-list"><span class="muted">Ainda sem sinais</span></div>
             </div>
         </div>
     </div>
@@ -717,11 +718,22 @@ th { font-size: 10px; }
 const AUTH_REQUIRED = {{ auth_required|default(false)|tojson }};
 const DASHBOARD_SYMBOLS = {{ symbols|default(["BTC", "ETH", "SOL"])|tojson }};
 
+function escHtml(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+}
+
 function getDashboardToken() {
     const params = new URLSearchParams(window.location.search);
     const fromUrl = params.get("token");
     if (fromUrl) {
         sessionStorage.setItem("dashboard_token", fromUrl);
+        // strip the token from the URL bar — it must not linger in history,
+        // screenshots or referrer headers
+        params.delete("token");
+        const q = params.toString();
+        history.replaceState(null, "", window.location.pathname + (q ? "?" + q : "") + window.location.hash);
         return fromUrl;
     }
     return sessionStorage.getItem("dashboard_token") || "";
@@ -819,8 +831,11 @@ function switchView(v) {
     const isMain = v !== "adv";
     main.hidden = !isMain;
     adv.hidden = isMain;
-    if (tm) tm.classList.toggle("active", isMain);
-    if (ta) ta.classList.toggle("active", !isMain);
+    if (tm) { tm.classList.toggle("active", isMain); tm.setAttribute("aria-selected", isMain ? "true" : "false"); }
+    if (ta) { ta.classList.toggle("active", !isMain); ta.setAttribute("aria-selected", isMain ? "false" : "true"); }
+    if (!isMain && !chartInitialized) {
+        setTimeout(initChart, 50);
+    }
 }
 // Replaced inside bindSocketHandlers so REST poll can see nested render* fns.
 let pollAll = function () {};
@@ -986,7 +1001,7 @@ function renderRegime(data) {
     const adx = data && data.adx_per_symbol ? data.adx_per_symbol : {};
     const symbols = Object.keys(regime);
     if (!symbols.length) {
-        div.innerHTML = '<div class="muted" style="text-align:center;padding:20px 0;">No data yet</div>';
+        div.innerHTML = '<div class="muted" style="text-align:center;padding:20px 0;">Ainda sem dados</div>';
         return;
     }
     div.innerHTML = symbols.map(sym => {
@@ -1076,7 +1091,7 @@ function renderShadowPanel(payload) {
     const sc = document.getElementById("shadow-count");
     if (sc) sc.textContent = rows.length ? "(" + rows.length + ")" : "";
     if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="muted">No shadow strategies</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="muted">Sem estratégias shadow</td></tr>';
         return;
     }
     tbody.innerHTML = rows.map(r => {
@@ -1143,9 +1158,9 @@ function renderPaperLedger(payload) {
         const nTxt = (r.n != null ? r.n : "—") + "/" + (r.n_readout != null ? r.n_readout : "—");
         const st = r.prereg_state || "—";
         const stCls = /KILL|DEAD|FAIL/i.test(st) ? "down" : (/sealed|PASS|WORTH/i.test(st) ? "dim" : "");
-        const det = r.detail ? `<div class="dim" style="font-size:9px;font-weight:400;">${r.detail}</div>` : "";
+        const det = r.detail ? `<div class="dim" style="font-size:9px;font-weight:400;">${escHtml(r.detail)}</div>` : "";
         return `<tr>
-            <td class="highlight">${r.name}<div class="dim" style="font-size:9px;font-weight:400;">${r.kind}</div>${det}</td>
+            <td class="highlight">${escHtml(r.name)}<div class="dim" style="font-size:9px;font-weight:400;">${escHtml(r.kind)}</div>${det}</td>
             <td class="${stCls}">${st}</td>
             <td class="num">${nTxt}</td>
             <td>${fd(r.readout_ms)}</td>
@@ -1191,8 +1206,8 @@ function renderHypotheses(payload) {
             detailTxt = `<div class="dim" style="font-size:9px;font-weight:400;margin-top:2px;">fill ${fr(dt.fill && dt.fill.spot)}s ${fr(dt.fill && dt.fill.perp)}p (≥20/perna, <40% mata) · open ${st.open || 0} closed ${st.closed || 0} aborted ${st.aborted || 0} · liq ${dt.liquidations} delev ${dt.deleverages} · unlegged ${dt.unlegged_intervals}+${dt.unlegged_unwinds} gap×${dt.gap_unverified_eps}${gaps ? " · gap hj: " + gaps : ""} · custo §6.1: ${dt.cost_check}${kill}</div>`;
         }
         return `<tr>
-            <td class="highlight"${cutoffTip}>${h.name}${detailTxt}</td>
-            <td class="${stateCls}">${h.state}</td>
+            <td class="highlight"${cutoffTip}>${escHtml(h.name)}${detailTxt}</td>
+            <td class="${stateCls}">${escHtml(h.state)}</td>
             <td class="num">${nTxt}</td>
             <td class="num">${h.n_clustered != null ? h.n_clustered : "—"}</td>
             <td class="num">${h.rate_per_day != null ? h.rate_per_day.toFixed(2) : "—"}</td>
@@ -1272,7 +1287,7 @@ function renderDecisionFeed(data) {
     const div = document.getElementById("decision-feed-list");
     if (!div) return;
     const rows = Array.isArray(data) ? data : ((data && data.rows) || []);
-    if (!rows.length) { div.innerHTML = '<span class="muted">No signals yet</span>'; return; }
+    if (!rows.length) { div.innerHTML = '<span class="muted">Ainda sem sinais</span>'; return; }
     const stagePill = {
         executed: "pill-executed", pending: "pill-pending",
         rejected: "pill-rejected", emitted: "pill-pending",
@@ -1284,16 +1299,16 @@ function renderDecisionFeed(data) {
               (s.trade_pnl_usd >= 0 ? '+' : '') + '$' + fmtNum(s.trade_pnl_usd) + '</span>'
             : "";
         const tradeTxt = s.trade_id != null
-            ? ' <span class="dim">#' + s.trade_id + ' ' + (s.trade_status || '') + '</span>' + pnlTxt
+            ? ' <span class="dim">#' + s.trade_id + ' ' + escHtml(s.trade_status || '') + '</span>' + pnlTxt
             : "";
         const confTxt = s.confidence != null ? ' <span class="dim">' + (s.confidence * 100).toFixed(0) + '%</span>' : "";
-        const det = s.stage_detail ? ' <span class="dim">' + s.stage_detail + '</span>' : "";
+        const det = s.stage_detail ? ' <span class="dim">' + escHtml(s.stage_detail) + '</span>' : "";
         return `<div class="stream-item">
             <span class="stream-time">${fmtDate(s.ts)}</span>
-            <span class="stream-symbol">${s.symbol}</span>
-            <span class="${sideClass}">${(s.side || "--").toUpperCase()}</span>
-            <span class="muted">${s.strategy || "?"}${confTxt}</span>
-            <span class="pill ${stagePill[s.stage] || "pill-pending"}">${(s.stage || "emitted").toUpperCase()}</span>${det}${tradeTxt}
+            <span class="stream-symbol">${escHtml(s.symbol)}</span>
+            <span class="${sideClass}">${escHtml((s.side || "--").toUpperCase())}</span>
+            <span class="muted">${escHtml(s.strategy || "?")}${confTxt}</span>
+            <span class="pill ${stagePill[s.stage] || "pill-pending"}">${escHtml((s.stage || "emitted").toUpperCase())}</span>${det}${tradeTxt}
         </div>`;
     }).join('');
 }
@@ -1470,7 +1485,7 @@ function renderDvolPanel(payload) {
             '<div class="dim" style="font-size:9px;color:' + color + ';">' + cls + '</div>' + proxy +
             '</div>';
     }).join("");
-    cur.innerHTML = curHtml || '<span class="muted">No symbols</span>';
+    cur.innerHTML = curHtml || '<span class="muted">Sem símbolos</span>';
     drawDvolChart(chart, payload.series, th);
 }
 
@@ -1529,7 +1544,7 @@ function renderPositions(data) {
     _positionsAll = data || [];
     const tbody = document.getElementById("positions-tbody");
     if (!_positionsAll.length) {
-        tbody.innerHTML = '<tr><td colspan="12" class="muted" style="text-align:center;">No positions</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="12" class="muted" style="text-align:center;">Sem posições</td></tr>';
         return;
     }
     const filtered = _tradesIvFilter === "all"
@@ -1547,8 +1562,8 @@ function renderPositions(data) {
         const unrealClass = unreal >= 0 ? "up" : "down";
         const ivTip = ivTipTxt(p.iv_percentile, p.iv_threshold, p.iv_class);
         return `<tr title="${ivTip}">
-            <td><span class="highlight" title="${p.symbol}">${fmtSym(p.symbol)}</span></td>
-            <td class="${sideClass}">${p.side ? p.side.toUpperCase() : "--"}</td>
+            <td><span class="highlight" title="${escHtml(p.symbol)}">${escHtml(fmtSym(p.symbol))}</span></td>
+            <td class="${sideClass}">${escHtml(p.side ? p.side.toUpperCase() : "--")}</td>
             <td class="num">${fmtNum(p.size, 6)}</td>
             <td class="num">$${fmtPrice(p.entry_price)}</td>
             <td class="num">$${fmtPrice(p.current_price)}</td>
@@ -1682,11 +1697,11 @@ function renderTrades(data) {
         const ivTip = ivTipTxt(t.iv_percentile, t.iv_threshold, t.iv_class);
         const liqBadge = t.exit_reason === "liquidation_stop_out"
             ? '<span class="pill pill-liq" style="color:var(--down);font-weight:600;" title="Flush de liquidações validou o side — stop-out forçado">LIQ STOP-OUT</span>'
-            : (t.exit_reason || (isOpen ? "● Active" : ""));
+            : escHtml(t.exit_reason || (isOpen ? "● Active" : ""));
         return `<tr style="${isOpen ? 'background:rgba(0,229,255,0.03);' : ''}" title="Funding paid: $${fund.toFixed(4)} · ${ivTip}">
             <td class="muted tiny">${entryTime}</td>
-            <td><span class="highlight" title="${t.symbol}">${fmtSym(t.symbol)}</span></td>
-            <td class="${sideClass}">${t.side ? t.side.toUpperCase() : "--"}</td>
+            <td><span class="highlight" title="${escHtml(t.symbol)}">${escHtml(fmtSym(t.symbol))}</span></td>
+            <td class="${sideClass}">${escHtml(t.side ? t.side.toUpperCase() : "--")}</td>
             <td class="num">$${fmtNum(t.entry_price)}</td>
             <td class="num">${t.exit_price != null ? "$" + fmtNum(t.exit_price) : "<span class='muted'>—</span>"}</td>
             <td class="num">${fmtNum(t.size, 6)}</td>
@@ -1741,7 +1756,7 @@ function updateAlertBanner() {
     if (!items.length) { banner.style.display = "none"; return; }
     banner.style.display = "block";
     box.innerHTML = items.map(i =>
-        `<div class="alert-item ${i.warn ? "warn" : ""}"><span class="adot"></span>${i.txt}</div>`
+        `<div class="alert-item ${i.warn ? "warn" : ""}"><span class="adot"></span>${escHtml(i.txt)}</div>`
     ).join("");
 }
 
@@ -1783,7 +1798,7 @@ function renderGate(g) {
         const meta = GATE_CRITERIA_META[name];
         const st = c.status === "PASS" ? "st-pass" : c.status === "FAIL" ? "st-fail" : "st-insufficient";
         return `<div class="gate-crit ${st}">
-            <div class="gc-name">${meta.label}</div>
+            <div class="gc-name">${escHtml(meta.label)}</div>
             <div class="gc-val">${meta.fmt(c.value)}</div>
             <div class="gc-thr">${c.status} · alvo ${name === "min_trades" ? "≥" : name === "max_drawdown_pct" ? "≤" : name === "expectancy_r" ? ">" : "≥"} ${meta.fmt(c.threshold)}</div>
         </div>`;
@@ -1868,22 +1883,28 @@ socket.on("trades", (data) => renderTrades(data));
 // REST + timers must live inside this closure: render*/updateKPIs are scoped
 // here. Defining pollAll outside caused silent ReferenceErrors (empty panels).
 pollAll = function pollAll() {
-    authFetch("/api/status").then(r => r.json()).then(d => {
+    // One bundle request replaces the four always-on polls — the backend
+    // composes the same payloads through shared TTL caches, so nothing is
+    // recomputed and shapes are identical.
+    authFetch("/api/overview").then(r => r.json()).then(d => {
         window._restAliveAt = Date.now();
-        if (d.mode) document.getElementById("mode-badge").textContent = d.mode.toUpperCase();
+        const st = d.status || {};
+        if (st.mode) document.getElementById("mode-badge").textContent = st.mode.toUpperCase();
         const statusEl = document.getElementById("status-badge");
-        statusEl.textContent = d.running ? "RUNNING" : "STOPPED";
-        statusEl.className = "badge " + (d.running ? "badge-green" : "badge-red");
-    }).catch(() => {});
-    authFetch("/api/portfolio").then(r => r.json()).then(d => {
-        if (d && d.capital != null) {
-            _lastPortfolio = d;
-            updateKPIs(d, _lastEngine);
+        statusEl.textContent = st.running ? "RUNNING" : "STOPPED";
+        statusEl.className = "badge " + (st.running ? "badge-green" : "badge-red");
+        const pf = d.portfolio;
+        if (pf && pf.capital != null) {
+            _lastPortfolio = pf;
+            updateKPIs(pf, _lastEngine);
         }
+        if (d.topbar) renderTopbar(d.topbar);
+        if (d.feed) renderFeed(d.feed);
     }).catch(() => {});
-    authFetch("/api/topbar").then(r => r.json()).then(d => renderTopbar(d)).catch(() => {});
-    authFetch("/api/paper_trades_feed").then(r => r.json()).then(d => renderFeed(d)).catch(() => {});
-    if (!socket || !socket.connected) {
+    // Avançado fallback data only when the socket is down AND the view is
+    // actually visible — polling invisible tables is pure waste.
+    const advVisible = !document.getElementById("view-advanced").hidden;
+    if ((!socket || !socket.connected) && advVisible) {
         authFetch("/api/trades").then(r => r.json()).then(d => renderTrades(d)).catch(() => {});
         authFetch("/api/positions").then(r => r.json()).then(d => renderPositions(d)).catch(() => {});
         authFetch("/api/decision_feed").then(r => r.json()).then(d => renderDecisionFeed(d)).catch(() => {});
@@ -1898,17 +1919,20 @@ pollAll = function pollAll() {
     }
 };
 pollResearch = function pollResearch() {
-    authFetch("/api/paper_strategies").then(r => r.json()).then(d => renderStrategies(d)).catch(() => {});
-    authFetch("/api/hypotheses").then(r => r.json()).then(d => renderHypotheses(d)).catch(() => {});
-    authFetch("/api/paper_ledger").then(r => r.json()).then(d => { renderPaperLedger(d); renderMedicoes(d); }).catch(() => {});
-    authFetch("/api/execution_pnl").then(r => r.json()).then(d => renderExecPnl(d)).catch(() => {});
-    authFetch("/api/execution_divergence").then(r => r.json()).then(d => renderDivergence(d)).catch(() => {});
-    authFetch("/api/shadow_panel?evaluate=1").then(r => r.json()).then(d => { renderShadowPanel(d); renderArquivo(d); }).catch(() => {});
-    authFetch("/api/research_watchdogs").then(r => r.json()).then(d => renderResearchWatchdogs(d)).catch(() => {});
-    authFetch("/api/liquidatefun_status").then(r => r.json()).then(d => renderLiquidateFun(d)).catch(() => {});
-    authFetch("/api/liquidatefun_models").then(r => r.json()).then(d => renderLiquidateFunModels(d)).catch(() => {});
-    authFetch("/api/dvol").then(r => r.json()).then(d => renderDvolPanel(d)).catch(() => {});
-    authFetch("/api/gate").then(r => r.json()).then(d => renderGate(d)).catch(() => {});
+    authFetch("/api/overview?include=research").then(r => r.json()).then(d => {
+        if (d.paper_strategies) renderStrategies(d.paper_strategies);
+        if (d.hypotheses) renderHypotheses(d.hypotheses);
+        if (d.paper_ledger) { renderPaperLedger(d.paper_ledger); renderMedicoes(d.paper_ledger); }
+        if (d.execution_pnl) renderExecPnl(d.execution_pnl);
+        if (d.execution_divergence) renderDivergence(d.execution_divergence);
+        if (d.shadow_panel) { renderShadowPanel(d.shadow_panel); renderArquivo(d.shadow_panel); }
+        if (d.research_watchdogs) renderResearchWatchdogs(d.research_watchdogs);
+        if (d.liquidatefun_status) renderLiquidateFun(d.liquidatefun_status);
+        if (d.liquidatefun_models) renderLiquidateFunModels(d.liquidatefun_models);
+        if (d.liquidatefun_nav) renderLiquidateFunNav(d.liquidatefun_nav);
+        if (d.dvol) renderDvolPanel(d.dvol);
+        if (d.gate) renderGate(d.gate);
+    }).catch(() => {});
 };
 
 // ═══ Reorganização main page — topbar / estratégias / feed / folds ═══
@@ -2009,8 +2033,8 @@ function renderClosed(rows) {
         const netCls = r.net == null ? "" : (r.net >= 0 ? "up" : "down");
         return `<div class="closed-row" onclick="openStratDetail('${r.id}')" role="button" tabindex="0"
                  onkeydown="if(event.key==='Enter')openStratDetail('${r.id}')">
-            <span class="cr-name">${r.name}</span>
-            <span class="cr-verdict">${r.state_detail || "encerrada"}</span>
+            <span class="cr-name">${escHtml(r.name)}</span>
+            <span class="cr-verdict">${escHtml(r.state_detail || "encerrada")}</span>
             <span class="cr-date dim" title="data do último trade registado">${last ? fmtDay(last) : "—"}</span>
             <span class="num ${netCls}">${_fmtNet(r.net, r.net_unit)}</span>
             <span class="num dim">n ${r.n != null ? r.n : "—"}</span>
@@ -2095,7 +2119,7 @@ function renderLiquidateFun(d) {
     }
     const stCls = d.state === "running" ? "badge-green" : "badge-red";
     if (stateEl) {
-        stateEl.innerHTML = `<span class="badge ${stCls}" title="${d.state_detail || ''}">${d.state_detail || d.state || "—"}</span>`;
+        stateEl.innerHTML = `<span class="badge ${stCls}" title="${escHtml(d.state_detail || '')}">${escHtml(d.state_detail || d.state || "—")}</span>`;
     }
     // budget per consumer — collect/m5/total against the frozen caps
     const b = d.budget || {};
@@ -2173,7 +2197,7 @@ function renderLiquidateFun(d) {
     const cal = d.calibration || {};
     let calHtml = "";
     if (cal.error) {
-        calHtml = `<div class="tiny dim">calibração: ${cal.error}</div>`;
+        calHtml = `<div class="tiny dim">calibração: ${escHtml(cal.error)}</div>`;
     } else if (cal.models) {
         const parts = ["M1", "M2"].map(m => {
             const mm = cal.models[m] || {coins: {}, usable_max: 0};
@@ -2237,6 +2261,129 @@ function _lfmBenchmarkHtml(bench) {
         + `</span>`;
 }
 
+// ── Liquidate.Fun NAV chart + PnL waterfall ──
+// Self-contained inline SVG (the CSP forbids external scripts; the
+// lightweight-charts bundle is reserved for the Advanced candle chart).
+// Two honest views of the same experiment truth: WHERE the nav went
+// (trajectory vs the $10k allocation line) and WHY (gross → fees →
+// funding → net decomposition over non-dry closed trades).
+const LFM_COLORS = { M1: "#58a6ff", M2: "#bc8cff", M3: "#3fb950", M4: "#d29922", M5: "#f778ba" };
+
+function _lfmNavSvg(series) {
+    const W = 760, H = 150, PADL = 8, PADR = 46, PADT = 8, PADB = 18;
+    const models = Object.keys(series || {}).filter(m => (series[m] || []).length >= 2);
+    if (!models.length) return "";
+    let tMin = Infinity, tMax = -Infinity, vMin = Infinity, vMax = -Infinity;
+    for (const m of models) {
+        for (const [t, v] of series[m]) {
+            if (t < tMin) tMin = t;
+            if (t > tMax) tMax = t;
+            if (v < vMin) vMin = v;
+            if (v > vMax) vMax = v;
+        }
+    }
+    // include the $10k allocation line in the scale so drift is visible
+    vMin = Math.min(vMin, 10000); vMax = Math.max(vMax, 10000);
+    if (vMax - vMin < 1) { vMax += 0.5; vMin -= 0.5; }
+    if (tMax - tMin < 1) tMax = tMin + 1;
+    const xs = t => PADL + (t - tMin) / (tMax - tMin) * (W - PADL - PADR);
+    const ys = v => PADT + (1 - (v - vMin) / (vMax - vMin)) * (H - PADT - PADB);
+    const parts = [];
+    // $10k reference line
+    const yRef = ys(10000);
+    parts.push('<line x1="' + PADL + '" y1="' + yRef.toFixed(1) + '" x2="' + (W - PADR) + '" y2="' + yRef.toFixed(1) + '" stroke="var(--dim, #8b949e)" stroke-dasharray="4,3" stroke-width="1" opacity="0.6"/>');
+    parts.push('<text x="' + (W - PADR + 4) + '" y="' + (yRef + 3).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="8">$10k</text>');
+    // scale extremes
+    parts.push('<text x="' + (W - PADR + 4) + '" y="' + (ys(vMax) + 7).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="8">$' + fmtNum(vMax, 0) + '</text>');
+    parts.push('<text x="' + (W - PADR + 4) + '" y="' + ys(vMin).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="8">$' + fmtNum(vMin, 0) + '</text>');
+    const legends = [];
+    for (const m of models) {
+        const pts = series[m];
+        const color = LFM_COLORS[m] || "#58a6ff";
+        const dAttr = pts.map((pt, i) => (i ? "L" : "M") + xs(pt[0]).toFixed(1) + " " + ys(pt[1]).toFixed(1)).join(" ");
+        parts.push('<path d="' + dAttr + '" fill="none" stroke="' + color + '" stroke-width="1.5" opacity="0.9"/>');
+        const last = pts[pts.length - 1][1];
+        const diff = last - 10000;
+        const cls = diff >= 0 ? "up" : "down";
+        legends.push('<span style="color:' + color + ';font-size:9px;margin-right:10px;">' + escHtml(m) +
+            ' <span class="' + cls + '">' + (diff >= 0 ? "+" : "") + "$" + fmtNum(diff, 2) + '</span></span>');
+    }
+    // date range
+    const fmtD = t => { const dt = new Date(t); return dt.getUTCDate() + "/" + (dt.getUTCMonth() + 1); };
+    parts.push('<text x="' + PADL + '" y="' + (H - 4) + '" fill="var(--dim, #8b949e)" font-size="8">' + fmtD(tMin) + '</text>');
+    parts.push('<text x="' + (W - PADR) + '" y="' + (H - 4) + '" fill="var(--dim, #8b949e)" font-size="8" text-anchor="end">' + fmtD(tMax) + '</text>');
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" preserveAspectRatio="xMidYMid meet" style="border:1px solid var(--border);border-radius:4px;">' + parts.join("") + '</svg>' +
+        '<div style="margin:2px 0 6px;">' + legends.join("") + '</div>';
+}
+
+function _lfmWaterfallSvg(waterfall) {
+    // classic floating-column waterfall per model, shared scale across
+    // models so magnitudes compare honestly: gross → fees → funding → net.
+    const models = Object.keys(waterfall || {});
+    if (!models.length) return "";
+    let vMax = 0;
+    for (const m of models) {
+        const w = waterfall[m];
+        for (const v of [w.gross, w.gross + w.fees, w.gross + w.fees + w.funding, w.net]) {
+            if (Math.abs(v) > vMax) vMax = Math.abs(v);
+        }
+    }
+    if (vMax < 0.01) vMax = 0.01;
+    const CW = 132, H = 96, PADT = 8, PADB = 20, ZERO_Y = H / 2;
+    const scale = v => v / vMax * (H / 2 - PADT - 2);
+    const cells = models.map(m => {
+        const w = waterfall[m];
+        const color = LFM_COLORS[m] || "#58a6ff";
+        const parts = [];
+        parts.push('<line x1="4" y1="' + ZERO_Y + '" x2="' + (CW - 4) + '" y2="' + ZERO_Y + '" stroke="var(--border, #30363d)" stroke-width="1"/>');
+        const cols = [];
+        // [label, value, startValue, isTotal]
+        cols.push(["bruto", w.gross, 0, false]);
+        cols.push(["taxas", w.fees, w.gross, false]);
+        cols.push(["fund.", w.funding, w.gross + w.fees, false]);
+        cols.push(["net", w.net, 0, true]);
+        const bw = 22, gap = 6;
+        cols.forEach((c, i) => {
+            const [label, val, start, isTotal] = c;
+            const x = 8 + i * (bw + gap);
+            const y0 = ZERO_Y - scale(start);
+            const y1 = ZERO_Y - scale(start + val);
+            const top = Math.min(y0, y1), hgt = Math.max(1, Math.abs(y1 - y0));
+            const positive = val >= 0;
+            const fill = isTotal ? color : (positive ? "var(--green, #3fb950)" : "var(--red, #f85149)");
+            parts.push('<rect x="' + x + '" y="' + top.toFixed(1) + '" width="' + bw + '" height="' + hgt.toFixed(1) + '" fill="' + fill + '" opacity="' + (isTotal ? "0.85" : "0.65") + '"' + (isTotal ? ' stroke="' + color + '" stroke-width="1"' : "") + '/>');
+            parts.push('<text x="' + (x + bw / 2) + '" y="' + (H - 8) + '" fill="var(--dim, #8b949e)" font-size="7" text-anchor="middle">' + label + '</text>');
+            const valY = top - 2 < 8 ? top + hgt + 8 : top - 2;
+            parts.push('<text x="' + (x + bw / 2) + '" y="' + valY.toFixed(1) + '" fill="' + (positive ? "var(--green, #3fb950)" : "var(--red, #f85149)") + '" font-size="7" text-anchor="middle">' + (val >= 0 ? "+" : "") + fmtNum(val, 1) + '</text>');
+            // connector to the next floating column
+            if (!isTotal && i < 3) {
+                parts.push('<line x1="' + (x + bw) + '" y1="' + y1.toFixed(1) + '" x2="' + (x + bw + gap) + '" y2="' + y1.toFixed(1) + '" stroke="var(--dim, #8b949e)" stroke-width="0.5" stroke-dasharray="2,2"/>');
+            }
+        });
+        return '<div style="display:inline-block;margin-right:8px;" title="' + escHtml(m) + ' — decomposição de PnL sobre ' + (w.n_trades || 0) + ' trades fechadas (não-dry)">' +
+            '<div style="font-size:9px;color:' + color + ';margin-bottom:1px;">' + escHtml(m) + ' · ' + (w.n_trades || 0) + ' trades</div>' +
+            '<svg width="' + CW + '" height="' + H + '" viewBox="0 0 ' + CW + ' ' + H + '" style="border:1px solid var(--border);border-radius:4px;">' + parts.join("") + '</svg></div>';
+    });
+    return '<div style="overflow-x:auto;white-space:nowrap;">' + cells.join("") + '</div>';
+}
+
+function renderLiquidateFunNav(d) {
+    const el = document.getElementById("lfm-nav");
+    if (!el) return;
+    if (!d || d.state === "error") {
+        el.innerHTML = "";
+        return;  // silent degrade — the models card above carries the error state
+    }
+    const chartHtml = _lfmNavSvg(d.series || {});
+    const wfHtml = _lfmWaterfallSvg(d.waterfall || {});
+    if (!chartHtml && !wfHtml) {
+        el.innerHTML = '<span class="muted" style="font-size:10px;">NAV/waterfall: sem dados ainda — o gráfico aparece com as primeiras trades fechadas.</span>';
+        return;
+    }
+    el.innerHTML = (chartHtml ? '<div class="lfm-micro" style="margin-bottom:2px;">trajetória NAV vs alocação $10k</div>' + chartHtml : "") +
+        (wfHtml ? '<div class="lfm-micro" style="margin:4px 0 2px;">decomposição PnL — bruto → taxas → funding → net</div>' + wfHtml : "");
+}
+
 function renderLiquidateFunModels(d) {
     const body = document.getElementById("lfm-body");
     const stateEl = document.getElementById("lfm-state");
@@ -2244,13 +2391,13 @@ function renderLiquidateFunModels(d) {
     const rows = (d && Array.isArray(d.rows)) ? d.rows : [];
     if (!rows.length) {
         const reason = (d && d.state_detail) || (d && d.error) || "paper.db ausente";
-        body.innerHTML = `<div class="lfm-error"><span class="badge badge-red">error</span><span>${reason}</span></div>`;
+        body.innerHTML = `<div class="lfm-error"><span class="badge badge-red">error</span><span>${escHtml(reason)}</span></div>`;
         if (stateEl) stateEl.textContent = reason;
         return;
     }
     if (stateEl) {
         const cls = d.state === "running" ? "badge-green" : (d.state === "closed" ? "badge-dim" : "badge-red");
-        stateEl.innerHTML = `<span class="badge ${cls}" title="${d.state_detail || ''}">${d.state_detail || d.state || "—"}</span>`;
+        stateEl.innerHTML = `<span class="badge ${cls}" title="${escHtml(d.state_detail || '')}">${escHtml(d.state_detail || d.state || "—")}</span>`;
     }
 
     // ── experiment strip — shared context across all models: the Emenda-2
@@ -2319,7 +2466,7 @@ function renderLiquidateFunModels(d) {
         // detail when it adds information beyond the pill; otherwise the
         // dominant 24h cause, which is why a running model is flat
         const posList = r.positions || [];
-        const posSyms = posList.map(p => `${p.symbol} ${p.side}`).join(" · ");
+        const posSyms = posList.map(p => `${escHtml(p.symbol)} ${escHtml(p.side)}`).join(" · ");
         const dec0 = r.decisions_24h || {};
         const causeEntries = Object.entries(dec0.causes || {}).sort((a, b) => b[1] - a[1]);
         const domCause = causeEntries.length ? causeEntries[0] : null;
@@ -2345,8 +2492,8 @@ function renderLiquidateFunModels(d) {
             const uCls = u == null ? "" : (u >= 0 ? "up" : "down");
             const uTxt = u != null ? _fmtNet(u, "usd") : (p.mark_fresh === false ? "mark stale" : "sem mark");
             return `<div class="lfm-posrow">
-                <span class="lfm-pos-sym">${p.symbol}</span>
-                <span class="lfm-pos-side ${p.side === "short" ? "down" : "up"}">${p.side}</span>
+                <span class="lfm-pos-sym">${escHtml(p.symbol)}</span>
+                <span class="lfm-pos-side ${p.side === "short" ? "down" : "up"}">${escHtml(p.side)}</span>
                 <span class="num dim">@ $${fmtPrice(p.entry)}</span>
                 <span class="num ${uCls} lfm-pos-u">${uTxt}</span>
             </div>`;
@@ -2459,7 +2606,7 @@ function renderLiquidateFunModels(d) {
         return `<div class="lfm-card" data-model="${r.model}">
             <div class="lfm-card-head" onclick="openStratDetail('${r.id}')" role="button" tabindex="0"
                 onkeydown="if(event.key==='Enter')openStratDetail('${r.id}')" title="${_lfmEsc(r.state_detail || '')}">
-                <span class="lfm-name">${r.name}</span>
+                <span class="lfm-name">${escHtml(r.name)}</span>
                 <span class="lfm-pill ${stCls}">${stTxt}</span>
             </div>
             <div class="lfm-statusline"><span>${_lfmEsc(statusTxt)}</span>${specCaption}</div>
@@ -2496,7 +2643,14 @@ function renderLiquidateFunModels(d) {
         </div>`;
     }).join("");
 
+    // preserve user-opened <details> across this re-render — the models
+    // poll replaces innerHTML every cycle and would otherwise collapse them
+    const openBefore = [...body.querySelectorAll("details.lfm-details")]
+        .map(d => d.open);
     body.innerHTML = stripHtml + `<div class="lfm-cards">${cards}</div>`;
+    body.querySelectorAll("details.lfm-details").forEach((d, i) => {
+        if (openBefore[i]) d.open = true;
+    });
 }
 
 function renderStrategies(d) {
@@ -2529,8 +2683,8 @@ function renderStrategies(d) {
         return `<div class="strat-card" onclick="openStratDetail('${r.id}')" role="button" tabindex="0"
                  onkeydown="if(event.key==='Enter')openStratDetail('${r.id}')">
             <div class="sc-head">
-                <span class="sc-name">${r.name}</span>
-                <span class="sc-state ${stateCls}" title="${r.state_detail || ''}">${lbl}</span>
+                <span class="sc-name">${escHtml(r.name)}</span>
+                <span class="sc-state ${stateCls}" title="${escHtml(r.state_detail || '')}">${escHtml(lbl)}</span>
             </div>
             <div class="sc-hero">
                 <div class="sc-net-wrap">
@@ -2588,7 +2742,7 @@ function renderFeed(d) {
             const open = window._feedExpanded.has(key);
             const legs = (t.legs || []).map(l => `<tr class="feed-leg">
                 <td></td><td></td>
-                <td class="dim">${l.symbol || "?"}</td><td class="dim">${l.side || ""}</td>
+                <td class="dim">${escHtml(l.symbol || "?")}</td><td class="dim">${escHtml(l.side || "")}</td>
                 <td class="num dim">${l.size != null ? fmtQty(l.size) : "—"}</td>
                 <td class="num dim">${l.entry != null ? "$" + fmtPrice(l.entry) : "—"}</td>
                 <td class="num dim">${l.exit != null ? "$" + fmtPrice(l.exit) : "—"}</td>
@@ -2601,18 +2755,18 @@ function renderFeed(d) {
             <td class="num">—</td><td class="num">—</td><td class="num">—</td>
             <td class="num ${cls}">${pnl != null ? _fmtNet(pnl, "usd") : "—"}</td>
             <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
-            <td class="fd-reason">${fmtReason(t.reason)}</td>
+            <td class="fd-reason">${escHtml(fmtReason(t.reason))}</td>
         </tr>` + (open ? legs : "");
         }
         return `<tr class="${isLf ? "lf-trade" : ""}"${leg ? ` title="${leg}"` : ""}>
             <td class="fd-time">${fmtDate(t.exit_ms)}</td>
-            <td class="fd-strat">${t.strat || "?"}</td><td class="fd-sym">${t.symbol || "?"}</td><td>${t.side || "?"}${leg ? ' <span class="tiny dim">2L</span>' : ""}</td>
+            <td class="fd-strat">${escHtml(t.strat || "?")}</td><td class="fd-sym">${escHtml(t.symbol || "?")}</td><td>${escHtml(t.side || "?")}${leg ? ' <span class="tiny dim">2L</span>' : ""}</td>
             <td class="num">${t.size != null ? fmtQty(t.size) : "—"}</td>
             <td class="num">${t.entry != null ? "$" + fmtPrice(t.entry) : "—"}</td>
             <td class="num">${t.exit != null ? "$" + fmtPrice(t.exit) : "—"}</td>
             <td class="num ${cls}">${pnl != null ? _fmtNet(pnl, "usd") : "—"}</td>
             <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
-            <td class="fd-reason">${fmtReason(t.reason)}</td>
+            <td class="fd-reason">${escHtml(fmtReason(t.reason))}</td>
         </tr>`;
     }).join("");
     tb.innerHTML = cells;
@@ -2656,7 +2810,7 @@ function renderMedicoes(d) {
         <div class="mini-row"><span class="mini-label">Net médio</span><span class="mini-value">${row.net != null ? fmtNum(row.net, 2) + " bps" : "—"}</span></div>
         <div class="mini-row"><span class="mini-label">Readout</span><span class="mini-value">${row.readout_ms ? fmtDate(row.readout_ms) : "—"}</span></div>
         <div class="mini-row"><span class="mini-label">Estado</span><span class="mini-value">${row.prereg_state || "—"}</span></div>
-        <div class="mini-row"><span class="mini-label">Detalhe</span><span class="mini-value tiny">${row.detail || "—"}</span></div>
+        <div class="mini-row"><span class="mini-label">Detalhe</span><span class="mini-value tiny">${escHtml(row.detail || "—")}</span></div>
     </div>`;
 }
 
@@ -2674,7 +2828,7 @@ function _smRender(d, name) {
     const ot = document.getElementById("sm-open-tbody");
     const opens = (d && d.open) || [];
     ot.innerHTML = opens.length ? opens.map(o => `<tr${o.hedge_notional_usd != null ? ` title="${_twoLegTitle(o)}"` : ""}>
-        <td>${_armTag(o)}${o.symbol}</td><td>${o.side}${o.hedge_notional_usd != null ? `<div class="tiny dim">$${fmtNum(o.notional_usd || 0, 0)} + $${fmtNum(o.hedge_notional_usd, 0)} hedge</div>` : ""}</td>
+        <td>${_armTag(o)}${escHtml(o.symbol)}</td><td>${escHtml(o.side)}${o.hedge_notional_usd != null ? `<div class="tiny dim">$${fmtNum(o.notional_usd || 0, 0)} + $${fmtNum(o.hedge_notional_usd, 0)} hedge</div>` : ""}</td>
         <td class="num">${o.size != null ? fmtQty(o.size) : "—"}</td>
         <td class="num">${o.entry != null ? "$" + fmtPrice(o.entry) : "—"}</td>
         <td class="num">${o.mark != null ? "$" + fmtPrice(o.mark) : "—"}</td>
@@ -2687,14 +2841,14 @@ function _smRender(d, name) {
     const ct = document.getElementById("sm-closed-tbody");
     const closed = (d && d.closed) || [];
     ct.innerHTML = closed.length ? closed.map(t => `<tr${t.hedge_notional_usd != null ? ` title="${_twoLegTitle(t)}"` : ""}>
-        <td class="tiny">${fmtDate(t.exit_ms)}</td><td>${_armTag(t)}${t.symbol}</td><td>${t.side}${t.hedge_notional_usd != null ? `<div class="tiny dim">$${fmtNum(t.notional_usd || 0, 0)} + $${fmtNum(t.hedge_notional_usd, 0)} hedge</div>` : ""}</td>
+        <td class="tiny">${fmtDate(t.exit_ms)}</td><td>${_armTag(t)}${escHtml(t.symbol)}</td><td>${escHtml(t.side)}${t.hedge_notional_usd != null ? `<div class="tiny dim">$${fmtNum(t.notional_usd || 0, 0)} + $${fmtNum(t.hedge_notional_usd, 0)} hedge</div>` : ""}</td>
         <td class="num">${t.size != null ? fmtQty(t.size) : "—"}</td>
         <td class="num">${t.entry != null ? "$" + fmtPrice(t.entry) : "—"}</td>
         <td class="num">${t.exit != null ? "$" + fmtPrice(t.exit) : "—"}</td>
         <td class="num ${t.pnl_usd == null ? "" : (t.pnl_usd >= 0 ? "up" : "down")}">${t.pnl_usd != null ? _fmtNet(t.pnl_usd, "usd") : "—"}${t.pnl_pct != null ? `<div class="tiny dim">${(t.pnl_pct >= 0 ? "+" : "") + fmtNum(t.pnl_pct, 2)}%</div>` : ""}</td>
         <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
         <td class="num">${t.fees_usd != null ? fmtNum(t.fees_usd, 2) : "—"}</td>
-        <td class="fd-reason">${fmtReason(t.reason)}</td>
+        <td class="fd-reason">${escHtml(fmtReason(t.reason))}</td>
     </tr>`).join("") : '<tr><td colspan="10" class="muted">Sem trades fechadas</td></tr>';
     const ttl = document.getElementById("sm-title");
     const _card = (window._lastStratCards || []).find(r => r.id === _smSid);
@@ -2717,6 +2871,11 @@ window.openStratDetail = function (sid) {
         if (ttl) ttl.textContent = card.name;
     }
 };
+document.addEventListener("keydown", function _escCloseModal(e) {
+    if (e.key === "Escape" && document.getElementById("strat-modal").classList.contains("active")) {
+        closeStratDetail();
+    }
+});
 window.closeStratDetail = function () {
     _smSid = null;
     if (_smTimer) { clearInterval(_smTimer); _smTimer = null; }
@@ -2737,8 +2896,27 @@ if (!window.__hlDashTimers) {
             });
         }
     }, 5000);
-    setInterval(pollAll, 5000);
-    setInterval(pollResearch, 60000);
+    // Managed polling: network timers pause entirely while the tab is
+    // hidden (visibilitychange) and restart with an immediate refresh on
+    // return — a backgrounded dashboard used to burn the same request rate
+    // forever.
+    const _pollTimers = { fast: null, slow: null, ping: null };
+    function _startPolling() {
+        if (_pollTimers.fast) return;
+        pollAll();
+        pollResearch();
+        _pollTimers.fast = setInterval(pollAll, 5000);
+        _pollTimers.slow = setInterval(pollResearch, 60000);
+    }
+    function _stopPolling() {
+        clearInterval(_pollTimers.fast);
+        clearInterval(_pollTimers.slow);
+        _pollTimers.fast = _pollTimers.slow = null;
+    }
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) _stopPolling(); else _startPolling();
+    });
+    if (!document.hidden) _startPolling();
     setInterval(() => {
         if (statusUpdate.uptime_sec != null && statusReceivedAt > 0) {
             const s = statusUpdate.uptime_sec + Math.floor((Date.now() - statusReceivedAt) / 1000);
@@ -2775,7 +2953,8 @@ function showChartMessage(msg) {
 
 function scheduleChartInit() {
     if (chartInitialized) return;
-    setTimeout(initChart, 300);
+    // Chart is lazy: initialized on the first Avançado activation
+    // (switchView) — no library setup, no data fetches while unseen.
 }
 
 function initChart() {
@@ -2871,6 +3050,8 @@ function initChart() {
 
 async function loadChartData() {
     if (!candleSeries || !volumeSeries) return;
+    const advEl = document.getElementById("view-advanced");
+    if ((advEl && advEl.hidden) || document.hidden) return;  // lazy: unseen chart never polls
     try {
         const [candleRes, tradeRes] = await Promise.all([
             authFetch(`/api/candles?symbol=${encodeURIComponent(chartSymbol)}&tf=${encodeURIComponent(chartTf)}&limit=300`),

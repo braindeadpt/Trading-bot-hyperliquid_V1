@@ -496,15 +496,41 @@ class LiquidateFunAgent:
                 "input_uncompressed_bytes": assembled.uncompressed_bytes,
                 "input_compressed_bytes": assembled.compressed_bytes}
 
+    def _m5_cost_usd(self) -> float:
+        """M5's share of the shared Marin credit — lf_m5_sessions lives in
+        m5/m5.db, a separate database the agent does not own. Fail-soft by
+        contract: a missing/locked/migrating m5.db yields 0.0 (the alert
+        degrades to M4-only rather than never firing or crashing decisions)."""
+        try:
+            m5_db = self.db_path.parent / "m5" / "m5.db"
+            if not m5_db.exists():
+                return 0.0
+            con = sqlite3.connect(f"file:{m5_db}?mode=ro", uri=True, timeout=2.0)
+            try:
+                row = con.execute(
+                    "SELECT COALESCE(SUM(cost_usd),0) FROM lf_m5_sessions").fetchone()
+                return float(row[0] or 0.0)
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return 0.0
+
     def _maybe_alert_low_credit(self, now_ms: int) -> None:
         """Best-effort notifier alert when estimated remaining credit is < 5 USD.
 
         Without a configured initial balance there is no estimate, so no alert
         is fabricated. The alert is rate-limited to once per UTC day.
+
+        The $30 credit is SHARED between M4 (decision calls) and M5 (research
+        sessions): the estimate sums both halves — M4-only accounting would
+        report a healthier balance than reality once M5 sessions are running.
         """
         if self._initial_credit_usd is None or self._notifier is None:
             return
-        remaining = float(self._initial_credit_usd) - self.cumulative_cost_usd()
+        m4_cost = self.cumulative_cost_usd()
+        m5_cost = self._m5_cost_usd()
+        total_cost = m4_cost + m5_cost
+        remaining = float(self._initial_credit_usd) - total_cost
         if remaining >= LOW_CREDIT_ALERT_USD:
             return
         day = utc_day_from_ms(now_ms)
@@ -512,9 +538,10 @@ class LiquidateFunAgent:
         row = con.execute("SELECT value FROM lf_agent_meta WHERE key='credit_alert_day'").fetchone()
         if row is not None and row["value"] == day:
             return
-        message = (f"Liquidate.Fun M4: crédito Marin estimado "
+        message = (f"Liquidate.Fun M4+M5: crédito Marin estimado "
                    f"{remaining:.4f} USD (< {LOW_CREDIT_ALERT_USD:.2f} USD); "
-                   f"custo acumulado {self.cumulative_cost_usd():.6f} USD")
+                   f"custo acumulado {total_cost:.6f} USD"
+                   f" (M4 {m4_cost:.4f} + M5 {m5_cost:.4f})")
         try:
             self._notifier(message)
             con.execute("INSERT OR REPLACE INTO lf_agent_meta (key,value) VALUES ('credit_alert_day',?)",

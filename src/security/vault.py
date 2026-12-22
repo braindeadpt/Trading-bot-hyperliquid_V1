@@ -206,12 +206,15 @@ class Vault:
         self._key: bytes
         self._salt: bytes
         self._key_persisted: bool
-        self._key, self._salt, self._key_persisted = _generate_master_key(password)
+        self._key, self._salt, self._key_persisted = self._init_key(password)
         self._key_buf: bytearray = bytearray(self._key)
         self._fernet: Fernet = Fernet(self._key)
         self._entries: Dict[str, str] = {}
         self._loaded: bool = False
-        self._lock = threading.Lock()  # HIGH-005: thread-safe mutation
+        # HIGH-005: thread-safe mutation. RLock, not Lock: store/delete/
+        # rotate/import_from_env hold the lock while calling _save(), which
+        # re-acquires it — a plain Lock self-deadlocked on the first write.
+        self._lock = threading.RLock()
 
         # HIGH-006: Register cleanup to zero mutable key buffer on GC
         weakref.finalize(self, self._zero_key, self._key_buf)
@@ -230,6 +233,27 @@ class Vault:
             for i in range(len(key_ref)):
                 key_ref[i] = 0
 
+    def _init_key(self, password: Optional[str]) -> tuple[bytes, bytes, bool]:
+        """
+        Derive/generate the master key, honouring the on-disk salt header.
+
+        Password-derived vaults store their salt in a cleartext
+        ``HLV2:<salt_32B>`` file header so the same password reopens the
+        vault after a restart. Previously the salt lived only inside the
+        encrypted payload while every init generated a fresh one — a
+        password vault could never decrypt itself on reopen. Keyring
+        vaults carry no header and take the legacy path unchanged.
+        """
+        if password is not None and self._vault_path.exists():
+            try:
+                head = self._vault_path.read_bytes()[:SALT_LENGTH + 5]
+            except OSError:
+                head = b""
+            if head[:5] == b"HLV2:" and len(head) >= SALT_LENGTH + 5:
+                salt = head[5:SALT_LENGTH + 5]
+                return _derive_key(password, salt), salt, True
+        return _generate_master_key(password)
+
     # -- Internal persistence ------------------------------------------------
 
     def _load(self) -> None:
@@ -245,6 +269,9 @@ class Vault:
                 self._entries = {}
                 self._loaded = True
                 return
+
+            if raw[:5] == b"HLV2:":
+                raw = raw[SALT_LENGTH + 5:]
 
             try:
                 decrypted: bytes = self._fernet.decrypt(raw)
@@ -306,6 +333,8 @@ class Vault:
                 "utf-8"
             )
             encrypted: bytes = self._fernet.encrypt(plaintext)
+            if self._salt:
+                encrypted = b"HLV2:" + self._salt + encrypted
 
             # Atomic write via temp file + rename
             self._vault_path.parent.mkdir(parents=True, exist_ok=True)
@@ -315,6 +344,7 @@ class Vault:
             )
             try:
                 os.write(fd, encrypted)
+                os.fsync(fd)  # durability: a crash between rename and flush must not lose the vault
                 os.close(fd)
                 shutil.move(temp_path, self._vault_path)
             except Exception:
@@ -416,7 +446,12 @@ class Vault:
         the vault file. The old key is discarded.
         """
         with self._lock:
-            self._key, self._salt = _generate_master_key(new_password)
+            key, salt, persisted = _generate_master_key(new_password)
+            self._zero_key(self._key_buf)
+            self._key, self._salt, self._key_persisted = key, salt, persisted
+            # Reuse the same mutable buffer (the GC finalizer zeroes it):
+            # Fernet keys are always 44-byte urlsafe-b64 encodings.
+            self._key_buf[:] = self._key
             self._fernet = Fernet(self._key)
             self._save()
         logger.info("Vault key rotated successfully")

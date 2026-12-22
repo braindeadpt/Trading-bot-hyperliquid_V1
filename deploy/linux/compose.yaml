@@ -16,11 +16,33 @@ x-logging: &default-logging
     max-size: "20m"
     max-file: "5"
 
+# Resource caps are LEAK GUARDS, not sizing targets — set generously above
+# typical usage so only a runaway process ever hits them (a capped service
+# is throttled/OOM-restarted instead of starving the host's other 15
+# containers). docker compose v2 non-swarm honours mem_limit/cpus.
+#   heavy: the main bot (feeds+engine+dashboard) and the overnight runner
+#     (walk-forward backtests hold full candle frames in memory)
+#   medium: stateful daemons with their own ledger/event loops
+#   light: thin cron loops that spend their life asleep
+x-limits-heavy: &limits-heavy
+  mem_limit: 2048m
+  cpus: 2.0
+x-limits-medium: &limits-medium
+  mem_limit: 512m
+  cpus: 1.0
+x-limits-light: &limits-light
+  mem_limit: 256m
+  cpus: 0.5
+
 x-base: &base
   image: hyperliquid-bot:local
   build:
     context: ../..
     dockerfile: Dockerfile
+  # init: a proper PID 1 (tini) inside every container — the sh -c wrapper
+  # commands otherwise leave zombie grandchildren behind every exec/fork,
+  # and a full PID table is a silent death spiral on a 16-service box.
+  init: true
   user: "1000:1000"
   env_file:
     - path: /srv/hl/secrets/bot-data.env
@@ -56,18 +78,35 @@ x-base: &base
 
 services:
   hyperliquid:
-    <<: *base
+    <<: [*base, *limits-heavy]
     container_name: hl-paper
     ports:
       - "127.0.0.1:8091:8091"   # dashboard via loopback relay; tailscale /hl -> :8091
+    # dashboard_proxy supervision: the proxy is the ONLY public path to the
+    # dashboard. It used to be a fire-and-forget background child — if it
+    # died, the main process stayed green while the dashboard silently
+    # dropped off the network. The wrapping loop restarts it forever; the
+    # healthcheck below probes the actual TCP path so `docker ps` shows the
+    # container unhealthy when the relay is not answering.
     command: >
-      sh -c 'python -u /opt/hyperliquid/deploy/linux/dashboard_proxy.py 8091 5000 &
+      sh -c 'while :; do
+               python -u /opt/hyperliquid/deploy/linux/dashboard_proxy.py 8091 5000;
+               echo "dashboard_proxy exited rc=$? — restarting in 2s" >&2;
+               sleep 2;
+             done &
              exec python -u -X utf8 main.py --config config/settings.yaml --mode paper' 
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import socket; s = socket.create_connection(('127.0.0.1', 8091), 5); s.close()"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
   # KILLED 2026-11-11 at final preregistered readout (indep_n=325, net PF=0.8373 <= 1.0).
   # Gated under profile 'killed' so `docker compose up -d` never restarts it.
   jev-judge:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-jev-judge
     profiles: ["killed"]
     command: >
@@ -77,12 +116,12 @@ services:
       done'
 
   carry-shadow:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-carry-shadow
     command: python -u -X utf8 scripts/research/run_carry_shadow.py
 
   outcome-eval:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-outcome-eval
     command: >
       sh -c 'while :; do
@@ -93,13 +132,13 @@ services:
   # DEPLOY GATED (same as on the Mac): start explicitly with
   #   docker compose -f deploy/linux/compose.yaml --profile gated up -d
   unlock-shadow:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-unlock-shadow
     profiles: ["gated"]
     command: python -u -X utf8 scripts/research/run_unlock_shadow.py
 
   boros-shadow:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-boros-shadow
     profiles: ["gated"]
     command: python -u -X utf8 scripts/research/run_boros_shadow.py
@@ -108,7 +147,7 @@ services:
   # shadow — paper-only, weekly Mon 00:05 UTC rebalance, own ledger at
   # /data/research/resmom_shadow.db. Places zero orders.
   resmom-shadow:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-resmom-shadow
     command: python -u -X utf8 scripts/research/run_resmom_shadow.py
 
@@ -116,7 +155,7 @@ services:
   # trade.xyz vs Binance during US-close windows. Collector only — no
   # orders, no paper trades. Events at /data/research/latency_probe.db.
   latency-probe:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-latency-probe
     command: python -u -X utf8 scripts/research/run_latency_probe.py
 
@@ -136,7 +175,7 @@ services:
   #   docker compose -f deploy/linux/compose.yaml up -d lf-recorder
   #   docker compose -f deploy/linux/compose.yaml up -d hyperliquid   # recria c/ o mount novo
   lf-recorder:
-    <<: *base
+    <<: [*base, *limits-light]
     container_name: hl-lf-recorder
     command: python -u -X utf8 scripts/research/liquidatefun_recorder.py
 
@@ -154,7 +193,7 @@ services:
   #     python -u -X utf8 scripts/research/liquidatefun_paper.py --once   # smoke
   #   docker compose -f deploy/linux/compose.yaml up -d lf-paper
   lf-paper:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-lf-paper
     command: python -u -X utf8 scripts/research/liquidatefun_paper.py
 
@@ -178,7 +217,7 @@ services:
   #   # do not retry until the missing/stale carry row is explained.
   #   docker compose -f deploy/linux/compose.yaml up -d lf-agent
   lf-agent:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-lf-agent
     command: python -u -X utf8 scripts/research/run_liquidatefun_agent.py
 
@@ -205,14 +244,14 @@ services:
   # boot; until a valid spec activates, M5 records not_decided/no_spec and
   # stays flat.
   lf-m5:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-lf-m5
     command: python -u -X utf8 scripts/research/run_liquidatefun_m5.py
 
   # pm2 cron jobs -> aligned sleep loops via src.utils.cron_loop
   # watchdogs = 45 */6 * * * | overnight = 0 5 * * * | backup-monthly ~30d (restic e o backup real)
   watchdogs:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-watchdogs
     command: >
       sh -c 'while :; do
@@ -221,7 +260,7 @@ services:
       done'
 
   overnight:
-    <<: *base
+    <<: [*base, *limits-heavy]
     container_name: hl-overnight
     volumes:
       # Child volumes REPLACE the base list under YAML merge keys — /data
@@ -252,7 +291,7 @@ services:
       done'
 
   backup-monthly:
-    <<: *base
+    <<: [*base, *limits-light]
     container_name: hl-backup-monthly
     command: >
       sh -c 'while :; do
@@ -261,7 +300,7 @@ services:
       done'
 
   disk-guard:
-    <<: *base
+    <<: [*base, *limits-light]
     container_name: hl-disk-guard
     restart: unless-stopped
     volumes:

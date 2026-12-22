@@ -330,7 +330,8 @@ class PaperLedger:
     def connect(self) -> sqlite3.Connection:
         if self._con is None:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            self._con = sqlite3.connect(str(self.db_path), timeout=10.0)
+            self._con = sqlite3.connect(str(self.db_path), timeout=10.0,
+                                        isolation_level=None)
             self._con.row_factory = sqlite3.Row
             self._con.execute("PRAGMA journal_mode=WAL")
             self._con.execute("PRAGMA synchronous=NORMAL")
@@ -367,6 +368,21 @@ class PaperLedger:
                 f" WHERE lf_positions.id=lf_trades.position_id)"
                 f" WHERE {col} IS NULL AND position_id IN (SELECT id FROM lf_positions)"
             )
+        # The frozen one-position-per-model/symbol invariant is now enforced
+        # by the database itself (multi-process: lf-paper and lf-m5 write to
+        # the same file). Defensive: when an old paper.db already carries
+        # duplicates the index is skipped and the conflict is reported —
+        # experiment evidence is never rewritten to fit the index.
+        dupes = list(self._con.execute(
+            "SELECT model, symbol, COUNT(*) c FROM lf_positions"
+            " WHERE status='open' GROUP BY model, symbol HAVING c > 1"))
+        if dupes:
+            logger.error("uq_lf_positions_open NOT created — pre-existing duplicate"
+                         " open positions: %s", [(d[0], d[1], d[2]) for d in dupes])
+        else:
+            self._con.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_lf_positions_open"
+                " ON lf_positions(model, symbol) WHERE status='open'")
 
     def close(self) -> None:
         if self._con is not None:
@@ -388,9 +404,6 @@ class PaperLedger:
         constants (M1–M4). M5 passes its spec-validated overrides, which are
         frozen INTO the position row — a later spec change never retroactively
         moves an open trade's exits (forward-only, prereg §M5)."""
-        if self.get_open_position(model, symbol) is not None:
-            logger.warning("open_position refused: %s %s already open", model, symbol)
-            return None
         eff_sl = float(sl_pct) if sl_pct is not None else STOP_LOSS_PCT
         eff_tp = float(tp_pct) if tp_pct is not None else TAKE_PROFIT_PCT
         eff_hold_ms = (int(float(hold_hours) * HOUR_MS) if hold_hours is not None
@@ -410,15 +423,34 @@ class PaperLedger:
             "agent_version": agent_version, "status": "open",
         }
         con = self.connect()
-        cur = con.execute(
-            "INSERT INTO lf_positions (model, symbol, side, qty, notional_usd,"
-            " entry_ts_ms, entry_mid, entry_price, sl_price, tp_price,"
-            " entry_fee_usd, funding_usd, funding_events_json, last_eval_ts_ms,"
-            " missing_candles, hold_ms, agent_version, status)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            tuple(row.values()))
-        con.commit()
-        return int(cur.lastrowid)
+        # BEGIN IMMEDIATE: the check-then-insert is atomic across processes —
+        # a concurrent opener blocks on the write lock instead of both passing
+        # the check. The unique partial index is the final backstop: on the
+        # impossible race the loser gets IntegrityError and refuses cleanly.
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            if con.execute(
+                    "SELECT id FROM lf_positions WHERE model=? AND symbol=?"
+                    " AND status='open' LIMIT 1", (model, symbol)).fetchone():
+                con.execute("ROLLBACK")
+                logger.warning("open_position refused: %s %s already open", model, symbol)
+                return None
+            cur = con.execute(
+                "INSERT INTO lf_positions (model, symbol, side, qty, notional_usd,"
+                " entry_ts_ms, entry_mid, entry_price, sl_price, tp_price,"
+                " entry_fee_usd, funding_usd, funding_events_json, last_eval_ts_ms,"
+                " missing_candles, hold_ms, agent_version, status)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                tuple(row.values()))
+            con.execute("COMMIT")
+            return int(cur.lastrowid)
+        except sqlite3.IntegrityError:
+            con.execute("ROLLBACK")
+            logger.warning("open_position refused by unique index: %s %s", model, symbol)
+            return None
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
 
     def get_open_position(self, model: str, symbol: str) -> Optional[Dict[str, Any]]:
         row = self.connect().execute(
@@ -453,28 +485,33 @@ class PaperLedger:
         pnl_net = (pnl_gross - float(position["entry_fee_usd"])
                    - exit_fee - funding_usd)
         con = self.connect()
-        cur = con.execute(
-            "INSERT INTO lf_trades (position_id, model, symbol, side, qty,"
-            " notional_usd, entry_ts_ms, entry_mid, entry_price, sl_price,"
-            " tp_price, hold_ms, exit_ts_ms,"
-            " exit_price, exit_reason, entry_fee_usd, exit_fee_usd, funding_usd,"
-            " pnl_gross_usd, pnl_net_usd, missing_candles, data_gap, data_gap_min,"
-            " dry, agent_version, detail_json)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (position["id"], position["model"], position["symbol"], side, qty,
-             NOTIONAL_USD, position["entry_ts_ms"], position["entry_mid"],
-             position["entry_price"], position.get("sl_price"),
-             position.get("tp_price"), position.get("hold_ms"),
-             exit_ts_ms, exit_price, exit_reason,
-             position["entry_fee_usd"], exit_fee, funding_usd, pnl_gross,
-             pnl_net, missing_candles,
-             1 if data_gap_min > DATA_GAP_FLAG_MINUTES else 0, int(data_gap_min),
-             1 if dry else 0, position.get("agent_version"),
-             json.dumps(detail or {}, default=str)))
-        con.execute("UPDATE lf_positions SET status='closed' WHERE id=?",
-                    (position["id"],))
-        con.commit()
-        return int(cur.lastrowid)
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            cur = con.execute(
+                "INSERT INTO lf_trades (position_id, model, symbol, side, qty,"
+                " notional_usd, entry_ts_ms, entry_mid, entry_price, sl_price,"
+                " tp_price, hold_ms, exit_ts_ms,"
+                " exit_price, exit_reason, entry_fee_usd, exit_fee_usd, funding_usd,"
+                " pnl_gross_usd, pnl_net_usd, missing_candles, data_gap, data_gap_min,"
+                " dry, agent_version, detail_json)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (position["id"], position["model"], position["symbol"], side, qty,
+                 NOTIONAL_USD, position["entry_ts_ms"], position["entry_mid"],
+                 position["entry_price"], position.get("sl_price"),
+                 position.get("tp_price"), position.get("hold_ms"),
+                 exit_ts_ms, exit_price, exit_reason,
+                 position["entry_fee_usd"], exit_fee, funding_usd, pnl_gross,
+                 pnl_net, missing_candles,
+                 1 if data_gap_min > DATA_GAP_FLAG_MINUTES else 0, int(data_gap_min),
+                 1 if dry else 0, position.get("agent_version"),
+                 json.dumps(detail or {}, default=str)))
+            con.execute("UPDATE lf_positions SET status='closed' WHERE id=?",
+                        (position["id"],))
+            con.execute("COMMIT")
+            return int(cur.lastrowid)
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
 
     def update_position_carry(self, position_id: int, funding_usd: float,
                               events: List[Dict[str, Any]],
