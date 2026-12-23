@@ -876,6 +876,13 @@ trades já fechadas inalterados
   sorteado, essa réplica/trade é excluída como `no_entry_price`; B2 nunca
   substitui esse preço pelo `entry_mid` da trade real nem pelo preço de
   outra trade. A distribuição passa a contar estas exclusões na evidência.
+- **Canonicalização das velas 1m.** As velas de 1 minuto passam a ser lidas
+  pelo início do minuto. Antes, a fonte de produção apresentava
+  `candles_1m.timestamp_ms` como `close_time` da vela (`:59.999`). O efeito
+  da leitura corrigida é alinhar as features de velas do M5 ao minuto
+  pretendido; as saídas encontradas pela varredura podem ocorrer até 1
+  minuto mais cedo do que na leitura não canonicalizada. A correcção é
+  forward-only: nenhuma trade já fechada é recalculada nem reescrita.
 - Nada nesta nota muda sinais, θ, regras de entrada, SL/TP, hold, custos ou
   a regra conservadora SL+TP na mesma vela. Nenhum resultado histórico é
   apagado ou recalculado por esta nota.
