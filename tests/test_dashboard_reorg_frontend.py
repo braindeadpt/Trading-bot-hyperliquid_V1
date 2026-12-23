@@ -1,0 +1,272 @@
+"""Browser tests for the Principal-view reorganization — items 5, 9 and 10
+of the owner spec, against the real Flask app booted with synthetic fixture
+data (no network, no keys, no paid data):
+
+- item 5: the trades feed renders 15 rows, «ver mais» reveals 15 more and
+  the strategy filter narrows the rows honestly;
+- item 9: recolha problems (stopped collector, stale endpoint data, key
+  expiring in < 7 days) surface in the top alert banner even with the
+  recolha section collapsed — and disappear when collection is healthy;
+- item 10: sections opened by the user survive poll re-renders and full
+  page reloads (localStorage-persisted).
+
+Skipped when playwright or its chromium build is unavailable (CI runners
+without browsers) — never a false failure.
+"""
+from __future__ import annotations
+
+import socket
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.integration_offline
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts" / "manual"))
+
+try:
+    from playwright.sync_api import sync_playwright
+    _HAS_PW = True
+except Exception:  # noqa: BLE001
+    _HAS_PW = False
+
+
+def _chromium_available() -> bool:
+    if not _HAS_PW:
+        return False
+    try:
+        from playwright.sync_api import sync_playwright as sp
+        with sp() as p:
+            b = p.chromium.launch()
+            b.close()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+requires_chromium = pytest.mark.skipif(
+    not _chromium_available(),
+    reason="playwright chromium not installed in this environment")
+
+MINUTE_MS = 60_000
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _five_days_out() -> str:
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) + timedelta(days=5)).strftime("%Y-%m-%d")
+
+
+def seed_recorder_cycles(lf_dir: Path, *, stale_snapshot: bool = False,
+                         access_until: str = "2027-06-01") -> None:
+    """Healthy recorder cycles — fresh rows in every endpoint table so the
+    payload state is «running». ``stale_snapshot`` ages the snapshot rows
+    past the 3× cadence threshold instead."""
+    now = _now_ms()
+    rec = sqlite3.connect(str(lf_dir / "recorder.db"))
+    cols = ("ts_fetch_ms INTEGER, coin TEXT, as_of TEXT, age_s REAL,"
+            " alerts_json TEXT, ok INTEGER, cause TEXT")
+    for table, age in (("snapshot_cycles", 120.0), ("hl_orders_cycles", 300.0),
+                       ("carry_cycles", 600.0), ("health_cycles", 600.0)):
+        rec.execute(
+            f"CREATE TABLE IF NOT EXISTS {table} (id INTEGER PRIMARY KEY, {cols})")
+        if stale_snapshot and table == "snapshot_cycles":
+            fetch = now - 40 * MINUTE_MS  # past 3× the 10-min cadence
+            age = 2400.0
+        else:
+            fetch = now - 2 * MINUTE_MS
+        rec.execute(
+            f"INSERT INTO {table} (ts_fetch_ms,coin,as_of,age_s,alerts_json,ok,cause)"
+            " VALUES (?,?,?,?,NULL,1,NULL)",
+            (fetch, "BTC", "2026-12-23T13:00:00Z", age))
+    try:
+        rec.execute("ALTER TABLE health_cycles ADD COLUMN access_until TEXT")
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    rec.execute("UPDATE health_cycles SET access_until=?", (access_until,))
+    rec.commit()
+    rec.close()
+
+
+def boot_server(lf_dir: Path):
+    """Boot the real Flask app against the fixture LF dir."""
+    import src.research.paper_trades as pt
+    pt._LF_DIR = lf_dir
+    from werkzeug.serving import make_server
+    from src.dashboard.web import create_app
+    app, _socketio, _emit = create_app({"cors_allowed_origins": ["*"]})
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    server = make_server("127.0.0.1", port, app, threaded=True)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(base + "/health", timeout=2) as r:
+                if r.status == 200:
+                    break
+        except Exception:  # noqa: BLE001
+            time.sleep(0.2)
+    return base, server
+
+
+@pytest.fixture(scope="module")
+def lf_fixture():
+    from dash_screenshot_harness import build_fixture_lf_dir
+    tmp = Path(tempfile.mkdtemp(prefix="lftest-"))
+    return build_fixture_lf_dir(tmp)
+
+
+@pytest.fixture()
+def server(lf_fixture):
+    base, srv = boot_server(lf_fixture)
+    yield base
+    srv.shutdown()
+    srv.server_close()
+
+
+def _open_page(pw, base, width=1440):
+    browser = pw.chromium.launch()
+    page = browser.new_page(viewport={"width": width, "height": 1600})
+    page.goto(base + "/", wait_until="domcontentloaded", timeout=30000)
+    page.wait_for_selector(".lfm-card", timeout=60000)
+    page.wait_for_timeout(1500)
+    return browser, page
+
+
+@requires_chromium
+def test_item5_feed_pagination_and_filter(server):
+    """15 rows by default; «ver mais» adds 15; the strategy filter narrows
+    rows to the chosen strategy only."""
+    with sync_playwright() as pw:
+        browser, page = _open_page(pw, server)
+        try:
+            page.wait_for_selector("#feed-tbody tr", timeout=30000)
+            n = page.evaluate("document.querySelectorAll('#feed-tbody tr').length")
+            assert n == 15, f"expected 15 rows by default, got {n}"
+            btn = page.locator("#feed-more")
+            assert btn.is_visible(), "ver mais button missing"
+            assert "restantes" in btn.inner_text()
+            btn.click()
+            page.wait_for_timeout(300)
+            n2 = page.evaluate("document.querySelectorAll('#feed-tbody tr').length")
+            assert n2 == 30, f"expected 30 rows after ver mais, got {n2}"
+            page.select_option("#feed-filter", "LF-M1")
+            page.wait_for_timeout(300)
+            strats = page.evaluate(
+                "[...document.querySelectorAll('#feed-tbody tr td.fd-strat')]"
+                ".map(td => td.textContent)")
+            assert strats, "filter produced zero rows"
+            assert set(strats) == {"LF-M1"}, f"filter leaked rows: {set(strats)}"
+            shown = page.evaluate("document.querySelectorAll('#feed-tbody tr').length")
+            assert shown <= 15, "filter must reset pagination to the first page"
+        finally:
+            browser.close()
+
+
+@requires_chromium
+def test_item9_recolha_problem_in_top_banner(server):
+    """The default fixture has no recorder cycles — collection stopped.
+    The warning must be visible in the top banner even with the recolha
+    fold collapsed (it is closed by default)."""
+    with sync_playwright() as pw:
+        browser, page = _open_page(pw, server)
+        try:
+            assert not page.locator("#lf-fold").evaluate("d => d.open")
+            banner = page.locator("#alert-banner")
+            assert banner.is_visible(), "alert banner hidden despite stopped recolha"
+            txt = page.locator("#alert-items").inner_text()
+            assert "Recolha" in txt, f"recolha warning missing from banner: {txt!r}"
+        finally:
+            browser.close()
+
+
+@requires_chromium
+def test_item9_no_banner_when_recolha_healthy(lf_fixture):
+    """Healthy cycles + key valid for months → no recolha items in the
+    banner. Then a key expiring in 5 days → the key warning appears."""
+    seed_recorder_cycles(lf_fixture, access_until="2027-06-01")
+    base, srv = boot_server(lf_fixture)
+    try:
+        with sync_playwright() as pw:
+            browser, page = _open_page(pw, base)
+            try:
+                page.wait_for_timeout(2000)
+                banner_txt = ""
+                if page.locator("#alert-banner").is_visible():
+                    banner_txt = page.locator("#alert-items").inner_text()
+                assert "Recolha" not in banner_txt, (
+                    f"healthy recolha must not warn: {banner_txt!r}")
+            finally:
+                browser.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    # key expiring in 5 days → key warning in the banner
+    seed_recorder_cycles(lf_fixture, access_until=_five_days_out())
+    base, srv = boot_server(lf_fixture)
+    try:
+        with sync_playwright() as pw:
+            browser, page = _open_page(pw, base)
+            try:
+                page.wait_for_timeout(2000)
+                assert page.locator("#alert-banner").is_visible()
+                txt = page.locator("#alert-items").inner_text()
+                assert "chave" in txt.lower(), f"key-expiry warning missing: {txt!r}"
+            finally:
+                browser.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@requires_chromium
+def test_item10_open_sections_survive_poll_and_reload(server):
+    """A fold opened by the user stays open across poll re-renders and a
+    full page reload (localStorage persistence)."""
+    with sync_playwright() as pw:
+        browser, page = _open_page(pw, server)
+        try:
+            page.locator("#fold-arquivo > summary").click()
+            assert page.locator("#fold-arquivo").evaluate("d => d.open")
+            # force a research re-render cycle — the fold is static HTML but
+            # its state must also survive the models innerHTML swap
+            page.evaluate("typeof pollResearch === 'function' && pollResearch()")
+            page.wait_for_timeout(1500)
+            assert page.locator("#fold-arquivo").evaluate("d => d.open"), (
+                "fold closed after poll re-render")
+            # card details — the models poll replaces innerHTML entirely
+            first = page.locator(".lfm-card details.lfm-details").first
+            first.locator("summary").click()
+            assert first.evaluate("d => d.open")
+            page.evaluate("typeof pollResearch === 'function' && pollResearch()")
+            page.wait_for_timeout(1500)
+            assert page.locator(
+                ".lfm-card details.lfm-details").first.evaluate("d => d.open"), (
+                "card details closed after models re-render")
+            # full reload — localStorage restores both
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_selector(".lfm-card", timeout=60000)
+            page.wait_for_timeout(1000)
+            assert page.locator("#fold-arquivo").evaluate("d => d.open"), (
+                "fold closed after reload")
+            assert page.locator(
+                ".lfm-card details.lfm-details").first.evaluate("d => d.open"), (
+                "card details closed after reload")
+        finally:
+            browser.close()

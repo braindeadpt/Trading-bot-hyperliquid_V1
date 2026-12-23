@@ -1874,6 +1874,20 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
             (model,)).fetchall()]
     except sqlite3.Error:
         nav_rows = []
+    # PnL today (UTC) — read-only diff of the nav series: latest nav minus
+    # the last nav at-or-before UTC midnight. Without a midnight baseline
+    # the value is honestly null — zero would fabricate a flat day.
+    pnl_today: Optional[float] = None
+    if nav_rows:
+        utc_midnight_ms = (now_ms // _MS_DAY) * _MS_DAY
+        baseline = None
+        latest = None
+        for nr in nav_rows:
+            latest = float(nr["nav"])
+            if int(nr["ts_ms"]) <= utc_midnight_ms:
+                baseline = float(nr["nav"])
+        if baseline is not None and latest is not None:
+            pnl_today = round(latest - baseline, 6)
     try:
         dec_rows = con.execute(
             "SELECT decision, dry, cause FROM lf_decisions"
@@ -2022,6 +2036,7 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
         "badge": ["badge-yellow", "EXPERIMENT — sem evidência"],
         "prereg_state": "EXPERIMENT — sem evidência · paper-only",
         "nav": round(nav, 6), "net": net, "net_unit": "usd",
+        "pnl_today_usd": pnl_today,
         "apy": apy, "wr": wr, "pf": pf,
         "n": n_indep, "n_indep": n_indep,
         "n_readout": KILL_N_INDEP, "kill_n": KILL_N_INDEP,
@@ -2037,6 +2052,8 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
         "window_end_ms": window["window_end_ms"],
         "benchmark": _lf_latest_benchmark(con, model),
         "n_open": len(positions), "open_unreal_usd": open_unreal,
+        "n_closed": len(trades),
+        "desc": _LF_MODEL_DESC.get(model, ""),
         "positions": positions,
         "equity": equity,
         "thetas": theta_map, "theta_unit": theta_unit,
@@ -2358,6 +2375,98 @@ def _lf_m5_stats(now_ms: int) -> Dict[str, Any]:
     return out
 
 
+def _lf_summary_fragment(rows: List[Dict[str, Any]], now_ms: int) -> Dict[str, Any]:
+    """LF-experiment aggregate for the Principal summary strip.
+
+    These six rows share one experiment, one accounting model and one
+    window, so summing them is meaningful — this never mixes in the old
+    engine or any other portfolio. ``pnl_today_partial`` flags honest
+    incompleteness: some models lack a midnight nav baseline, so the sum
+    covers only those that have one.
+    """
+    today_vals = [r["pnl_today_usd"] for r in rows if r.get("pnl_today_usd") is not None]
+    n_missing = sum(1 for r in rows
+                    if not r.get("terminal") and r.get("pnl_today_usd") is None)
+    pnl_today = round(sum(today_vals), 6) if today_vals else None
+    pnl_total = round(sum(float(r["net"]) for r in rows if r.get("net") is not None), 6)
+    n_open = sum(int(r.get("n_open") or 0) for r in rows)
+    window_day = None
+    window_total = None
+    w0 = next((r for r in rows
+               if r.get("window_start_ms") is not None and r.get("window_end_ms") is not None),
+              None)
+    if w0 is not None:
+        start = int(w0["window_start_ms"])
+        end = int(w0["window_end_ms"])
+        total_ms = end - start
+        if total_ms > 0:
+            window_total = int(round(total_ms / _MS_DAY))
+            elapsed = max(0, min(now_ms - start, total_ms))
+            window_day = int(elapsed // _MS_DAY) + 1
+    return {
+        "pnl_today_usd": pnl_today,
+        "pnl_today_partial": n_missing > 0,
+        "pnl_total_usd": pnl_total,
+        "n_open": n_open,
+        "window_day": window_day,
+        "window_total_days": window_total,
+    }
+
+
+def build_open_positions_payload(now_ms: Optional[int] = None,
+                                 engine_positions: Optional[List[Dict[str, Any]]] = None,
+                                 models_payload: Optional[Dict[str, Any]] = None
+                                 ) -> Dict[str, Any]:
+    """Unified open-positions table across every ledger, read-only.
+
+    Rows are labeled per source — ``LF-<model>`` for the experiment, the
+    engine position's own strategy name for the old motor. Age is derived
+    here (not stored) so the table is trivially sortable client-side.
+    Missing paper.db or a missing engine degrades to fewer rows, never to
+    an error — empty means flat, and the UI says exactly that. The caller
+    may pass a cached models payload to avoid recomputation.
+    """
+    now = now_ms or int(time.time() * 1000)
+    rows: List[Dict[str, Any]] = []
+    try:
+        models = models_payload or build_liquidatefun_models_payload(now)
+        for r in models.get("rows", []):
+            model = r.get("model")
+            for p in r.get("positions") or []:
+                entry_ms = int(p.get("entry_ms") or 0)
+                rows.append({
+                    "source": f"LF-{model}",
+                    "symbol": p.get("symbol"),
+                    "side": p.get("side"),
+                    "qty": p.get("qty"),
+                    "entry": p.get("entry"),
+                    "unreal_usd": p.get("unreal_usd"),
+                    "mark_fresh": p.get("mark_fresh"),
+                    "entry_ms": entry_ms or None,
+                    "age_ms": max(0, now - entry_ms) if entry_ms else None,
+                })
+    except Exception:  # noqa: BLE001 — engine rows still render without LF
+        pass
+    for p in engine_positions or []:
+        try:
+            entry_ms = int(p.get("entry_time") or 0)
+        except (TypeError, ValueError):
+            entry_ms = 0
+        rows.append({
+            "source": str(p.get("strategy") or "motor"),
+            "symbol": p.get("symbol"),
+            "side": p.get("side"),
+            "qty": p.get("size"),
+            "entry": p.get("entry_price"),
+            "unreal_usd": p.get("unrealized_pnl"),
+            "mark_fresh": True,
+            "entry_ms": entry_ms or None,
+            "age_ms": max(0, now - entry_ms) if entry_ms else None,
+        })
+    rows.sort(key=lambda r: r.get("entry_ms") or 0, reverse=True)
+    return {"rows": rows, "generated_ms": now}
+
+
 def build_liquidatefun_models_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
     """Phase 4/5 card payload for Liquidate.Fun paper models M1–M4.
 
@@ -2388,6 +2497,7 @@ def build_liquidatefun_models_payload(now_ms: Optional[int] = None) -> Dict[str,
         rows = [_lf_model_row(con, model, now, thetas, dry_gate, marks)
                 for model in _LF_MODEL_ORDER]
         payload["rows"] = rows
+        payload["summary"] = _lf_summary_fragment(rows, now)
         active = [r for r in rows if not r.get("terminal")]
         if active and any(r["state"] != "stale" for r in active):
             payload["state"] = "running"
@@ -2493,6 +2603,18 @@ for _lf_model in _LF_MODEL_ORDER:
 
 _LF_DIR = ROOT / "data" / "liquidatefun"
 _LF_COIN_ORDER = ("BTC", "ETH", "SOL")
+
+# One-line descriptions for the dashboard cards (presentation only — the
+# falsifiable hypotheses live in the prereg; these are the plain-language
+# summaries of what each model does, per prereg §2 and the M6 spec §1).
+_LF_MODEL_DESC = {
+    "M1": "segue o forced flow de stops/TP reais pendentes na HL (banda ±1%)",
+    "M2": "segue a continuação das liquidações multi-venue da última hora",
+    "M3": "convergência do prémio de funding HL face a outras venues",
+    "M4": "agente LLM fixo que decide long/short/wait de 15 em 15 min",
+    "M5": "agente autónomo que reescreve a sua spec com investigação web",
+    "M6": "agente de eventos: vigia cada minuto, chama o LLM quando o detector dispara",
+}
 _LF_ENDPOINT_TABLES = {
     "snapshot": "snapshot_cycles",
     "hl_orders": "hl_orders_cycles",

@@ -2780,6 +2780,23 @@ def create_app(config: Dict[str, Any]) -> tuple:
         return jsonify(_ttl_put(
             f"paper_strategy:{sid}", payload, _RESEARCH_CACHE_TTL_S))
 
+    @app.route("/api/open_positions")
+    def api_open_positions():
+        """Unified open positions across every ledger (LF models + engine).
+
+        Read-only composition — LF rows ride the shared TTL-cached models
+        payload, engine rows are computed live like /api/positions. Empty
+        means flat everywhere; it is never an error."""
+        cached = _ttl_get("open_positions")
+        if cached is not None:
+            return jsonify(cached)
+        try:
+            payload = _build_open_positions_rows()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("open_positions failed: %s", exc)
+            payload = {"rows": [], "error": str(exc)[:200]}
+        return jsonify(_ttl_put("open_positions", payload, _RESEARCH_CACHE_TTL_S))
+
     @app.route("/api/paper_trades_feed")
     def api_paper_trades_feed():
         """Merged closed-trade feed across every strategy ledger."""
@@ -2900,6 +2917,18 @@ def create_app(config: Dict[str, Any]) -> tuple:
         from src.research.paper_trades import build_trades_feed
         return {"rows": build_trades_feed(limit)}
 
+    def _build_open_positions_rows() -> Dict[str, Any]:
+        from src.research.paper_trades import (
+            build_open_positions_payload, build_liquidatefun_models_payload)
+        engine_pos = build_positions_payload(_engine) if _engine is not None else []
+        models = _ttl_get("liquidatefun_models")
+        if models is None:
+            models = _ttl_put("liquidatefun_models",
+                              build_liquidatefun_models_payload(),
+                              _RESEARCH_CACHE_TTL_S)
+        return build_open_positions_payload(
+            engine_positions=engine_pos, models_payload=models)
+
     def _overview_shadow_panel() -> Dict[str, Any]:
         """evaluate=1 (what the frontend polls) through the same cache the
         standalone endpoint uses."""
@@ -2966,6 +2995,10 @@ def create_app(config: Dict[str, Any]) -> tuple:
         out["feed"] = _overview_section(
             "paper_trades_feed", _MD_HEALTH_TTL_S,
             lambda: _build_feed_rows(60),
+            {"rows": []})
+        out["open_positions"] = _overview_section(
+            "open_positions", _RESEARCH_CACHE_TTL_S,
+            lambda: _build_open_positions_rows(),
             {"rows": []})
         if request.args.get("include") == "research":
             from src.research.paper_trades import (
