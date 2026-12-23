@@ -293,9 +293,12 @@ The managed pre-push hook (`python scripts/ops/install_git_hooks.py`) is a
 **fast diff-aware gate**, not the full battery. Git's hook stdin defines the
 commits being pushed: existing refs diff against the remote SHA; new refs diff
 against the merge-base with `origin/feat/post-cutover`. Genuinely empty hook
-stdin means there is nothing to push: exit 0 with `nada para enviar`. The
-local gate always
-runs syntax checks for pushed `.py` files, the full security audit,
+stdin means there is nothing to push: exit 0 with `nada para enviar`. Local
+verification runs only when every pushed non-delete object peels to the commit
+checked out at `HEAD` (annotated tags are peeled before comparison) and no
+tracked file has uncommitted changes; otherwise the hook warns, prints no PASS
+for that push, exits 0, and lets CI decide. When the checkout is exact, the
+local gate runs syntax checks for pushed `.py` files, the full security audit,
 `config_hash`, `audit_all.py`, `lookahead_audit.py --ci`, and pytest over the
 changed tests, same-name test matches (including `run_x.py` / `install_x.py`
 matching `test_x.py`), and the fixed critical subset

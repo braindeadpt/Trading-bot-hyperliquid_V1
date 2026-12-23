@@ -26,8 +26,12 @@ Two modes (install via scripts/ops/install_git_hooks.py):
                      ``scripts/ops/run_pre_push_gate.py`` battery instead.
                      Genuinely empty hook stdin exits 0 with ``nada para
                      enviar``; malformed stdin and manual terminal invocation
-                     use the full gate. Exit code passes through. The full
-                     battery stays in CI.
+                     use the full gate. Local verification runs only when every
+                     pushed non-delete object peels to the commit checked out
+                     at HEAD (annotated tags are peeled) and tracked files are
+                     clean; otherwise the hook warns, prints no PASS for that
+                     push, and lets CI decide. Exit code passes through. The
+                     full battery stays in CI.
 
 Exit codes: 0 pass · 1 a check failed · 2 infrastructure error (git
 unavailable / missing frozen manifest).
@@ -71,6 +75,7 @@ class PushDiff(NamedTuple):
     files: tuple[str, ...]
     requires_full: bool
     reasons: tuple[str, ...]
+    verification_warnings: tuple[str, ...] = ()
 
 
 class TestSelection(NamedTuple):
@@ -101,6 +106,11 @@ def _git_stdout(root: Path, *args: str) -> str | None:
     if r.returncode != 0:
         return None
     return r.stdout.strip()
+
+
+def _commit_sha_for_object(root: Path, object_sha: str) -> str | None:
+    """Return the commit reached by a pushed object, peeling annotated tags."""
+    return _git_stdout(root, "rev-parse", f"{object_sha}^{{commit}}")
 
 
 def _parse_pre_push_stdin(stdin_text: str) -> tuple[list[tuple[str, str, str, str]], int]:
@@ -139,6 +149,46 @@ def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
             reasons=("no ref updates received on pre-push stdin; cannot determine the pushed commits",),
         )
 
+    verification_warnings: list[str] = []
+    commit_by_object: dict[str, str | None] = {}
+    head_sha = _git_stdout(root, "rev-parse", "HEAD")
+    dirty_status = _git_stdout(
+        root, "status", "--porcelain=v1", "--untracked-files=no",
+    )
+    if dirty_status is None:
+        verification_warnings.append(
+            "could not determine whether tracked files are clean; local checkout cannot be trusted"
+        )
+    elif dirty_status:
+        verification_warnings.append(
+            "uncommitted changes in tracked files; local checks would test the working tree "
+            "rather than only the pushed commit"
+        )
+    if not head_sha:
+        verification_warnings.append(
+            "HEAD could not be resolved; pushed objects cannot be matched to the local checkout"
+        )
+
+    for local_ref, local_sha, _remote_ref, _remote_sha in updates:
+        if _is_zero_sha(local_sha):
+            continue
+        commit_sha = _commit_sha_for_object(root, local_sha)
+        commit_by_object[local_sha] = commit_sha
+        if commit_sha is None:
+            verification_warnings.append(
+                f"{local_ref}: pushed object {local_sha[:12]} does not peel to a commit"
+            )
+        elif head_sha and commit_sha != head_sha:
+            if commit_sha != local_sha:
+                object_description = (
+                    f"tag object {local_sha[:12]} points at commit {commit_sha[:12]}"
+                )
+            else:
+                object_description = f"commit {commit_sha[:12]}"
+            verification_warnings.append(
+                f"{local_ref}: {object_description} is not checked out at HEAD {head_sha[:12]}"
+            )
+
     changed: list[str] = []
     reasons: list[str] = []
     for local_ref, local_sha, remote_ref, remote_sha in updates:
@@ -146,8 +196,9 @@ def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
             reasons.append(f"{remote_ref}: branch delete — no new commits to inspect")
             continue
 
+        local_commit = commit_by_object.get(local_sha) or local_sha
         if _is_zero_sha(remote_sha):
-            base = _git_stdout(root, "merge-base", DEFAULT_BASE_REF, local_sha)
+            base = _git_stdout(root, "merge-base", DEFAULT_BASE_REF, local_commit)
             if not base:
                 return PushDiff(
                     files=(),
@@ -156,19 +207,20 @@ def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
                         f"{local_ref}: new ref base could not be resolved against "
                         f"{DEFAULT_BASE_REF}; running the full gate",
                     ),
+                    verification_warnings=tuple(verification_warnings),
                 )
             reasons.append(
                 f"{local_ref}: new ref — diffing merge-base with {DEFAULT_BASE_REF} "
-                f"({base[:12]}..{local_sha[:12]})"
+                f"({base[:12]}..{local_commit[:12]})"
             )
         else:
             base = remote_sha
             reasons.append(
                 f"{local_ref}: diffing remote ref {remote_ref} "
-                f"({base[:12]}..{local_sha[:12]})"
+                f"({base[:12]}..{local_commit[:12]})"
             )
 
-        diff = _git_stdout(root, "diff", "--name-only", base, local_sha)
+        diff = _git_stdout(root, "diff", "--no-renames", "--name-only", base, local_commit)
         if diff is None:
             return PushDiff(
                 files=(),
@@ -177,6 +229,7 @@ def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
                     f"{local_ref}: diff base {base[:12]} is not usable locally; "
                     "running the full gate",
                 ),
+                verification_warnings=tuple(verification_warnings),
             )
         for path in diff.splitlines():
             normalized = path.strip().replace("\\", "/")
@@ -187,6 +240,7 @@ def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
         files=tuple(dict.fromkeys(changed)),
         requires_full=False,
         reasons=tuple(reasons),
+        verification_warnings=tuple(verification_warnings),
     )
 
 
@@ -523,16 +577,22 @@ def _pre_push(root: Path, stdin_text: str | None = None) -> int:
         print("[pre-push] nada para enviar.")
         return 0
 
-    if os.environ.get("BOT_PRE_PUSH_FULL") == "1":
-        print("[pre-push] BOT_PRE_PUSH_FULL=1 — running the full gate.")
-        _print_full_gate_ci_note()
-        return _run_full_pre_push_gate(root)
-
     resolution = _resolve_push_diff(root, stdin_text)
 
     print(">>> pre-push: resolving refs and commits being pushed")
     for reason in resolution.reasons:
         print(f"  - {reason}")
+
+    if resolution.verification_warnings:
+        for warning in resolution.verification_warnings:
+            print(f"[pre-push] WARNING: {warning}")
+        print("[pre-push] Pushed object(s) were not verified locally; CI decides.")
+        return 0
+
+    if os.environ.get("BOT_PRE_PUSH_FULL") == "1":
+        print("[pre-push] BOT_PRE_PUSH_FULL=1 — running the full gate.")
+        _print_full_gate_ci_note()
+        return _run_full_pre_push_gate(root)
 
     if resolution.requires_full:
         print("[pre-push] Diff base unavailable — falling back to the full gate.")

@@ -241,13 +241,19 @@ def test_config_hash_check_clean_drift_missing(tmp_path) -> None:
     assert mod._config_hash_check(no_manifest) == 2
 
 
-def test_pre_push_full_env_delegates_to_full_gate(monkeypatch, capsys) -> None:
+def test_pre_push_full_env_delegates_to_full_gate(monkeypatch, capsys, tmp_path) -> None:
     mod = _load_hook()
+    repo, _base_sha = _make_history_repo(tmp_path)
+    local_sha = _commit_file(repo, "src/foo.py", "x = 1\n", "commit foo")
     calls: list = []
     kwargs_seen: list = []
+    real_run = subprocess.run
 
     def fake_run(cmd, **kwargs):
-        calls.append(" ".join(cmd) if isinstance(cmd, list) else str(cmd))
+        rendered = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+        if "run_pre_push_gate.py" not in rendered:
+            return real_run(cmd, **kwargs)
+        calls.append(rendered)
         kwargs_seen.append(kwargs)
         return _FakeResult(7)
 
@@ -256,7 +262,7 @@ def test_pre_push_full_env_delegates_to_full_gate(monkeypatch, capsys) -> None:
     monkeypatch.setenv("GIT_INDEX_FILE", "/poison/index")
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    assert mod._pre_push(ROOT, stdin_text=_push_stdin_line("1" * 40, ZERO_SHA)) == 7
+    assert mod._pre_push(repo, stdin_text=_push_stdin_line(local_sha, ZERO_SHA)) == 7
     assert len(calls) == 1
     assert "run_pre_push_gate.py" in calls[0]
     assert "env" in kwargs_seen[0]
@@ -410,6 +416,143 @@ def test_pre_push_diff_multiple_refs_aggregates_all_pushed_commits(tmp_path) -> 
     assert set(resolution.files) == {"src/foo.py", "src/bar.py"}
 
 
+def test_pre_push_sha_not_head_is_not_claimed_as_locally_verified(monkeypatch, tmp_path, capsys) -> None:
+    mod = _load_hook()
+    repo, base_sha = _make_history_repo(tmp_path)
+    _commit_file(repo, "src/current.py", "x = 1\n", "move HEAD beyond the pushed object")
+    monkeypatch.setattr(
+        mod, "_run_full_pre_push_gate", lambda root: pytest.fail("mismatched SHA must not run the full gate")
+    )
+    monkeypatch.setattr(
+        mod, "_fast_pre_push", lambda root, resolution: pytest.fail("mismatched SHA must not run the fast gate")
+    )
+
+    rc = mod._pre_push(repo, stdin_text=_push_stdin_line(base_sha, ZERO_SHA))
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "not checked out at HEAD" in out
+    assert "not verified locally" in out
+    assert "CI decides" in out
+    assert "[PASS]" not in out
+
+
+def test_pre_push_full_env_still_does_not_verify_mismatched_sha(monkeypatch, tmp_path, capsys) -> None:
+    mod = _load_hook()
+    repo, base_sha = _make_history_repo(tmp_path)
+    _commit_file(repo, "src/current.py", "x = 1\n", "move HEAD beyond the pushed object")
+    monkeypatch.setenv("BOT_PRE_PUSH_FULL", "1")
+    monkeypatch.setattr(
+        mod, "_run_full_pre_push_gate", lambda root: pytest.fail("full mode cannot verify a mismatched SHA")
+    )
+    monkeypatch.setattr(
+        mod, "_fast_pre_push", lambda root, resolution: pytest.fail("full mode must not use the fast gate")
+    )
+
+    rc = mod._pre_push(repo, stdin_text=_push_stdin_line(base_sha, ZERO_SHA))
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "not checked out at HEAD" in out
+    assert "CI decides" in out
+
+
+def test_pre_push_dirty_tracked_files_are_not_claimed_as_locally_verified(monkeypatch, tmp_path, capsys) -> None:
+    mod = _load_hook()
+    repo, _base_sha = _make_history_repo(tmp_path)
+    local_sha = _commit_file(repo, "src/foo.py", "x = 1\n", "commit foo")
+    (repo / "src" / "foo.py").write_text("x = 2\n", encoding="utf-8")
+    monkeypatch.setattr(
+        mod, "_run_full_pre_push_gate", lambda root: pytest.fail("dirty checkout must not run the full gate")
+    )
+    monkeypatch.setattr(
+        mod, "_fast_pre_push", lambda root, resolution: pytest.fail("dirty checkout must not run the fast gate")
+    )
+
+    rc = mod._pre_push(repo, stdin_text=_push_stdin_line(local_sha, ZERO_SHA))
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "uncommitted changes in tracked files" in out
+    assert "not verified locally" in out
+    assert "CI decides" in out
+    assert "[PASS]" not in out
+
+
+def test_pushed_object_commit_peels_annotated_tag(tmp_path) -> None:
+    mod = _load_hook()
+    repo, _base_sha = _make_history_repo(tmp_path)
+    head_sha = _commit_file(repo, "src/foo.py", "x = 1\n", "commit foo")
+    _git(
+        repo,
+        "-c", "user.name=Hook Test", "-c", "user.email=hook-test@example.com",
+        "tag", "-a", "-m", "tag foo", "v1", head_sha,
+    )
+    tag_sha = _git(repo, "rev-parse", "refs/tags/v1")
+
+    assert tag_sha != head_sha
+    assert mod._commit_sha_for_object(repo, tag_sha) == head_sha
+    assert mod._commit_sha_for_object(repo, head_sha) == head_sha
+
+
+def test_pre_push_annotated_tag_pointing_at_head_uses_peeled_commit(monkeypatch, tmp_path, capsys) -> None:
+    mod = _load_hook()
+    repo, _base_sha = _make_history_repo(tmp_path)
+    head_sha = _commit_file(repo, "src/foo.py", "x = 1\n", "commit foo")
+    _git(
+        repo,
+        "-c", "user.name=Hook Test", "-c", "user.email=hook-test@example.com",
+        "tag", "-a", "-m", "tag foo", "v1", head_sha,
+    )
+    tag_sha = _git(repo, "rev-parse", "refs/tags/v1")
+    monkeypatch.setattr(mod, "_fast_pre_push", lambda root, resolution: 5)
+
+    rc = mod._pre_push(repo, stdin_text=_push_stdin_line(tag_sha, ZERO_SHA, ref="refs/tags/v1"))
+
+    assert rc == 5
+    out = capsys.readouterr().out
+    assert "not checked out at HEAD" not in out
+    assert "not verified locally" not in out
+
+
+def test_pre_push_diff_rename_out_of_config_lists_source_and_destination(tmp_path) -> None:
+    mod = _load_hook()
+    repo = _make_repo(tmp_path)
+    base_sha = _commit_file(repo, "config/.env.example", "EXAMPLE=1\n", "base config example")
+    _git(repo, "update-ref", "refs/remotes/origin/feat/post-cutover", base_sha)
+    _git(repo, "switch", "-q", "-c", "lightning/rename")
+    (repo / "docs").mkdir(exist_ok=True)
+    subprocess.run(["git", "mv", "config/.env.example", "docs/env.example"], cwd=str(repo), check=True)
+    subprocess.run(
+        [
+            "git", "-c", "user.name=Hook Test", "-c", "user.email=hook-test@example.com",
+            "commit", "-q", "-m", "move env example out of config",
+        ],
+        cwd=str(repo), check=True,
+    )
+    local_sha = _git(repo, "rev-parse", "HEAD")
+
+    resolution = mod._resolve_push_diff(repo, _push_stdin_line(local_sha, ZERO_SHA))
+
+    assert "config/.env.example" in resolution.files
+    assert "docs/env.example" in resolution.files
+    reason = mod._full_gate_reason_for_files(resolution.files)
+    assert reason is not None
+    assert "config/.env.example" in reason
+
+
+def test_pre_push_invalid_base_invokes_full_gate(monkeypatch, tmp_path) -> None:
+    mod = _load_hook()
+    repo = _make_repo(tmp_path)
+    local_sha = _commit_file(repo, "src/foo.py", "x = 1\n", "commit without default base")
+    monkeypatch.setattr(mod, "_run_full_pre_push_gate", lambda root: 9)
+    monkeypatch.setattr(
+        mod, "_fast_pre_push", lambda root, resolution: pytest.fail("invalid base must not use the fast gate")
+    )
+
+    assert mod._pre_push(repo, stdin_text=_push_stdin_line(local_sha, ZERO_SHA)) == 9
+
+
 def test_pre_push_high_risk_file_invokes_full_gate(monkeypatch, tmp_path, capsys) -> None:
     mod = _load_hook()
     repo, _base_sha = _make_history_repo(tmp_path)
@@ -534,6 +677,35 @@ def test_pre_push_fast_path_runs_static_checks_and_selected_tests(monkeypatch, t
     assert "src/foo.py" in out
     assert "critical" in out
     assert "full battery stays in CI" in out
+
+
+def test_pre_push_fast_path_without_python_files_runs_critical_subset(monkeypatch, tmp_path, capsys) -> None:
+    mod = _load_hook()
+    repo, _base_sha = _make_history_repo(tmp_path)
+    _git(repo, "switch", "-q", "-c", "lightning/docs-only")
+    local_sha = _commit_file(repo, "docs/notes.md", "# notes\n", "docs only")
+    _write_critical_test_files(repo)
+    calls: list[list[str]] = []
+
+    def fake_run_with_timeout(cmd, timeout_s, cwd=None, env=None):
+        calls.append([str(part) for part in cmd])
+        return 0, False, 0.1
+
+    monkeypatch.setattr(mod.gate_run, "run_with_timeout", fake_run_with_timeout)
+    monkeypatch.setattr(
+        mod, "_run_full_pre_push_gate", lambda root: pytest.fail("docs-only diff must not run the full gate")
+    )
+
+    rc = mod._pre_push(repo, stdin_text=_push_stdin_line(local_sha, ZERO_SHA))
+
+    assert rc == 0
+    pytest_cmds = [cmd for cmd in calls if "-m" in cmd and "pytest" in cmd]
+    assert len(pytest_cmds) == 1
+    pytest_cmd = pytest_cmds[0]
+    selected = [part for part in pytest_cmd if part.startswith("tests/")]
+    assert set(selected) == set(CRITICAL_TEST_FILES)
+    out = capsys.readouterr().out
+    assert "No Python files in the pushed diff; critical tests still run." in out
 
 
 def test_pre_push_worktree_hook_git_env_does_not_leak_into_gate_subprocesses(tmp_path) -> None:
