@@ -74,9 +74,12 @@ def _five_days_out() -> str:
     return (datetime.now(timezone.utc) + timedelta(days=5)).strftime("%Y-%m-%d")
 
 
-def seed_recorder_cycles(lf_dir: Path, *, access_until: str = "2027-06-01") -> None:
+def seed_recorder_cycles(lf_dir: Path, *, access_until: str = "2027-06-01",
+                         stale_hl_orders: bool = False) -> None:
     """Healthy recorder cycles — fresh rows in every endpoint table so the
-    payload state is «running»."""
+    payload state is «running». ``stale_hl_orders`` ages only the hl_orders
+    rows past the 3× cadence threshold (45 min) — snapshot stays fresh, so
+    collection keeps the «running» state while one endpoint is stale."""
     now = _now_ms()
     rec = sqlite3.connect(str(lf_dir / "recorder.db"))
     cols = ("ts_fetch_ms INTEGER, coin TEXT, as_of TEXT, age_s REAL,"
@@ -85,10 +88,14 @@ def seed_recorder_cycles(lf_dir: Path, *, access_until: str = "2027-06-01") -> N
                        ("carry_cycles", 600.0), ("health_cycles", 600.0)):
         rec.execute(
             f"CREATE TABLE IF NOT EXISTS {table} (id INTEGER PRIMARY KEY, {cols})")
+        fetch = now - 2 * MINUTE_MS
+        if stale_hl_orders and table == "hl_orders_cycles":
+            fetch = now - 50 * MINUTE_MS
+            age = 3000.0
         rec.execute(
             f"INSERT INTO {table} (ts_fetch_ms,coin,as_of,age_s,alerts_json,ok,cause)"
             " VALUES (?,?,?,?,NULL,1,NULL)",
-            (now - 2 * MINUTE_MS, "BTC", "2026-12-23T13:00:00Z", age))
+            (fetch, "BTC", "2026-12-23T13:00:00Z", age))
     try:
         rec.execute("ALTER TABLE health_cycles ADD COLUMN access_until TEXT")
     except sqlite3.OperationalError:
@@ -244,6 +251,24 @@ def test_item9_no_banner_when_recolha_healthy(pw_browser):
             assert page.locator("#alert-banner").is_visible()
             txt = page.locator("#alert-items").inner_text()
             assert "chave" in txt.lower(), f"key-expiry warning missing: {txt!r}"
+        finally:
+            page.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    # one stale endpoint (hl_orders aged past 3× its 15-min cadence) while
+    # collection itself keeps running → the dados-velhos warning fires
+    lf2 = build_fixture_lf_dir(Path(tempfile.mkdtemp(prefix="lftest9s-")))
+    seed_recorder_cycles(lf2, stale_hl_orders=True)
+    base, srv = boot_server(lf2, clear_cache=True)
+    try:
+        page = _open_page(pw_browser, base)
+        try:
+            page.wait_for_timeout(2000)
+            assert page.locator("#alert-banner").is_visible()
+            txt = page.locator("#alert-items").inner_text()
+            assert "dados velhos" in txt, f"stale-data warning missing: {txt!r}"
+            assert "hl_orders" in txt, f"stale endpoint not named: {txt!r}"
         finally:
             page.close()
     finally:
