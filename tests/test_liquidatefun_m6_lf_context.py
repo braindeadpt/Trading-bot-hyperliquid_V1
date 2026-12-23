@@ -9,6 +9,7 @@ long_record; flow window/venues/buckets; hl_stops stops/take_profits/largest.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -235,6 +236,29 @@ class TestExtractNews:
         title = out["rows"][0]["title"]
         assert "\x00" not in title and "\n" not in title
         assert len(title) <= 160
+
+    def test_shuffled_rows_come_back_newest_first_undated_last(self):
+        def row(title, first_seen, published=None):
+            return {"title": title, "first_seen": first_seen, "published": published}
+
+        out = extract_news({"rows": [
+            row("undated", None),
+            row("oldest", "2026-01-01T11:10:00Z"),
+            row("newest", "2026-01-01T12:50:00+01:00"),  # 11:50Z
+            row("published_only", None, "2026-01-01T11:30:00Z"),
+            row("middle", "2026-01-01T11:40:00Z"),
+        ]})
+        assert [r["title"] for r in out["rows"]] == [
+            "newest", "middle", "published_only", "oldest", "undated"]
+
+    def test_cap_keeps_the_newest_of_a_shuffled_response(self):
+        rows = [{"first_seen": f"2026-01-01T11:{m:02d}:00Z", "title": f"{m:02d}" + "y" * 150}
+                for m in [(i * 7) % 60 for i in range(60)]]
+        capped = cap_lf_context({"news": extract_news({"rows": rows}),
+                                 "catalysts": {"rows": [{"t": "t", "title": "x" * 8000}]}})
+        kept = [int(r["title"][:2]) for r in capped["news"]["rows"]]
+        assert 0 < len(kept) < 60
+        assert kept == list(range(59, 59 - len(kept), -1))
 
     def test_missing_rows_key_gives_empty(self):
         out = extract_news({"meta": {}})
@@ -601,6 +625,31 @@ class TestEventFetch:
         assert elapsed < 5.0  # the decision never waits for the straggler
         assert "missing" in out["flow"]
         assert "missing" not in out["hl_stops"]
+        store.close()
+
+    def test_late_answer_never_changes_the_returned_result(self, tmp_path):
+        store = make_store(tmp_path)
+        release = threading.Event()
+
+        class Blocked(FakeLfClient):
+            def flow(self, coin="BTC", **kw):
+                release.wait(10.0)
+                return super().flow(coin, **kw)
+
+        client = Blocked()
+        collector = LfContextCollector(client=client, event_client=client, store=store,
+                                       event_timeout_s=0.2)
+        before = set(threading.enumerate())
+        out = collector.fetch_event_context("BTC", 1_000_000_000_000)
+        stragglers = [t for t in set(threading.enumerate()) - before
+                      if t.name == "lf-ctx-flow"]
+        assert stragglers and out["flow"] == {"missing": "timeout_5s"}
+        release.set()
+        for t in stragglers:
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+        assert out["flow"] == {"missing": "timeout_5s"}
+        assert store.latest_lf_context("flow", "BTC", before_ms=1_000_000_000_001) is None
         store.close()
 
     def test_failing_source_missing_with_cause(self, tmp_path):

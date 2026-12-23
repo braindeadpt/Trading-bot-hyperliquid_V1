@@ -27,6 +27,7 @@ from .lf_context import (
     CONTEXT_STALE_MS,
     NEWS_STALE_MS,
     cap_lf_context,
+    parse_iso_ms as _parse_iso_ms,
     source_view,
 )
 from .store import M6Store
@@ -400,23 +401,6 @@ def price_action_block(bot_db: Path, coin: str, ts_ms: int) -> Dict[str, Any]:
     if median_5m is not None and median_5m > 0 and len(volumes) >= 5:
         out["volume_5m_vs_median_24h"] = sum(volumes[-5:]) / median_5m
     return out
-
-
-def _parse_iso_ms(text: Any) -> Optional[int]:
-    """Parse the API's UTC ISO strings ("2026-12-23T15:14:12Z") to epoch ms."""
-    if not isinstance(text, str) or not text.strip():
-        return None
-    value = text.strip()
-    if value.endswith("Z"):
-        value = value[:-1] + "+00:00"
-    try:
-        from datetime import datetime, timezone
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return int(parsed.timestamp() * 1000)
 
 
 def lf_context_block(store: M6Store, now_ms: int, coins: Tuple[str, ...],
