@@ -288,6 +288,23 @@ python -m pytest -m unit                              # ad-hoc: unit only
 python -m pytest tests/test_cvd_orderflow.py -v       # ad-hoc: single file
 ```
 
+### Local pre-push gate
+The managed pre-push hook (`python scripts/ops/install_git_hooks.py`) is a
+**fast diff-aware gate**, not the full battery. Git's hook stdin defines the
+commits being pushed: existing refs diff against the remote SHA; new refs diff
+against the merge-base with `origin/feat/post-cutover`. The local gate always
+runs syntax checks for pushed `.py` files, the full security audit,
+`config_hash`, `audit_all.py`, `lookahead_audit.py --ci`, and pytest over the
+changed tests, same-name test matches, and the fixed critical subset
+(`test_critical_fixes.py`, `test_cascade_simulation.py`,
+`test_engine_boot_integration.py`, `test_mainnet_readiness_5_6.py`,
+`test_config_dual_module_identity.py`). It prints which tests ran and why.
+
+The full gate runs instead for root `requirements*.txt`, any `conftest.py`,
+`pytest.ini`, anything under `config/`, an unresolvable diff base, or
+`BOT_PRE_PUSH_FULL=1`; `python scripts/ops/run_pre_push_gate.py` remains the
+manual full gate. The complete battery always remains in CI.
+
 ### Notes
 - `tests/test_ws.py`, `tests/test_ws_coin.py`, `tests/test_ws_ctx.py`, and
   `tests/test_funding.py` are marked `network` — they make real calls and are
@@ -452,9 +469,9 @@ Effective settings are logged once at engine start (`Effective risk: leverage=..
 
 Before submitting any code change:
 
-1. **Run the security audit** and ensure zero CRITICAL / MED / LOW findings (HIGH is acceptable only for pre-existing `AUDIT-005` in `crash_recovery.py`):
+1. **Run the security audit with the gate baseline** — CRITICAL always fails; HIGH fails unless it is in `ACCEPTED_HIGH_BASELINE`. LOW/MEDIUM findings are reported but do not currently fail the gate by themselves:
    ```bash
-   python main.py --audit
+   python -X utf8 -m src.security.audit --src-dir src --enforce-baseline -v
    ```
 2. **Run `audit_all.py`** to verify no import / instantiation regressions:
    ```bash
@@ -608,14 +625,14 @@ Hooks: `src/research/phase08_preregister.py`, `phase10_preregister.py`.
 
 Project skills live in **`.agents/skills/<name>/SKILL.md`** — the
 cross-platform standard location (readable by Devin CLI, and any
-`.agents`-compatible agent). Thin forwarders in `.claude/skills/` point Claude
-Code at the same canonical files; `CLAUDE.md` at the root includes this file
-(`@AGENTS.md`). Edit skills only in `.agents/skills/` — never fork the
-pointers.
+`.agents`-compatible agent). Thin forwarders in `.claude/skills/` and
+`.devin/skills/` point agent-specific tooling at the same canonical files;
+`CLAUDE.md` at the root includes this file (`@AGENTS.md`). Edit skills only in
+`.agents/skills/` — never fork the pointers.
 
 | Skill | Purpose |
 |---|---|
-| `pre-push` | Full gate: preflight → security audit → config-hash → CI battery |
+| `pre-push` | Diff-aware fast local gate, full-gate fallback rules, and manual full battery |
 | `research-experiment` | `research_program.md` invariants, window discipline, verdict vocabulary, ledger format |
 | `data-provenance` | Provider tiers — which candle source is OOS-grade vs research-only |
 | `promotion-gate` | Checklist before any promotion/demotion/registry change |
