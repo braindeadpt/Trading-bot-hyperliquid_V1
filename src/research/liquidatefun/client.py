@@ -62,11 +62,12 @@ BACKOFF_CAP_S = 60.0
 # header is still respected — just never beyond this cap.
 RETRY_AFTER_CAP_S = 120.0
 # Frozen prereg §7.5/§7.6 — per-consumer sub-caps in one shared state file.
-# collect 850/day (recolha) + m5 150/day (M5 exploration) = the bot's
-# combined 1 000/day, half the key's 2 000/day 30-day plan; the other half
-# is the CLAREZA project's margin, untouchable from here.
-CONSUMER_CAPS: Dict[str, int] = {"collect": 850, "m5": 150}
-TOTAL_CAP = sum(CONSUMER_CAPS.values())  # 1 000 — never exceeded
+# collect 850/day (recolha) + m5 150/day (M5 exploration) + m6 500/day
+# (M6 context, owner decision 2026-12-23 — prereg note) = the bot's combined
+# 1 500/day of the key's 2 000/day 30-day plan; the rest is the CLAREZA
+# project's margin, untouchable from here.
+CONSUMER_CAPS: Dict[str, int] = {"collect": 850, "m5": 150, "m6": 500}
+TOTAL_CAP = sum(CONSUMER_CAPS.values())  # 1 500 — never exceeded
 LOCK_TIMEOUT_S = 5.0
 LOCK_RETRY_S = 0.05
 RECONSTRUCTION_MARGIN_PCT = 0.05  # +5 % of each consumer cap on rebuild
@@ -333,8 +334,12 @@ class _DailyBudget:
         """{date, total, by_consumer} for diagnostics — lock-protected read."""
         with _FileLock(self.lock_path, self._lock_timeout):
             state = self._load_locked()
+            # normalize absent consumers to 0: a state file written before a
+            # consumer existed (e.g. pre-m6) reads as zero, never as missing
+            by_consumer = {name: int(state["by_consumer"].get(name, 0))
+                           for name in self._caps}
             return {"date": state["date"], "total": state["total"],
-                    "by_consumer": dict(state["by_consumer"])}
+                    "by_consumer": by_consumer}
 
     # -- internals under the lock ----------------------------------------------
 
@@ -527,6 +532,45 @@ class LiquidateFunClient:
     def carry(self, coin: str, format: str = "json") -> LfResponse:
         """GET /v1/carry — funding across exchanges on one 8h scale."""
         return self._get("/v1/carry", {"coin": coin, "format": format})
+
+    # -- M6 v2 endpoints (owner decision 2026-12-23) --------------------------
+    # Thin wrappers over the documented parameters — the M6 context collector
+    # owns the extraction of useful fields, the client only transports.
+
+    def news(self, coin: str = "", hours: int = 24, limit: int = 50,
+             format: str = "json") -> LfResponse:
+        """GET /v1/news — headlines newest first, each with its site times."""
+        return self._get("/v1/news", {
+            "coin": coin, "hours": str(hours), "limit": str(limit),
+            "format": format})
+
+    def catalysts(self, only: str = "all", days_back: int = 7,
+                  days_ahead: int = 7, country: str = "USA",
+                  importance: str = "high",
+                  format: str = "json") -> LfResponse:
+        """GET /v1/catalysts — scheduled releases with forecast/previous/actual."""
+        return self._get("/v1/catalysts", {
+            "only": only, "days_back": str(days_back),
+            "days_ahead": str(days_ahead), "country": country,
+            "importance": importance, "format": format})
+
+    def context(self, coin: str = "BTC", format: str = "json") -> LfResponse:
+        """GET /v1/context — how unusual the coin's readings are vs history."""
+        return self._get("/v1/context", {"coin": coin, "format": format})
+
+    def flow(self, coin: str = "BTC", minutes: int = 60, bucket: int = 5,
+             format: str = "json") -> LfResponse:
+        """GET /v1/flow — taker flow and maker behaviour per time bucket."""
+        return self._get("/v1/flow", {
+            "coin": coin, "minutes": str(minutes), "bucket": str(bucket),
+            "format": format})
+
+    def hl_stops(self, coin: str = "BTC", minutes: int = 60, limit: int = 12,
+                 wallets: str = "no", format: str = "json") -> LfResponse:
+        """GET /v1/hl_stops — the stops/take-profits that fired on Hyperliquid."""
+        return self._get("/v1/hl_stops", {
+            "coin": coin, "minutes": str(minutes), "limit": str(limit),
+            "wallets": wallets, "format": format})
 
     def calls_today(self) -> Dict[str, Any]:
         """{date, total, by_consumer} — diagnostics for the report."""

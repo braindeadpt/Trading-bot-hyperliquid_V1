@@ -907,3 +907,20 @@ M6, agente de eventos, aprovado pelo dono; arranque obrigatoriamente em dry
   de `data/liquidatefun/m6_start.json` com `start_date` e `amendment_commit`.
   Sem esse ficheiro válido fica sempre em dry. Trades fechadas nunca são
   recalculadas nem reescritas.
+
+
+## Emenda 6 — 2026-12-23 (orçamento Liquidate.Fun: consumidor m6; decisão do dono)
+
+- Junta-se o consumidor **`m6`** à tabela do §7.5/§7.6 com **500 chamadas/dia**.
+  `collect` fica em 850/dia e `m5` em 150/dia, inalterados. O total combinado do
+  bot sobe de **1 000 para 1 500/dia**, dentro das 2 000/dia do plano de 30
+  dias da chave; a margem do projecto CLAREZA mantém-se intocável.
+- Um estado de orçamento escrito antes desta emenda não tem a chave `m6`: lê-se
+  como **0** — sem reset e sem perda da contagem do dia dos outros consumidores.
+- Esgotar o `m6` nunca bloqueia `collect` nem `m5`: os sub-caps por consumidor
+  mantêm-se independentes, como sempre.
+- O tecto máximo do `m6` está dimensionado em 384 chamadas/dia (96 news +
+  24 catalysts + 72 context + 192 de eventos); os 500/dia ficam com margem
+  para repetições contadas e arranques. Os dados recolhidos pelo `m6` servem
+  o pacote do agente M6 — ver a Emenda 2 de
+  `notes/liquidatefun-m6-spec-2026-12-23.md`.

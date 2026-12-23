@@ -128,3 +128,4 @@ _regtask.ps1
 .ref/
 docs/media/
 docs/superpowers/
+/.tmp_*
