@@ -203,6 +203,29 @@ def test_pytest_stage_propagates_utf8_mode(monkeypatch) -> None:
     assert kwargs["env"]["PYTHONUTF8"] == "1"
 
 
+def test_stage_env_strips_git_local_env_vars(monkeypatch) -> None:
+    runner = _load_runner()
+    kwargs_seen: list = []
+
+    def fake_run(cmd, **kwargs):
+        kwargs_seen.append(kwargs)
+        return _FakeResult(0)
+
+    monkeypatch.setenv("GIT_DIR", "/poison/.git")
+    monkeypatch.setenv("GIT_INDEX_FILE", "/poison/index")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "poison")
+    _patch_stages(monkeypatch, runner, fake_run)
+    monkeypatch.setattr(sys, "argv", ["run_ci_tests.py"])
+
+    assert runner.main() == 0
+    assert len(kwargs_seen) == 3
+    for kwargs in kwargs_seen:
+        assert kwargs["env"]["PYTHONUTF8"] == "1"
+        assert "GIT_DIR" not in kwargs["env"]
+        assert "GIT_INDEX_FILE" not in kwargs["env"]
+        assert "GIT_CONFIG_PARAMETERS" not in kwargs["env"]
+
+
 # ---------------------------------------------------------------------------
 # 3. A drifted settings.yaml makes the runner exit 1
 # ---------------------------------------------------------------------------

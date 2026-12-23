@@ -192,6 +192,29 @@ def test_skip_flags_remove_stages(monkeypatch) -> None:
     assert calls == ["ci"], calls
 
 
+def test_gate_stages_strip_git_local_env_vars(monkeypatch) -> None:
+    gate = _load_gate()
+    kwargs_seen: list = []
+
+    def fake_run(cmd, **kwargs):
+        kwargs_seen.append(kwargs)
+        return _FakeResult(0)
+
+    monkeypatch.setenv("GIT_DIR", "/poison/.git")
+    monkeypatch.setenv("GIT_INDEX_FILE", "/poison/index")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "poison")
+    _patch_stages(monkeypatch, gate, fake_run)
+    monkeypatch.setattr(sys, "argv", ["run_pre_push_gate.py"])
+
+    assert gate.main() == 0
+    assert len(kwargs_seen) == 3
+    for kwargs in kwargs_seen:
+        assert kwargs.get("env") is not None
+        assert "GIT_DIR" not in kwargs["env"]
+        assert "GIT_INDEX_FILE" not in kwargs["env"]
+        assert "GIT_CONFIG_PARAMETERS" not in kwargs["env"]
+
+
 # ---------------------------------------------------------------------------
 # 2b. Optional preflight stage (--preflight)
 # ---------------------------------------------------------------------------

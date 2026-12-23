@@ -79,7 +79,7 @@ def _run(cmd: list, label: str, timeout_s: float, log_handle=None) -> int:
     print(f"\n{'=' * 70}\n>>> {label} (timeout {int(timeout_s // 60)} min)\n{'=' * 70}")
     stage_start = datetime.now(timezone.utc)
     rc, timed_out, duration = gate_run.run_with_timeout(
-        cmd, timeout_s=timeout_s, cwd=str(ROOT),
+        cmd, timeout_s=timeout_s, cwd=str(ROOT), env=gate_run.env_without_git_local_vars(),
     )
     if log_handle is not None:
         gate_run.log_stage(log_handle, label, stage_start, duration, rc, timed_out)
@@ -154,6 +154,7 @@ def main() -> int:
         pf_start = datetime.now(timezone.utc)
         pf_rc, pf_timed_out, pf_duration = gate_run.run_with_timeout(
             preflight_cmd, timeout_s=gate_run.PREFLIGHT_TIMEOUT_S, cwd=str(ROOT),
+            env=gate_run.env_without_git_local_vars(),
         )
         gate_run.log_stage(log_handle, "preflight", pf_start, pf_duration, pf_rc, pf_timed_out)
         if pf_timed_out:
@@ -209,7 +210,7 @@ def main() -> int:
     if not args.skip_audit:
         sep = os.pathsep
         audit_env = {
-            **os.environ,
+            **gate_run.env_without_git_local_vars(),
             "PYTHONPATH": f"{ROOT}{sep}{ROOT / 'src'}",
         }
         audit_cmd = [
@@ -246,7 +247,7 @@ def main() -> int:
     if not args.skip_hash:
         sep = os.pathsep
         hash_env = {
-            **os.environ,
+            **gate_run.env_without_git_local_vars(),
             "PYTHONPATH": f"{ROOT}{sep}{ROOT / 'src'}",
         }
         hash_cmd = [

@@ -4,6 +4,26 @@
 
 ---
 
+## Regras de trabalho
+
+Estas regras são obrigatórias para qualquer agente a trabalhar neste repositório:
+
+- **Sem merge nem deploy sem ordem expressa do dono.** CI verde, auditoria ou
+  aprovação de reviewer nunca substituem a ordem.
+- **Se o SSH pedir Tailscale** (login interativo ou verificação adicional),
+  parar imediatamente e avisar o dono — nunca tentar contornar.
+- **Chaves nunca em código, logs ou commits** — apenas no vault ou em variáveis
+  de ambiente.
+- **Sem deploy durante as sessões do M5** (00:30, 07:30, 13:00 e 19:00 UTC).
+- **Uma só sessão de agente por PR** — antes de trabalhar num PR, confirmar que
+  nenhuma outra sessão está ativa nele.
+- **Fechar os processos próprios** — shells em background, monitores, túneis
+  SSH — e remover ficheiros temporários antes de terminar.
+- **Ler e responder a todos os comentários dos revisores** no PR (Devin Review,
+  PR-Agent ou humanos) antes de qualquer merge.
+
+---
+
 ## 1. Project Overview
 
 This is the **Hyperliquid Premium Trading Bot** — an async Python trading bot for the Hyperliquid perpetuals exchange. It supports **paper trading** (default), **testnet**, and **mainnet** execution modes.
@@ -288,6 +308,37 @@ python -m pytest -m unit                              # ad-hoc: unit only
 python -m pytest tests/test_cvd_orderflow.py -v       # ad-hoc: single file
 ```
 
+### Local pre-push gate
+The managed pre-push hook (`python scripts/ops/install_git_hooks.py`) is a
+**fast diff-aware gate**, not the full battery. Git's hook stdin defines the
+commits being pushed: existing refs diff against the remote SHA; new refs diff
+against the merge-base with `origin/feat/post-cutover`. Genuinely empty hook
+stdin means there is nothing to push: exit 0 with `nada para enviar`. If any
+pushed non-delete object does not peel to the commit checked out at `HEAD`
+(annotated tags are peeled before comparison), the hook abstains: it warns,
+prints no PASS for that push, exits 0, and lets CI decide — it never verifies
+content that was not pushed. Otherwise the local gate runs **even when tracked
+files have uncommitted changes**: the hook lists the dirty files, a gate
+failure blocks the push naming them, and a pass exits 0 but is reported as
+*not verified exactly* — never PASS — because the pushed tree does not include
+the uncommitted edits. The gate itself is syntax checks for pushed `.py`
+files, the full security audit,
+`config_hash`, `audit_all.py`, `lookahead_audit.py --ci`, and pytest over the
+changed tests, same-name test matches (including `run_x.py` / `install_x.py`
+matching `test_x.py`), and the fixed critical subset
+(`test_critical_fixes.py`, `test_cascade_simulation.py`,
+`test_engine_boot_integration.py`, `test_mainnet_readiness_5_6.py`,
+`test_config_dual_module_identity.py`). It prints which tests ran and why.
+
+The full gate runs instead for root `requirements*.txt`, any `conftest.py`,
+`pytest.ini`, anything under `config/`, malformed hook stdin, an unresolvable
+diff base, `BOT_PRE_PUSH_FULL=1`, or manual terminal invocation;
+`python scripts/ops/run_pre_push_gate.py` remains the manual full gate. The
+complete battery always remains in CI. The hook, full gate, and CI runner strip
+the repository-local git variables listed by `git rev-parse --local-env-vars`
+before launching subprocesses, so tests that run git in temporary directories
+cannot mutate the pushing repository when the push comes from a linked worktree.
+
 ### Notes
 - `tests/test_ws.py`, `tests/test_ws_coin.py`, `tests/test_ws_ctx.py`, and
   `tests/test_funding.py` are marked `network` — they make real calls and are
@@ -308,7 +359,7 @@ python -m pytest tests/test_cvd_orderflow.py -v       # ad-hoc: single file
 ```bash
 python audit_all.py
 ```
-This imports and instantiates every major module to verify they load without import errors. It is **not** the security audit.
+This imports and instantiates every major module to verify they load without import errors. It prints every failure it finds and exits 1 if any component check failed. It is **not** the security audit.
 
 ---
 
@@ -452,9 +503,9 @@ Effective settings are logged once at engine start (`Effective risk: leverage=..
 
 Before submitting any code change:
 
-1. **Run the security audit** and ensure zero CRITICAL / MED / LOW findings (HIGH is acceptable only for pre-existing `AUDIT-005` in `crash_recovery.py`):
+1. **Run the security audit with the gate baseline** — CRITICAL always fails; HIGH fails unless it is in `ACCEPTED_HIGH_BASELINE`. LOW/MEDIUM findings are reported but do not currently fail the gate by themselves:
    ```bash
-   python main.py --audit
+   python -X utf8 -m src.security.audit --src-dir src --enforce-baseline -v
    ```
 2. **Run `audit_all.py`** to verify no import / instantiation regressions:
    ```bash
@@ -608,14 +659,14 @@ Hooks: `src/research/phase08_preregister.py`, `phase10_preregister.py`.
 
 Project skills live in **`.agents/skills/<name>/SKILL.md`** — the
 cross-platform standard location (readable by Devin CLI, and any
-`.agents`-compatible agent). Thin forwarders in `.claude/skills/` point Claude
-Code at the same canonical files; `CLAUDE.md` at the root includes this file
-(`@AGENTS.md`). Edit skills only in `.agents/skills/` — never fork the
-pointers.
+`.agents`-compatible agent). Thin forwarders in `.claude/skills/` and
+`.devin/skills/` point agent-specific tooling at the same canonical files;
+`CLAUDE.md` at the root includes this file (`@AGENTS.md`). Edit skills only in
+`.agents/skills/` — never fork the pointers.
 
 | Skill | Purpose |
 |---|---|
-| `pre-push` | Full gate: preflight → security audit → config-hash → CI battery |
+| `pre-push` | Diff-aware fast local gate, full-gate fallback rules, and manual full battery |
 | `research-experiment` | `research_program.md` invariants, window discipline, verdict vocabulary, ledger format |
 | `data-provenance` | Provider tiers — which candle source is OOS-grade vs research-only |
 | `promotion-gate` | Checklist before any promotion/demotion/registry change |

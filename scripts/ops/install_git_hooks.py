@@ -2,8 +2,12 @@
 
 The pre-commit hook runs the FAST path (scripts/ops/run_git_hooks.py --hook
 pre-commit): syntax check + scoped security audit + config_hash, only over
-the staged files — seconds per commit. The pre-push hook runs the FULL gate
-(--hook pre-push): pytest battery + security audit + config_hash.
+the staged files — seconds per commit. The pre-push hook runs the diff-aware
+fast gate (--hook pre-push): quick static checks plus changed/name-matched
+and critical tests, with the full gate as fallback. Empty hook stdin exits
+without work; malformed stdin or manual terminal invocation uses the full
+gate. If the checkout does not exactly match the pushed commit, the hook warns
+and lets CI decide. The full battery remains in CI.
 
 Idempotent: re-running replaces only hooks this installer wrote (identified
 by a marker header). A pre-existing hook written by someone else is left
