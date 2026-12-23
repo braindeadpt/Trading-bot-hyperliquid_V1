@@ -330,9 +330,75 @@ def _recent_trades(ledger, coin: str, limit: int = 5) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def _median(values: List[float]) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def price_action_block(bot_db: Path, coin: str, ts_ms: int) -> Dict[str, Any]:
+    """Signed price-action block for the agent package (owner audit
+    2026-12-23, PR #62 point 1): signed close-to-close changes at 1/5/15/60
+    minutes, high/low extremes of the last 60 minutes, the last 30 one-minute
+    closes and the 5-minute volume divided by its trailing-24h median.
+
+    Closed candles only — a forming minute never leaks. Positional indexing
+    over the closed-candle series, same convention as the collector's
+    absolute values the detector uses. Any piece without enough history is
+    null, never invented.
+    """
+    out: Dict[str, Any] = {
+        "price_chg_1m_pct": None, "price_chg_5m_pct": None,
+        "price_chg_15m_pct": None, "price_chg_60m_pct": None,
+        "high_60m": None, "low_60m": None,
+        "closes_1m": None, "volume_5m_vs_median_24h": None,
+    }
+    bot_path = Path(bot_db)
+    if not bot_path.exists():
+        return out
+    try:
+        con = sqlite3.connect(f"file:{bot_path}?mode=ro", uri=True, timeout=3.0)
+        try:
+            rows = con.execute(
+                "SELECT timestamp_ms, high, low, close, volume FROM candles_1m"
+                " WHERE symbol=? AND timestamp_ms>=? AND timestamp_ms<=?"
+                " ORDER BY timestamp_ms",
+                (coin, int(ts_ms) - 24 * 3_600_000, int(ts_ms))).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return out
+    canon = canonical_candle_rows(rows)
+    closed = [(int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]))
+              for r in canon if int(r[0]) + MINUTE_MS <= int(ts_ms)]
+    if not closed:
+        return out
+    closes = [r[3] for r in closed]
+    volumes = [r[4] for r in closed]
+    for minutes, key in ((1, "price_chg_1m_pct"), (5, "price_chg_5m_pct"),
+                         (15, "price_chg_15m_pct"), (60, "price_chg_60m_pct")):
+        if len(closes) > minutes and closes[-1 - minutes] > 0:
+            out[key] = (closes[-1] / closes[-1 - minutes] - 1.0) * 100.0
+    window60 = closed[-60:]
+    out["high_60m"] = max(r[1] for r in window60)
+    out["low_60m"] = min(r[2] for r in window60)
+    out["closes_1m"] = closes[-30:]
+    rolling = [sum(volumes[i - 4:i + 1]) for i in range(4, len(volumes))]
+    median_5m = _median(rolling)
+    if median_5m is not None and median_5m > 0 and len(volumes) >= 5:
+        out["volume_5m_vs_median_24h"] = sum(volumes[-5:]) / median_5m
+    return out
+
+
 def assemble_m6_input(store: M6Store, ledger, recorder_db: Path,
                       ts_ms: int, *, kind: str,
                       event: Optional[Dict[str, Any]],
+                      bot_db: Path,
                       coins: Tuple[str, ...] = COINS) -> M6InputResult:
     """Assemble the canonical M6 package at decision instant ``ts_ms``."""
     now = int(ts_ms)
@@ -384,6 +450,19 @@ def assemble_m6_input(store: M6Store, ledger, recorder_db: Path,
                 "candle_age_ms": metric.get("candle_age_ms"),
                 "liquidation_age_ms": metric.get("liquidation_age_ms"),
             }
+            # signed 5-minute open-interest change from the minute metric rows
+            oi_now = metric.get("oi")
+            prev = store.metric_at_or_before(
+                coin, int(metric["ts_ms"]) - 5 * MINUTE_MS)
+            oi_prev = prev.get("oi") if prev is not None else None
+            if oi_now is not None and oi_prev is not None and float(oi_prev) > 0:
+                market["oi_chg_5m_pct"] = (float(oi_now) / float(oi_prev) - 1.0) * 100.0
+            else:
+                market["oi_chg_5m_pct"] = None
+        # candle-derived price action is independent of the metric row —
+        # candles and HL metrics fail differently
+        market.update(price_action_block(bot_db, coin, now))
+        market.setdefault("oi_chg_5m_pct", None)
         pos = ledger.get_open_position("M6", coin)
         memory = store.memory_get(coin)
         coin_out[coin] = {

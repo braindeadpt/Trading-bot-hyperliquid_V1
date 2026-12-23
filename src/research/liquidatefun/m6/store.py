@@ -336,20 +336,27 @@ class M6Store:
         return dict(row) if row is not None else None
 
     def event_gate_cause(self, coin: str, now_ms: int, day_cost_usd: float,
-                         exclude_event_id: Optional[int] = None) -> Optional[str]:
+                         exclude_event_id: Optional[int] = None,
+                         as_of_ms: Optional[int] = None) -> Optional[str]:
         if float(day_cost_usd) >= DAILY_COST_CAP_USD:
             return "cost_cap"
         day = utc_day(now_ms)
         if self.count_event_calls(day) >= MAX_EVENT_CALLS_PER_DAY:
             return "daily_event_cap"
-        # spec §4 literal: "pausa de 5 min por moeda após um disparo" — every
-        # detector fire is a disparo, including ones the cooldown itself
-        # suppresses; a continuously abnormal market therefore keeps pausing.
-        sql = "SELECT MAX(ts_ms) m FROM lf_m6_events WHERE coin=?"
+        # Owner audit 2026-12-23: the 5-minute pause counts from the last
+        # event that GENERATED a call or is still queued ('called' /
+        # 'triggered') — never from suppressed or expired ones, which never
+        # cost anything. ``as_of_ms`` caps the reference window: a queued
+        # event being evaluated is never suppressed by a LATER event.
+        sql = ("SELECT MAX(ts_ms) m FROM lf_m6_events WHERE coin=?"
+               " AND status IN ('called','triggered')")
         args: List[Any] = [coin]
         if exclude_event_id is not None:
             sql += " AND id<>?"
             args.append(int(exclude_event_id))
+        if as_of_ms is not None:
+            sql += " AND ts_ms<=?"
+            args.append(int(as_of_ms))
         row = self.connect().execute(sql, tuple(args)).fetchone()
         if row is not None and row["m"] is not None:
             age = int(now_ms) - int(row["m"])
@@ -423,7 +430,8 @@ class M6Store:
 
     def decisions_for_coin(self, coin: str, limit: int = 6) -> List[Dict[str, Any]]:
         rows = self.connect().execute(
-            "SELECT ts_ms,kind,decision_status,cause,final_actions_json,cost_usd"
+            "SELECT ts_ms,kind,decision_status,cause,final_actions_json,cost_usd,"
+            "execution_json"
             " FROM lf_m6_decisions ORDER BY ts_ms DESC LIMIT 200").fetchall()
         out: List[Dict[str, Any]] = []
         for row in rows:
@@ -434,11 +442,21 @@ class M6Store:
             action = actions.get(coin)
             if not isinstance(action, dict):
                 continue
+            execution: Dict[str, Any] = {"status": None, "cause": None}
+            try:
+                ex_all = json.loads(row["execution_json"] or "{}")
+                ex_coin = ex_all.get(coin)
+                if isinstance(ex_coin, dict):
+                    execution = {"status": ex_coin.get("status"),
+                                 "cause": ex_coin.get("cause")}
+            except Exception:
+                pass
             out.append({"ts_ms": int(row["ts_ms"]), "kind": row["kind"],
                         "status": row["decision_status"], "cause": row["cause"],
                         "action": action.get("action"),
                         "confidence": action.get("confidence"),
                         "reason": action.get("reason"),
+                        "execution": execution,
                         "cost_usd": float(row["cost_usd"] or 0.0)})
             if len(out) >= int(limit):
                 break

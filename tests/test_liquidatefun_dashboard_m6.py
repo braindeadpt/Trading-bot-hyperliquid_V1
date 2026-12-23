@@ -140,3 +140,35 @@ def test_m6_card_benchmark_verdict_when_present(tmp_path, monkeypatch):
     m6 = rows["M6"]["m6"]
     assert m6["benchmark"]["verdict"] == "SEM_KILL"
     assert m6["benchmark"]["percentile_of_real"] == pytest.approx(88.0)
+
+
+def test_m6_events_count_not_capped_at_40(tmp_path, monkeypatch):
+    """PR #62 owner audit point 7 — the day's event count must reflect ALL
+    events of the day, not just the 40 rows fetched for display."""
+    con = mk_paper_db(tmp_path / "paper.db")
+    con.close()
+    store = mk_m6_db(tmp_path / "m6" / "m6.db")
+    for i in range(45):
+        store.insert_event(NOW - (i + 1) * MINUTE_MS, "BTC", "volume_p999",
+                           {"volume_5m": 900.0}, status="triggered")
+    store.close()
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+    rows = {r["model"]: r for r in pt.build_liquidatefun_models_payload(NOW)["rows"]}
+    m6 = rows["M6"]["m6"]
+    assert m6["events_today"]["count"] == 45
+    assert m6["events_today"]["n_triggered"] == 45
+    # the display items may stay capped — the count may not
+    assert len(m6["events_today"]["items"]) <= 40
+
+
+def test_m6_cost_cap_fallback_is_050(tmp_path, monkeypatch):
+    """PR #62 owner audit point 7 — when the store import fails the panel's
+    fallback cap must still be the real 0.50 USD/day, never the stale 0.05."""
+    import sys
+    con = mk_paper_db(tmp_path / "paper.db")
+    con.close()
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+    monkeypatch.setitem(sys.modules, "src.research.liquidatefun.m6.store", None)
+    rows = {r["model"]: r for r in pt.build_liquidatefun_models_payload(NOW)["rows"]}
+    m6 = rows["M6"]["m6"]
+    assert m6["cost_cap_usd"] == pytest.approx(0.50)
