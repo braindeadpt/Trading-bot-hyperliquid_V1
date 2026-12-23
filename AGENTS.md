@@ -335,7 +335,7 @@ cannot mutate the pushing repository when the push comes from a linked worktree.
 ```bash
 python audit_all.py
 ```
-This imports and instantiates every major module to verify they load without import errors. It is **not** the security audit.
+This imports and instantiates every major module to verify they load without import errors. It prints every failure it finds and exits 1 if any component check failed. It is **not** the security audit.
 
 ---
 

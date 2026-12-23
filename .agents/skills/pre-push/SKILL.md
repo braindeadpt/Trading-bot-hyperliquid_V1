@@ -23,7 +23,7 @@ Git supplies every pushed ref on stdin. The hook diffs all commits being pushed:
 1. syntax check of pushed `.py` files;
 2. full security audit of `src/` with the accepted-HIGH baseline enforced;
 3. `config_hash` vs the frozen Fase 10 manifest;
-4. `python audit_all.py`;
+4. `python audit_all.py` (prints all component failures and exits nonzero if any occurred);
 5. `python scripts/ops/lookahead_audit.py --ci`;
 6. pytest `unit or integration_offline` over:
    - changed test files;
