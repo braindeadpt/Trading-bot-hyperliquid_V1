@@ -354,6 +354,50 @@ def test_history_cap_per_feed() -> None:
         assert len([h for h in history if h["feed"] == "liquidation_okx"]) == 3
 
 
+def test_write_cadence_report_persists_latest_json(tmp_path, monkeypatch) -> None:
+    """Production-style write_cadence_report persists the raw report dict to
+    feed_cadence_latest.json — the dashboard watchdog panel renders that
+    artifact instead of scanning inside an HTTP request."""
+    import json as _json
+
+    from scripts.research import feed_cadence_diagnostic as dg
+    latest = tmp_path / "feed_cadence_latest.json"
+    monkeypatch.setattr(dg, "LATEST_PATH", latest)
+    monkeypatch.setattr(dg, "REPORT_PATH", tmp_path / "rep.md")
+    monkeypatch.setattr(dg, "HISTORY_PATH", tmp_path / "hist.json")
+    report = {
+        "now_ms": 123,
+        "feeds": {
+            "liquidation_okx": {
+                "status": "DEGRADING",
+                "hist_p95_sec": 30.0, "hist_p99_sec": 45.0,
+                "recent_median_sec": 600.0, "recent_p99_sec": 900.0,
+                "latest_gap_sec": 650.0, "trend_sec_per_gap": 8.0,
+                "cross": "aligned_degrading",
+            }
+        },
+    }
+    dg.write_cadence_report(report)
+    persisted = _json.loads(latest.read_text(encoding="utf-8"))
+    assert persisted["now_ms"] == 123
+    assert persisted["feeds"]["liquidation_okx"]["status"] == "DEGRADING"
+
+
+def test_write_cadence_report_custom_paths_skip_latest_json(tmp_path, monkeypatch) -> None:
+    """A run with custom report/history paths is an experiment — it must not
+    overwrite the production artifact the dashboard renders."""
+    from scripts.research import feed_cadence_diagnostic as dg
+    latest = tmp_path / "feed_cadence_latest.json"
+    monkeypatch.setattr(dg, "LATEST_PATH", latest)
+    report = {"now_ms": 1, "feeds": {}}
+    dg.write_cadence_report(
+        report,
+        path=tmp_path / "custom.md",
+        history_path=tmp_path / "custom_hist.json",
+    )
+    assert not latest.exists()
+
+
 # ── Task 4: streaming reads (no fetchall over unbounded tables) ─────────
 
 def test_run_cadence_streams_without_fetchall(tmp_path, monkeypatch) -> None:
