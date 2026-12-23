@@ -146,6 +146,20 @@ CREATE TABLE IF NOT EXISTS lf_m6_hl_requests (
     error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_m6_hl_requests_ts ON lf_m6_hl_requests(ts_ms);
+
+-- M6 v2 (owner decision 2026-12-23): compact extracts of the five LF
+-- context sources. Only the extract persists — never the raw response.
+CREATE TABLE IF NOT EXISTS lf_m6_lf_context (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    coin TEXT,
+    as_of TEXT,
+    payload_json TEXT NOT NULL,
+    created_ts_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_m6_lf_context_source_ts
+    ON lf_m6_lf_context(source, coin, ts_ms);
 """
 
 
@@ -487,6 +501,30 @@ class M6Store:
         self.connect().execute(
             "INSERT OR REPLACE INTO lf_m6_meta (key,value) VALUES (?,?)", (key, value))
         self.connect().commit()
+
+    # -- LF context extracts (M6 v2) ---------------------------------------------
+
+    def insert_lf_context(self, ts_ms: int, source: str, coin: Optional[str],
+                          as_of: Optional[str], payload: Dict[str, Any]) -> int:
+        """Persist one compact extract. Raw responses never land here."""
+        cur = self.connect().execute(
+            "INSERT INTO lf_m6_lf_context (ts_ms,source,coin,as_of,payload_json,"
+            "created_ts_ms) VALUES (?,?,?,?,?,?)",
+            (int(ts_ms), source, coin or "", as_of,
+             json.dumps(payload or {}, ensure_ascii=False, default=str),
+             self._now_ms()))
+        self.connect().commit()
+        return int(cur.lastrowid)
+
+    def latest_lf_context(self, source: str, coin: Optional[str],
+                          before_ms: int) -> Optional[Dict[str, Any]]:
+        """The newest extract of one source at or before an instant — never
+        anything collected after it (no look-ahead)."""
+        row = self.connect().execute(
+            "SELECT * FROM lf_m6_lf_context WHERE source=? AND coin=? AND ts_ms<=?"
+            " ORDER BY ts_ms DESC LIMIT 1",
+            (source, coin or "", int(before_ms))).fetchone()
+        return dict(row) if row is not None else None
 
     # -- public-HL request accounting ----------------------------------------------
 

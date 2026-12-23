@@ -132,6 +132,7 @@ class M6Engine:
         prompt_path: Path = DEFAULT_PROMPT_PATH,
         now_ms: Callable[[], int] = lambda: int(time.time() * 1000),
         event_queue: Optional[queue_mod.Queue] = None,
+        lf_collector: Optional[Any] = None,
     ) -> None:
         self.ledger = ledger
         self.store = store
@@ -152,6 +153,7 @@ class M6Engine:
             ledger, recorder_db=self.recorder_db, bot_db=self.bot_db,
             start_path=self.start_path, models=(), now_ms=now_ms)
         self.event_queue = event_queue if event_queue is not None else queue_mod.Queue()
+        self.lf_collector = lf_collector
 
     def close(self) -> None:
         self.infra.close()
@@ -546,9 +548,6 @@ class M6Engine:
             return {"status": "existing", "decision_status": existing["decision_status"],
                     "cause": existing["cause"], "decision_key": key,
                     "execution": json.loads(existing["execution_json"] or "{}")}
-        assembled = assemble_m6_input(
-            self.store, self.ledger, self.recorder_db, now, kind=kind, event=event,
-            bot_db=self.bot_db)
         positions = self._positions()
         day = self._day(now)
         day_cost = self.store.daily_cost_usd(day)
@@ -581,6 +580,25 @@ class M6Engine:
                 return {"status": "suppressed", "decision_status": "not_called",
                         "cause": gate, "event_id": int(event["id"]),
                         "execution": execution}
+
+        # Emenda 2.B: flow + hl_stops are fetched fresh only when the event
+        # decision will actually be attempted — suppressed or cost-capped
+        # events never burn LF budget. A collector failure never blocks the
+        # decision; the sources simply go missing.
+        event_context: Optional[Dict[str, Any]] = None
+        if (cause is None and kind == "event" and event is not None
+                and self.lf_collector is not None):
+            try:
+                event_context = self.lf_collector.fetch_event_context(
+                    str(event["coin"]), now)
+            except Exception as exc:  # noqa: BLE001 — evidence failure never stops trading
+                logger.error("M6 lf event-context fetch crashed: %s: %s",
+                             type(exc).__name__, exc)
+                event_context = None
+
+        assembled = assemble_m6_input(
+            self.store, self.ledger, self.recorder_db, now, kind=kind, event=event,
+            bot_db=self.bot_db, event_context=event_context)
 
         if cause is None:
             messages = [

@@ -355,8 +355,9 @@ def test_lf_running_card_full_shape(tmp_path, monkeypatch):
     assert p["state"] == "running"
     assert p["budget"]["by_consumer"]["collect"] == 95
     assert p["budget"]["by_consumer"]["m5"] == 5
-    assert p["budget"]["caps"] == {"collect": 850, "m5": 150}
-    assert p["budget"]["total_cap"] == 1000
+    # spec Emenda 2.A (owner 2026-12-23): the m6 consumer joined the cap table
+    assert p["budget"]["caps"] == {"collect": 850, "m5": 150, "m6": 500}
+    assert p["budget"]["total_cap"] == 1500
     snap = p["endpoints"]["snapshot"]
     assert snap["last_ok"] is True
     assert snap["cycles_24h"] == 3

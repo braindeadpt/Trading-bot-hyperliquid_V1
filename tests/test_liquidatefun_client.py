@@ -269,9 +269,11 @@ class TestLiquidateFunValidation:
 # ---------------------------------------------------------------------------
 
 class TestConsumerCaps:
-    def test_prereg_caps_are_850_150_1000(self):
-        assert CONSUMER_CAPS == {"collect": 850, "m5": 150}
-        assert TOTAL_CAP == 1000
+    def test_prereg_caps_are_850_150_500_1500(self):
+        # amended 2026-12-23 (owner decision): m6 500/day joins the table,
+        # total 1 000 -> 1 500 — see the dated prereg note
+        assert CONSUMER_CAPS == {"collect": 850, "m5": 150, "m6": 500}
+        assert TOTAL_CAP == 1500
 
     def test_unknown_consumer_refused_before_any_http(self, tmp_path):
         transport = FakeTransport([(200, {}, ok_body(fake_snapshot_payload()))])
@@ -698,3 +700,119 @@ class TestMarinErrors:
         with pytest.raises(MarinKeyMissing):
             client.chat_completion(MESSAGES)
         assert transport.calls == []
+
+
+# ---------------------------------------------------------------------------
+# M6 v2 consumer (owner decision 2026-12-23): m6 500/day, total 1500
+# ---------------------------------------------------------------------------
+
+class TestM6ConsumerCaps:
+    def test_m6_exhausted_never_blocks_collect_or_m5(self, tmp_path):
+        transport = FakeTransport([(200, {}, ok_body(fake_snapshot_payload()))])
+        caps = {"collect": 4, "m5": 2, "m6": 1}
+        collector = make_client(tmp_path, transport, consumer="collect", budget_caps=caps)
+        m5 = make_client(tmp_path, transport, consumer="m5", budget_caps=caps)
+        m6 = make_client(tmp_path, transport, consumer="m6", budget_caps=caps)
+        m6.snapshot("BTC")
+        with pytest.raises(LiquidateFunBudgetExhausted):
+            m6.snapshot("BTC")
+        # m6 is at its cap — collect and m5 still spend normally
+        assert collector.snapshot("BTC").status == 200
+        assert m5.snapshot("BTC").status == 200
+
+    def test_old_state_without_m6_reads_zero_no_reset(self, tmp_path):
+        """A state file written by the pre-m6 image has no 'm6' key: the
+        consumer reads as 0 and the day's collect/m5 counts are preserved —
+        no reset, no loss."""
+        transport = FakeTransport([(200, {}, ok_body(fake_snapshot_payload()))])
+        caps = {"collect": 8, "m5": 3, "m6": 2}
+        day = datetime_now_day()
+        old_state = {"date": day, "total": 5,
+                     "by_consumer": {"collect": 4, "m5": 1},
+                     "endpoints": {"/v1/snapshot": 5}}
+        (tmp_path / "budget.json").write_text(json.dumps(old_state), encoding="utf-8")
+        m6 = make_client(tmp_path, transport, consumer="m6", budget_caps=caps)
+        counts = m6.calls_today()
+        assert counts["by_consumer"].get("m6", 0) == 0
+        # and the first real spend increments from zero — the collect/m5
+        # counts survive untouched
+        m6.snapshot("BTC")
+        state = json.loads((tmp_path / "budget.json").read_text(encoding="utf-8"))
+        assert state["by_consumer"]["m6"] == 1
+        assert state["by_consumer"]["collect"] == 4
+        assert state["by_consumer"]["m5"] == 1
+        assert state["total"] == 6
+
+    def test_calls_today_reports_m6_zero_for_old_state(self, tmp_path):
+        """calls_today normalizes absent consumers to 0 rather than omitting
+        them — a reader never has to guess."""
+        day = datetime_now_day()
+        old_state = {"date": day, "total": 2,
+                     "by_consumer": {"collect": 2},
+                     "endpoints": {}}
+        (tmp_path / "budget.json").write_text(json.dumps(old_state), encoding="utf-8")
+        transport = FakeTransport([(200, {}, ok_body(fake_snapshot_payload()))])
+        caps = {"collect": 8, "m5": 3, "m6": 2}
+        client = make_client(tmp_path, transport, consumer="collect", budget_caps=caps)
+        counts = client.calls_today()
+        assert counts["by_consumer"]["m6"] == 0
+        assert counts["by_consumer"]["m5"] == 0
+        assert counts["by_consumer"]["collect"] == 2
+
+
+def datetime_now_day() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+# ---------------------------------------------------------------------------
+# M6 v2 endpoints (owner decision 2026-12-23): news/catalysts/context/flow/hl_stops
+# ---------------------------------------------------------------------------
+
+def _ok_meta_payload() -> dict:
+    return {"meta": {"as_of": AS_OF, "alerts": []}}
+
+
+class TestM6Endpoints:
+    def test_news_passes_documented_params(self, tmp_path):
+        transport = FakeTransport([(200, {}, ok_body(_ok_meta_payload()))])
+        client = make_client(tmp_path, transport)
+        client.news(coin="", hours=6, limit=20)
+        url = transport.calls[0]
+        assert "/v1/news" in url
+        assert "hours=6" in url and "limit=20" in url
+
+    def test_catalysts_passes_documented_params(self, tmp_path):
+        transport = FakeTransport([(200, {}, ok_body(_ok_meta_payload()))])
+        client = make_client(tmp_path, transport)
+        client.catalysts(only="releases", days_back=1, days_ahead=2,
+                         country="USA", importance="high")
+        url = transport.calls[0]
+        assert "/v1/catalysts" in url
+        for fragment in ("only=releases", "days_back=1", "days_ahead=2",
+                         "country=USA", "importance=high"):
+            assert fragment in url
+
+    def test_context_passes_coin(self, tmp_path):
+        transport = FakeTransport([(200, {}, ok_body(_ok_meta_payload()))])
+        client = make_client(tmp_path, transport)
+        client.context("ETH")
+        url = transport.calls[0]
+        assert "/v1/context" in url and "coin=ETH" in url
+
+    def test_flow_passes_window_params(self, tmp_path):
+        transport = FakeTransport([(200, {}, ok_body(_ok_meta_payload()))])
+        client = make_client(tmp_path, transport)
+        client.flow("SOL", minutes=30, bucket=1)
+        url = transport.calls[0]
+        assert "/v1/flow" in url
+        assert "coin=SOL" in url and "minutes=30" in url and "bucket=1" in url
+
+    def test_hl_stops_passes_window_params(self, tmp_path):
+        transport = FakeTransport([(200, {}, ok_body(_ok_meta_payload()))])
+        client = make_client(tmp_path, transport)
+        client.hl_stops("BTC", minutes=15, limit=5, wallets="no")
+        url = transport.calls[0]
+        assert "/v1/hl_stops" in url
+        assert "coin=BTC" in url and "minutes=15" in url
+        assert "limit=5" in url and "wallets=no" in url
