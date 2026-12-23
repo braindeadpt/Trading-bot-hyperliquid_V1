@@ -2064,7 +2064,27 @@ class TradingEngine:
                         self._vol_circuit.update(symbol, atr_proxy, ts_ms)
                 except Exception:
                     logger.exception("vol_circuit update failed for %s", symbol)
+                self._deliver_1h_candle(symbol, candle)
         return _on_candle
+
+    def _deliver_1h_candle(self, symbol: str, candle: Candle) -> None:
+        """Hand a closed 1h candle to the strategies that opted in.
+
+        Opt-in on purpose: VWAPDeviation also defines ``on_candle`` but must
+        not be fed from here — it is inside the sealed confirmation sample of
+        docs/ops/PREREGISTER_VWAP_IV_GATE_2026-10-08.md (it reads live 1h
+        candles through ``on_data``).
+        """
+        for strategy in [*self._iter_all_strategies(), *self._shadow_strategies]:
+            if not getattr(strategy, "CONSUMES_LIVE_1H_CANDLES", False):
+                continue
+            try:
+                strategy.on_candle(candle, symbol)
+            except Exception:
+                logger.exception(
+                    "1h candle delivery failed for %s strategy=%s",
+                    symbol, getattr(strategy, "name", type(strategy).__name__),
+                )
 
     def _make_liquidation_callback(self, symbol: str):
         """Factory: multi-venue liquidation events on ``liquidation:{symbol}``."""
@@ -4791,13 +4811,23 @@ class TradingEngine:
                                     for c in candles
                                     if c.timestamp_ms + tf_s * 1000 <= boot_ms
                                 ]
-                                if closed:
-                                    self._inject_candles(
-                                        symbol,
-                                        tf_s,
-                                        closed,
-                                        self._shadow_strategies,
+                                # Live-fed strategies read timestamp_ms as the
+                                # close time: the bar that closed just before boot
+                                # is never re-emitted live, so restore it here.
+                                closed_at_boot = [
+                                    c for c in candles if c.timestamp_ms <= boot_ms
+                                ]
+                                for s in self._shadow_strategies:
+                                    rows_for_s = (
+                                        closed_at_boot
+                                        if tf_s == 3600
+                                        and getattr(s, "CONSUMES_LIVE_1H_CANDLES", False)
+                                        else closed
                                     )
+                                    if rows_for_s:
+                                        self._inject_candles(
+                                            symbol, tf_s, rows_for_s, [s]
+                                        )
                             logger.info(
                                 "Restored %d %s candles for %s from DB",
                                 len(candles), tf_name, symbol,

@@ -37,6 +37,13 @@ from src.strategies.indicators import Candle, calculate_atr, calculate_vwap_zsco
 
 logger = logging.getLogger(__name__)
 
+_HOUR_MS = 3_600_000
+
+# Stamped into signal metadata so shadow rows can be told apart. Version 2:
+# closed 1h candles arrive live (rows without the key were produced with the
+# 1h buffer, hence the ATR stop, frozen at the boot restore).
+CANDLE_FEED_VERSION = 2
+
 
 @dataclass
 class _LiqCatcherState:
@@ -63,6 +70,9 @@ class LiquidationCatcher(Strategy):
     Enters opposite to large liquidation clusters (configurable USD in 5min),
     betting on panic-driven overshoot reversion.
     """
+
+    # The engine delivers each closed 1h candle to ``on_candle``.
+    CONSUMES_LIVE_1H_CANDLES = True
 
     def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
         cfg = config or {}
@@ -171,6 +181,7 @@ class LiquidationCatcher(Strategy):
                 "stop_loss_pct": cand["stop_loss_pct"],
                 "take_profit_r": self.TAKE_PROFIT_R,
                 "entry_delay_ms": cand.get("delay_ms", 0),
+                "candle_feed_version": CANDLE_FEED_VERSION,
             },
         )
 
@@ -452,7 +463,21 @@ class LiquidationCatcher(Strategy):
         return self._state[symbol]
 
     def on_candle(self, candle: Candle, symbol: str) -> None:
-        """Callback for completed candles (dedup by timestamp)."""
+        """Callback for completed candles (one per hour bucket, ascending).
+
+        A second copy of the newest hour replaces it: the DB may hold that
+        hour under a different timestamp, or only partially built.
+        """
         state = self._get_state(symbol)
-        if not state.candles_1h or state.candles_1h[-1].timestamp_ms != candle.timestamp_ms:
-            state.candles_1h.append(candle)
+        candles = state.candles_1h
+        if candles:
+            last_hour = candles[-1].timestamp_ms // _HOUR_MS
+            hour = candle.timestamp_ms // _HOUR_MS
+            if hour < last_hour:
+                return
+            if hour == last_hour:
+                candles[-1] = candle
+                state.memo_key = None
+                state.memo = {}
+                return
+        candles.append(candle)
