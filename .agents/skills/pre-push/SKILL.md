@@ -18,7 +18,7 @@ Canonical behavior lives in `scripts/ops/run_git_hooks.py` (hook entry point) an
 
 ## Fast local gate (default pre-push)
 
-Git supplies every pushed ref on stdin. The hook diffs all commits being pushed: existing refs against the remote SHA from stdin; new refs against the merge-base with `origin/feat/post-cutover`. Genuinely empty hook stdin exits 0 with `nada para enviar`. Local verification runs only when every pushed non-delete object peels to the commit checked out at `HEAD` (annotated tags are peeled) and tracked files have no uncommitted changes; otherwise the hook warns, prints no PASS for that push, exits 0, and lets CI decide. When the checkout is exact, it runs, stopping at the first failure:
+Git supplies every pushed ref on stdin. The hook diffs all commits being pushed: existing refs against the remote SHA from stdin; new refs against the merge-base with `origin/feat/post-cutover`. Genuinely empty hook stdin exits 0 with `nada para enviar`. If any pushed non-delete object does not peel to the commit checked out at `HEAD` (annotated tags are peeled), the hook abstains: it warns, prints no PASS for that push, exits 0, and lets CI decide. When the pushed commit is `HEAD` but tracked files have uncommitted changes, the gate still runs — fast or full, `BOT_PRE_PUSH_FULL=1` is respected — and the dirty files are listed: a failure blocks the push; a pass exits 0 but is reported as *not verified exactly*, never PASS. The fast gate runs, stopping at the first failure:
 
 1. syntax check of pushed `.py` files;
 2. full security audit of `src/` with the accepted-HIGH baseline enforced;

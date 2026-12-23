@@ -457,26 +457,125 @@ def test_pre_push_full_env_still_does_not_verify_mismatched_sha(monkeypatch, tmp
     assert "CI decides" in out
 
 
-def test_pre_push_dirty_tracked_files_are_not_claimed_as_locally_verified(monkeypatch, tmp_path, capsys) -> None:
+def test_pre_push_dirty_tracked_files_run_gate_but_never_pass(monkeypatch, tmp_path, capsys) -> None:
+    """Dirty tree + pushed commit == HEAD: the gate RUNS (fast path here),
+    a pass exits 0 but is reported as não verificado exactamente — never PASS."""
     mod = _load_hook()
     repo, _base_sha = _make_history_repo(tmp_path)
     local_sha = _commit_file(repo, "src/foo.py", "x = 1\n", "commit foo")
     (repo / "src" / "foo.py").write_text("x = 2\n", encoding="utf-8")
+    seen: dict = {}
+
+    def fake_fast(root, resolution, **kwargs):
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(mod, "_fast_pre_push", fake_fast)
     monkeypatch.setattr(
-        mod, "_run_full_pre_push_gate", lambda root: pytest.fail("dirty checkout must not run the full gate")
-    )
-    monkeypatch.setattr(
-        mod, "_fast_pre_push", lambda root, resolution: pytest.fail("dirty checkout must not run the fast gate")
+        mod, "_run_full_pre_push_gate", lambda root, **kw: pytest.fail("clean-diff push must not run the full gate")
     )
 
     rc = mod._pre_push(repo, stdin_text=_push_stdin_line(local_sha, ZERO_SHA))
 
     assert rc == 0
+    assert seen.get("exact") is False, "dirty tree must pass exact=False into the gate"
     out = capsys.readouterr().out
     assert "uncommitted changes in tracked files" in out
-    assert "not verified locally" in out
-    assert "CI decides" in out
+    assert "src/foo.py" in out
+    assert "não verificado exactamente" in out
+    assert "verifier of record" in out
     assert "[PASS]" not in out
+
+
+def test_pre_push_dirty_tracked_files_gate_failure_blocks_and_lists(monkeypatch, tmp_path, capsys) -> None:
+    """A failing gate on a dirty tree blocks the push and lists the
+    uncommitted files."""
+    mod = _load_hook()
+    repo, _base_sha = _make_history_repo(tmp_path)
+    local_sha = _commit_file(repo, "src/foo.py", "x = 1\n", "commit foo")
+    (repo / "src" / "foo.py").write_text("x = 2\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "_fast_pre_push", lambda root, resolution, **kw: 1)
+    monkeypatch.setattr(
+        mod, "_run_full_pre_push_gate", lambda root, **kw: pytest.fail("clean-diff push must not run the full gate")
+    )
+
+    rc = mod._pre_push(repo, stdin_text=_push_stdin_line(local_sha, ZERO_SHA))
+
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "BLOCKED" in out
+    assert "src/foo.py" in out
+    assert "não verificado exactamente" not in out
+
+
+def test_pre_push_dirty_tracked_files_full_env_runs_full_gate_inexact(monkeypatch, tmp_path, capsys) -> None:
+    """BOT_PRE_PUSH_FULL=1 must be respected on a dirty tree: the full gate
+    runs, still inexact."""
+    mod = _load_hook()
+    repo, _base_sha = _make_history_repo(tmp_path)
+    local_sha = _commit_file(repo, "src/foo.py", "x = 1\n", "commit foo")
+    (repo / "src" / "foo.py").write_text("x = 2\n", encoding="utf-8")
+    seen: dict = {}
+
+    def fake_full(root, **kwargs):
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setenv("BOT_PRE_PUSH_FULL", "1")
+    monkeypatch.setattr(mod, "_run_full_pre_push_gate", fake_full)
+    monkeypatch.setattr(
+        mod, "_fast_pre_push", lambda root, resolution, **kw: pytest.fail("full mode must not use the fast gate")
+    )
+
+    rc = mod._pre_push(repo, stdin_text=_push_stdin_line(local_sha, ZERO_SHA))
+
+    assert rc == 0
+    assert seen.get("exact") is False, "dirty tree must pass exact=False into the full gate"
+    out = capsys.readouterr().out
+    assert "BOT_PRE_PUSH_FULL=1" in out
+    assert "não verificado exactamente" in out
+    assert "[PASS]" not in out
+
+
+def test_full_gate_inexact_replaces_pass_banner(monkeypatch, tmp_path, capsys) -> None:
+    """In inexact mode the full gate's own '[PASS] ... safe to commit/push'
+    banner would overclaim — it must be replaced, never printed."""
+    mod = _load_hook()
+
+    class FakeCompleted:
+        returncode = 0
+        stdout = "lots of gate output\n[PASS] PRE-PUSH GATE PASSED - safe to commit/push.\n"
+        stderr = ""
+
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **kw: FakeCompleted())
+
+    rc = mod._run_full_pre_push_gate(tmp_path, exact=False)
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "NOT exactly verified" in out
+    assert "[PASS]" not in out
+
+
+def test_full_gate_exact_keeps_live_output_and_banner(monkeypatch, tmp_path, capsys) -> None:
+    """Exact mode streams the gate live and leaves its PASS banner untouched."""
+    mod = _load_hook()
+
+    class FakeCompleted:
+        returncode = 0
+
+    fake_run_kwargs = []
+
+    def recording_run(*args, **kwargs):
+        fake_run_kwargs.append(kwargs)
+        return FakeCompleted()
+
+    monkeypatch.setattr(mod.subprocess, "run", recording_run)
+
+    rc = mod._run_full_pre_push_gate(tmp_path, exact=True)
+
+    assert rc == 0
+    assert "capture_output" not in fake_run_kwargs[0], "exact mode must stream live"
 
 
 def test_pushed_object_commit_peels_annotated_tag(tmp_path) -> None:

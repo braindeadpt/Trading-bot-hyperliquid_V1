@@ -4,6 +4,26 @@
 
 ---
 
+## Regras de trabalho
+
+Estas regras são obrigatórias para qualquer agente a trabalhar neste repositório:
+
+- **Sem merge nem deploy sem ordem expressa do dono.** CI verde, auditoria ou
+  aprovação de reviewer nunca substituem a ordem.
+- **Se o SSH pedir Tailscale** (login interativo ou verificação adicional),
+  parar imediatamente e avisar o dono — nunca tentar contornar.
+- **Chaves nunca em código, logs ou commits** — apenas no vault ou em variáveis
+  de ambiente.
+- **Sem deploy durante as sessões do M5** (00:30, 07:30, 13:00 e 19:00 UTC).
+- **Uma só sessão de agente por PR** — antes de trabalhar num PR, confirmar que
+  nenhuma outra sessão está ativa nele.
+- **Fechar os processos próprios** — shells em background, monitores, túneis
+  SSH — e remover ficheiros temporários antes de terminar.
+- **Ler e responder a todos os comentários dos revisores** no PR (Devin Review,
+  PR-Agent ou humanos) antes de qualquer merge.
+
+---
+
 ## 1. Project Overview
 
 This is the **Hyperliquid Premium Trading Bot** — an async Python trading bot for the Hyperliquid perpetuals exchange. It supports **paper trading** (default), **testnet**, and **mainnet** execution modes.
@@ -293,12 +313,16 @@ The managed pre-push hook (`python scripts/ops/install_git_hooks.py`) is a
 **fast diff-aware gate**, not the full battery. Git's hook stdin defines the
 commits being pushed: existing refs diff against the remote SHA; new refs diff
 against the merge-base with `origin/feat/post-cutover`. Genuinely empty hook
-stdin means there is nothing to push: exit 0 with `nada para enviar`. Local
-verification runs only when every pushed non-delete object peels to the commit
-checked out at `HEAD` (annotated tags are peeled before comparison) and no
-tracked file has uncommitted changes; otherwise the hook warns, prints no PASS
-for that push, exits 0, and lets CI decide. When the checkout is exact, the
-local gate runs syntax checks for pushed `.py` files, the full security audit,
+stdin means there is nothing to push: exit 0 with `nada para enviar`. If any
+pushed non-delete object does not peel to the commit checked out at `HEAD`
+(annotated tags are peeled before comparison), the hook abstains: it warns,
+prints no PASS for that push, exits 0, and lets CI decide — it never verifies
+content that was not pushed. Otherwise the local gate runs **even when tracked
+files have uncommitted changes**: the hook lists the dirty files, a gate
+failure blocks the push naming them, and a pass exits 0 but is reported as
+*not verified exactly* — never PASS — because the pushed tree does not include
+the uncommitted edits. The gate itself is syntax checks for pushed `.py`
+files, the full security audit,
 `config_hash`, `audit_all.py`, `lookahead_audit.py --ci`, and pytest over the
 changed tests, same-name test matches (including `run_x.py` / `install_x.py`
 matching `test_x.py`), and the fixed critical subset

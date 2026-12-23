@@ -26,12 +26,15 @@ Two modes (install via scripts/ops/install_git_hooks.py):
                      ``scripts/ops/run_pre_push_gate.py`` battery instead.
                      Genuinely empty hook stdin exits 0 with ``nada para
                      enviar``; malformed stdin and manual terminal invocation
-                     use the full gate. Local verification runs only when every
-                     pushed non-delete object peels to the commit checked out
-                     at HEAD (annotated tags are peeled) and tracked files are
-                     clean; otherwise the hook warns, prints no PASS for that
-                     push, and lets CI decide. Exit code passes through. The
-                     full battery stays in CI.
+                     use the full gate. When a pushed non-delete object does
+                     not peel to the commit checked out at HEAD (annotated
+                     tags are peeled), the hook abstains — prints no PASS,
+                     exits 0, CI decides. Uncommitted changes in tracked files
+                     do NOT abstain: the gate runs normally (fast or full,
+                     BOT_PRE_PUSH_FULL=1 included) on the working tree — a
+                     failure blocks with the dirty files listed, a pass exits
+                     0 as "não verificado exactamente", never PASS. Exit code
+                     passes through. The full battery stays in CI.
 
 Exit codes: 0 pass · 1 a check failed · 2 infrastructure error (git
 unavailable / missing frozen manifest).
@@ -76,6 +79,7 @@ class PushDiff(NamedTuple):
     requires_full: bool
     reasons: tuple[str, ...]
     verification_warnings: tuple[str, ...] = ()
+    dirty_files: tuple[str, ...] = ()
 
 
 class TestSelection(NamedTuple):
@@ -150,6 +154,7 @@ def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
         )
 
     verification_warnings: list[str] = []
+    dirty_files: list[str] = []
     commit_by_object: dict[str, str | None] = {}
     head_sha = _git_stdout(root, "rev-parse", "HEAD")
     dirty_status = _git_stdout(
@@ -160,10 +165,17 @@ def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
             "could not determine whether tracked files are clean; local checkout cannot be trusted"
         )
     elif dirty_status:
-        verification_warnings.append(
-            "uncommitted changes in tracked files; local checks would test the working tree "
-            "rather than only the pushed commit"
-        )
+        # Uncommitted changes are NOT an abstain case when the pushed commit
+        # IS the checkout: the gate still runs on the working tree (fast or
+        # full), but a pass is reported as "not verified exactly" — never
+        # PASS — and a failure blocks with the dirty files listed.
+        for line in dirty_status.splitlines():
+            if line.strip():
+                # NOTE: porcelain v1 is "XY <path>" but _git_stdout strips the
+                # whole output, eating the leading status space of the FIRST
+                # line — never slice fixed positions here.
+                parts = line.split(maxsplit=1)
+                dirty_files.append(parts[1].strip() if len(parts) == 2 else line.strip())
     if not head_sha:
         verification_warnings.append(
             "HEAD could not be resolved; pushed objects cannot be matched to the local checkout"
@@ -208,6 +220,7 @@ def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
                         f"{DEFAULT_BASE_REF}; running the full gate",
                     ),
                     verification_warnings=tuple(verification_warnings),
+                    dirty_files=tuple(dirty_files),
                 )
             reasons.append(
                 f"{local_ref}: new ref — diffing merge-base with {DEFAULT_BASE_REF} "
@@ -230,6 +243,7 @@ def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
                     "running the full gate",
                 ),
                 verification_warnings=tuple(verification_warnings),
+                dirty_files=tuple(dirty_files),
             )
         for path in diff.splitlines():
             normalized = path.strip().replace("\\", "/")
@@ -241,6 +255,7 @@ def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
         requires_full=False,
         reasons=tuple(reasons),
         verification_warnings=tuple(verification_warnings),
+        dirty_files=tuple(dirty_files),
     )
 
 
@@ -416,12 +431,33 @@ def _pre_commit(root: Path, *, fail_on_high: bool) -> int:
     return 0
 
 
-def _run_full_pre_push_gate(root: Path) -> int:
+def _run_full_pre_push_gate(root: Path, *, exact: bool = True) -> int:
     print(">>> pre-push: full gate (CI battery + security audit + config_hash)")
-    return subprocess.run(
-        [sys.executable, str(root / "scripts" / "ops" / "run_pre_push_gate.py")],
-        cwd=str(root), check=False, env=gate_run.env_without_git_local_vars(),
-    ).returncode
+    cmd = [sys.executable, str(root / "scripts" / "ops" / "run_pre_push_gate.py")]
+    if exact:
+        return subprocess.run(
+            cmd, cwd=str(root), check=False, env=gate_run.env_without_git_local_vars(),
+        ).returncode
+    # Dirty tree: the full gate's own final banner ("PRE-PUSH GATE PASSED —
+    # safe to commit/push") would overclaim — the pushed commit does not
+    # include the uncommitted changes. Capture and replace only that verdict;
+    # the hook prints its own honest verdict after. Cost: no live progress.
+    r = subprocess.run(
+        cmd, cwd=str(root), check=False, capture_output=True, text=True,
+        env=gate_run.env_without_git_local_vars(),
+    )
+    out = r.stdout or ""
+    pass_line = "[PASS] PRE-PUSH GATE PASSED - safe to commit/push."
+    if r.returncode == 0 and pass_line in out:
+        out = out.replace(
+            pass_line,
+            "[pre-push] full-gate checks passed on the working tree — the push itself\n"
+            "[pre-push] is NOT exactly verified (uncommitted changes); CI decides.",
+        )
+    sys.stdout.write(out)
+    if r.stderr:
+        sys.stderr.write(r.stderr)
+    return r.returncode
 
 
 def _read_hook_stdin() -> HookStdin:
@@ -481,7 +517,7 @@ def _print_test_selection(selection: TestSelection) -> None:
             print(f"  - {path}")
 
 
-def _fast_pre_push(root: Path, resolution: PushDiff) -> int:
+def _fast_pre_push(root: Path, resolution: PushDiff, *, exact: bool = True) -> int:
     print("\n>>> pre-push: fast gate (quick checks + affected tests)")
     print("[pre-push] The full battery stays in CI; BOT_PRE_PUSH_FULL=1 runs it locally.")
     changed_py = [path for path in resolution.files if path.endswith(".py")]
@@ -544,7 +580,11 @@ def _fast_pre_push(root: Path, resolution: PushDiff) -> int:
             if rc != 0:
                 return rc
 
-        print("\n[PASS] pre-push fast gate OK.")
+        if exact:
+            print("\n[PASS] pre-push fast gate OK.")
+        else:
+            print("\n[pre-push] fast-gate checks passed on the working tree — the push itself")
+            print("[pre-push] is NOT exactly verified (uncommitted changes); CI decides.")
         result = "PASS"
         return 0
     finally:
@@ -589,23 +629,51 @@ def _pre_push(root: Path, stdin_text: str | None = None) -> int:
         print("[pre-push] Pushed object(s) were not verified locally; CI decides.")
         return 0
 
+    # Dirty tree with the pushed commit == HEAD: the gate runs normally (fast
+    # or full — BOT_PRE_PUSH_FULL=1 included), but the verdict is never PASS:
+    # a pass is "não verificado exactamente" and a failure blocks with the
+    # uncommitted files listed.
+    dirty = resolution.dirty_files
+    if dirty:
+        print("[pre-push] uncommitted changes in tracked files — running the gate on the")
+        print("[pre-push] working tree; the push can never be reported as exactly verified:")
+        for path in dirty[:20]:
+            print(f"  - {path}")
+        if len(dirty) > 20:
+            print(f"  ... and {len(dirty) - 20} more")
+    exact_kwargs = {"exact": False} if dirty else {}
+
     if os.environ.get("BOT_PRE_PUSH_FULL") == "1":
         print("[pre-push] BOT_PRE_PUSH_FULL=1 — running the full gate.")
         _print_full_gate_ci_note()
-        return _run_full_pre_push_gate(root)
-
-    if resolution.requires_full:
+        rc = _run_full_pre_push_gate(root, **exact_kwargs)
+    elif resolution.requires_full:
         print("[pre-push] Diff base unavailable — falling back to the full gate.")
         _print_full_gate_ci_note()
-        return _run_full_pre_push_gate(root)
+        rc = _run_full_pre_push_gate(root, **exact_kwargs)
+    else:
+        full_reason = _full_gate_reason_for_files(resolution.files)
+        if full_reason is not None:
+            print(f"[pre-push] {full_reason}")
+            _print_full_gate_ci_note()
+            rc = _run_full_pre_push_gate(root, **exact_kwargs)
+        else:
+            rc = _fast_pre_push(root, resolution, **exact_kwargs)
 
-    full_reason = _full_gate_reason_for_files(resolution.files)
-    if full_reason is not None:
-        print(f"[pre-push] {full_reason}")
-        _print_full_gate_ci_note()
-        return _run_full_pre_push_gate(root)
-
-    return _fast_pre_push(root, resolution)
+    if not dirty:
+        return rc
+    if rc != 0:
+        print("\n[pre-push] BLOCKED — the gate failed and the working tree has uncommitted")
+        print("[pre-push] changes in tracked files:")
+        for path in dirty[:20]:
+            print(f"  - {path}")
+        if len(dirty) > 20:
+            print(f"  ... and {len(dirty) - 20} more")
+        return rc
+    print("\n[pre-push] não verificado exactamente — the checks above ran on the working")
+    print("[pre-push] tree, which has uncommitted changes the pushed commit does not include.")
+    print("[pre-push] This push is NOT verified exactly; CI is the verifier of record.")
+    return 0
 
 
 def main() -> int:
