@@ -25,11 +25,16 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+
+# scripts/ops must be importable both when this file runs as a script (its
+# directory is sys.path[0]) and when tests load it via importlib (it is not).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gate_run  # noqa: E402
 
 # Compare the effective config hash against the Fase 10 frozen manifest,
 # mirroring src/research/phase10_preregister.assert_config_matches_preregister
@@ -98,16 +103,40 @@ def main() -> int:
     if args.testnet_live:
         marker_expr += " or testnet_live"
 
-    print(f">>> Running pytest -m \"{marker_expr}\"")
-    result = subprocess.run(
-        [sys.executable, "-X", "utf8", "-m", "pytest", "-m", marker_expr, "-v"],
+    log_path, log_handle = gate_run.open_run_log("run_ci_tests")
+    gate_run.log_event(log_handle, event="run_start", script="run_ci_tests")
+    if log_path is not None:
+        print(f"[gate] run log: {log_path}")
+
+    # Hard wall-clock budget — before this, a single wedged child held the
+    # battery open indefinitely (13h stuck run, 2025-12-22). The budget is
+    # ~8x the slowest observed full CI run (~2.5 min); opt-in live suites
+    # hit real endpoints and get a doubled budget.
+    pytest_budget = (
+        gate_run.PYTEST_TIMEOUT_LIVE_SUITES_S
+        if (args.network or args.testnet_live)
+        else gate_run.PYTEST_TIMEOUT_S
+    )
+    print(f">>> Running pytest -m \"{marker_expr}\" (timeout {pytest_budget // 60} min)")
+    stage_start = datetime.now(timezone.utc)
+    rc, timed_out, duration = gate_run.run_with_timeout(
+        [sys.executable, "-X", "utf8", "-m", "pytest", "-m", marker_expr, "-v",
+         "--durations=20"],
+        timeout_s=pytest_budget,
         cwd=str(ROOT),
         env=env,
-        check=False,
     )
-    if result.returncode != 0:
-        print(f"\nCI TEST FAILURES (pytest exit code {result.returncode})")
-        return result.returncode
+    gate_run.log_stage(log_handle, "pytest", stage_start, duration, rc, timed_out)
+    if timed_out:
+        print(
+            f"\nCI TEST TIMEOUT: pytest exceeded its {pytest_budget // 60} min "
+            "budget and the whole process tree was killed. Investigate the "
+            "wedged test before pushing — see the run log above."
+        )
+        return 1
+    if rc != 0:
+        print(f"\nCI TEST FAILURES (pytest exit code {rc})")
+        return rc
     print("\nAll CI tests passed.")
 
     # Stage 2: security audit — same module + flags as the pre-push gate and
@@ -128,10 +157,17 @@ def main() -> int:
             audit_cmd.append("--fail-on-high")
         audit_cmd.append("--enforce-baseline")
         audit_cmd.append("-v")
-        audit_result = subprocess.run(audit_cmd, cwd=str(ROOT), env=env, check=False)
-        if audit_result.returncode != 0:
+        audit_start = datetime.now(timezone.utc)
+        audit_rc, audit_timed_out, audit_duration = gate_run.run_with_timeout(
+            audit_cmd, timeout_s=gate_run.AUDIT_TIMEOUT_S, cwd=str(ROOT), env=env,
+        )
+        gate_run.log_stage(log_handle, "audit", audit_start, audit_duration, audit_rc, audit_timed_out)
+        if audit_timed_out:
+            print("\n[FAIL] Security audit TIMEOUT - exceeded its 5 min budget; process tree killed.")
+            return 1
+        if audit_rc != 0:
             print("\n[FAIL] Security audit FAILED - review findings before commit/push.")
-            return audit_result.returncode
+            return audit_rc
         print("[PASS] Security audit PASSED")
 
     # Stage 3: config_hash vs the Fase 10 frozen manifest — replicates the
@@ -139,20 +175,24 @@ def main() -> int:
     # would refuse to boot is caught before commit/push.
     if not args.skip_hash:
         _banner("config_hash vs Fase 10 frozen manifest")
-        hash_result = subprocess.run(
+        hash_start = datetime.now(timezone.utc)
+        hash_rc, hash_timed_out, hash_duration = gate_run.run_with_timeout(
             [sys.executable, "-c", _HASH_CHECK_SNIPPET],
-            cwd=str(ROOT),
-            env=env,
-            check=False,
+            timeout_s=gate_run.HASH_CHECK_TIMEOUT_S, cwd=str(ROOT), env=env,
         )
-        if hash_result.returncode != 0:
+        gate_run.log_stage(log_handle, "config_hash", hash_start, hash_duration, hash_rc, hash_timed_out)
+        if hash_timed_out:
+            print("\n[FAIL] config_hash check TIMEOUT - exceeded its 2 min budget; process tree killed.")
+            return 1
+        if hash_rc != 0:
             print(
                 "\n[FAIL] config_hash check FAILED - settings.yaml drifted from the "
                 "Fase 10 frozen window. Restore it or re-freeze before commit/push."
             )
-            return hash_result.returncode
+            return hash_rc
         print("[PASS] config_hash matches the frozen Fase 10 manifest")
 
+    gate_run.log_event(log_handle, event="run_end", script="run_ci_tests", result="PASS")
     print("\n[PASS] CI + security audit + config_hash - all green.")
     return 0
 
