@@ -18,8 +18,20 @@ sys.path.insert(0, str(ROOT))
 from src.research import research_watchdog_status as wd  # noqa: E402
 
 
+def write_cadence_artifact(monkeypatch, tmp_path, report):
+    """Persist *report* as the supervisor's latest-scan artifact and point the
+    diagnostic module's LATEST_PATH at it."""
+    import json as _json
+
+    import scripts.research.feed_cadence_diagnostic as diag
+    artifact = tmp_path / "feed_cadence_latest.json"
+    artifact.write_text(_json.dumps(report), encoding="utf-8")
+    monkeypatch.setattr(diag, "LATEST_PATH", artifact)
+    return artifact
+
+
 @pytest.fixture
-def _stub_metrics(monkeypatch):
+def _stub_metrics(monkeypatch, tmp_path):
     """Deterministic metric/state inputs — no live DB reads."""
     monkeypatch.setattr(
         wd, "bias_date_count",
@@ -90,8 +102,6 @@ def _stub_metrics(monkeypatch):
             }
         },
     )
-    monkeypatch.setattr(wd, "feed_silence_contracts",
-                        lambda cfg: {"liquidation_okx": 21600.0})
     # Overnight watchdog: the wrapper's status builder is stubbed — the
     # dashboard payload must never run the runner or depend on cron state.
     monkeypatch.setattr(
@@ -112,23 +122,22 @@ def _stub_metrics(monkeypatch):
             "reason": "",
         },
     )
-    monkeypatch.setattr(
-        wd, "run_cadence_diagnostic",
-        lambda db, contracts, **k: {
-            "now_ms": 1_752_000_000_000,
-            "feeds": {
-                "liquidation_okx": {
-                    "status": "DEGRADING",
-                    "hist_p95_sec": 30.0,
-                    "hist_p99_sec": 45.0,
-                    "recent_median_sec": 600.0,
-                    "recent_p95_sec": 900.0,
-                    "latest_gap_sec": 650.0,
-                    "trend_sec_per_gap": 8.0,
-                }
-            },
+    # The cadence watchdog renders the supervisor's persisted artifact —
+    # point LATEST_PATH at a tmp fixture copy. It must never re-scan live.
+    write_cadence_artifact(monkeypatch, tmp_path, {
+        "now_ms": 1_752_000_000_000,
+        "feeds": {
+            "liquidation_okx": {
+                "status": "DEGRADING",
+                "hist_p95_sec": 30.0,
+                "hist_p99_sec": 45.0,
+                "recent_median_sec": 600.0,
+                "recent_p95_sec": 900.0,
+                "latest_gap_sec": 650.0,
+                "trend_sec_per_gap": 8.0,
+            }
         },
-    )
+    })
 
 
 def _by_id(payload):
@@ -371,20 +380,69 @@ def test_cadence_watchdog_payload(_stub_metrics):
     assert feeds[0]["trend_sec_per_gap"] == 8.0
 
 
-def test_cadence_watchdog_ok_when_nothing_degrading(_stub_metrics, monkeypatch):
-    monkeypatch.setattr(
-        wd, "run_cadence_diagnostic",
-        lambda db, contracts, **k: {
-            "now_ms": 1,
-            "feeds": {"liquidation_okx": {"status": "OK", "events": 999}},
-        },
-    )
+def test_cadence_watchdog_ok_when_nothing_degrading(_stub_metrics, monkeypatch, tmp_path):
+    write_cadence_artifact(monkeypatch, tmp_path, {
+        "now_ms": 1,
+        "feeds": {"liquidation_okx": {"status": "OK", "events": 999}},
+    })
     by_id = _by_id(wd.build_research_watchdogs_payload())
     cad = by_id["feed_cadence"]
     assert cad["current"] == 0
     assert cad["feeds"] == []
     # episode state persists even while quiet (triggered stays sticky)
     assert cad["triggered"] is True
+
+
+def test_cadence_watchdog_never_scans_live(_stub_metrics, monkeypatch):
+    """Regression 2026-12-23: the scan costs ~5s of per-feed timestamp reads
+    at current DB size — run inside an HTTP request it blocked the research
+    bundle past the dashboard_proxy connect timeout and produced the 502s
+    that pinned the LF panels in Waiting. The panel must render the
+    supervisor's artifact and never invoke the scanner."""
+    import scripts.research.feed_cadence_diagnostic as diag
+
+    def _boom(*a, **k):
+        raise AssertionError("run_cadence_diagnostic called from the panel")
+
+    monkeypatch.setattr(diag, "run_cadence_diagnostic", _boom)
+    by_id = _by_id(wd.build_research_watchdogs_payload())
+    cad = by_id["feed_cadence"]
+    assert cad["available"] is True
+    assert cad["current"] == 1
+    assert cad["artifact_ms"] == 1_752_000_000_000
+    assert cad["artifact_age_s"] is not None and cad["artifact_age_s"] > 0
+
+
+def test_cadence_watchdog_missing_artifact_degrades_without_scan(
+        _stub_metrics, monkeypatch, tmp_path):
+    import scripts.research.feed_cadence_diagnostic as diag
+
+    monkeypatch.setattr(diag, "LATEST_PATH", tmp_path / "does-not-exist.json")
+
+    def _boom(*a, **k):
+        raise AssertionError("run_cadence_diagnostic called from the panel")
+
+    monkeypatch.setattr(diag, "run_cadence_diagnostic", _boom)
+    by_id = _by_id(wd.build_research_watchdogs_payload())
+    cad = by_id["feed_cadence"]
+    assert cad["available"] is False
+    assert cad["current"] is None
+    assert cad["feeds"] == []
+    assert "supervisor" in cad["reason"]
+    # episode state still renders — a missing artifact must not blank the row
+    assert cad["triggered"] is True
+
+
+def test_cadence_watchdog_corrupt_artifact_degrades(_stub_metrics, monkeypatch, tmp_path):
+    import scripts.research.feed_cadence_diagnostic as diag
+
+    bad = tmp_path / "feed_cadence_latest.json"
+    bad.write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(diag, "LATEST_PATH", bad)
+    by_id = _by_id(wd.build_research_watchdogs_payload())
+    cad = by_id["feed_cadence"]
+    assert cad["available"] is False
+    assert "artefacto" in cad["reason"]
 
 
 class TestResearchWatchdogsEndpoint:
