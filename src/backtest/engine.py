@@ -393,8 +393,6 @@ class BacktestEngine:
                     self._record_equity(prev_ts, capital)
                     last_snapshot_ts = prev_ts
             prev_ts = ts
-            if c1m.close > 0:
-                self._mark_prices[symbol] = float(c1m.close)
             # Reset daily counters before this bar books any PnL.
             self._roll_day(ts)
 
@@ -405,6 +403,10 @@ class BacktestEngine:
             # Settle the funding boundaries this symbol's position has crossed,
             # before any exit on this bar (gap flatten included).
             capital = self._settle_funding(symbol, capital, ts, data)
+            # Marked after settling: a boundary crossed by this bar is valued at
+            # the previous close, the last price known before it.
+            if c1m.close > 0:
+                self._mark_prices[symbol] = float(c1m.close)
             prev_bar = self._pipeline_ctx.last_bar_ts.get(symbol)
             if is_cross_gap(prev_bar, ts, max_gap_ms=self._research_gap_ms):
                 capital = self._flatten_symbol_at_gap(symbol, ts, c1m.close, capital)
@@ -1155,7 +1157,7 @@ class BacktestEngine:
             )
             if rate is None:
                 continue
-            notional = pos.entry_price * pos.size
+            notional = self._mark_prices.get(symbol, pos.entry_price) * pos.size
             cashflow = -notional * rate if pos.side == "long" else notional * rate
             pos.funding_paid += cashflow
             capital += cashflow

@@ -223,6 +223,23 @@ def test_boundaries_crossed_between_bars_use_rate_known_at_each_boundary() -> No
     _assert_invariant(res)
 
 
+def test_funding_notional_uses_last_price_known_before_the_boundary() -> None:
+    entry, exit_ = DAY0 + 30 * MIN, DAY0 + HOUR + 10 * MIN
+    db = _DB(
+        {
+            "BTC": _flat(DAY0, entry, BTC_PX)
+            + _flat(entry + MIN, DAY0 + HOUR - MIN, 50_200.0)
+            # The 01:00 bar's own close must not value the 01:00 settlement.
+            + _flat(DAY0 + HOUR, exit_, 50_300.0)
+        },
+        {"BTC": [(DAY0, 0.008, 0.008)]},
+    )
+    _, res = _run(db, _Scripted({("BTC", entry): "long"}, [("BTC", exit_)]))
+    (trade,) = res["trades"]
+    assert trade["funding_paid"] == pytest.approx(-50_200.0 * trade["size"] * 0.001, abs=1e-4)
+    _assert_invariant(res)
+
+
 def test_funding_at_midnight_counts_towards_the_new_day() -> None:
     midnight = DAY0 + 86_400_000
     entry = midnight - 30 * MIN
