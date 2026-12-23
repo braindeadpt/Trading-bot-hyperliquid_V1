@@ -54,8 +54,12 @@ def _chromium_available() -> bool:
         return False
 
 
+# computed once at import — a per-decorator call would launch chromium once
+# per test at collection time just to answer the same question
+_CHROMIUM_OK = _chromium_available()
+
 requires_chromium = pytest.mark.skipif(
-    not _chromium_available(),
+    not _CHROMIUM_OK,
     reason="playwright chromium not installed in this environment")
 
 MINUTE_MS = 60_000
