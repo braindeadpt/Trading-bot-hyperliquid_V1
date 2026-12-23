@@ -525,3 +525,89 @@ def test_item10_open_sections_survive_poll_and_reload(pw_browser, lf_fixture):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@requires_chromium
+def test_fix_openpos_agg_toggles_open_and_closed(pw_browser, shared_server):
+    """Owner audit round-3 fix 1: the ResMom aggregate disclosure must
+    TOGGLE — open on the first tap, close on the second. The pre-fix logic
+    treated ``style.display === ""`` as hidden, so once opened the second
+    click computed «show» again and the detail never closed."""
+    page = _open_page(pw_browser, shared_server)
+    try:
+        page.wait_for_selector("tr.openpos-agg", timeout=30000)
+
+        def visible_legs():
+            return page.evaluate(
+                "[...document.querySelectorAll('tr.openpos-leg')]"
+                ".filter(tr => tr.style.display !== 'none').length")
+
+        n_legs = page.evaluate("document.querySelectorAll('tr.openpos-leg').length")
+        assert n_legs > 0, "fixture must render resmom detail legs"
+        assert visible_legs() == 0, "legs must start collapsed"
+        page.locator("tr.openpos-agg").first.click()
+        page.wait_for_timeout(150)
+        assert visible_legs() == n_legs, "first click must open the detail"
+        page.locator("tr.openpos-agg").first.click()
+        page.wait_for_timeout(150)
+        assert visible_legs() == 0, (
+            "second click must close the detail again — pre-fix it re-opened")
+    finally:
+        page.close()
+
+
+@requires_chromium
+def test_fix_open_disclosure_survives_poll(pw_browser, shared_server):
+    """Owner audit round-3 fix 2: disclosure state lives in stable keys,
+    never in list position, and is restored when the poll rebuilds the
+    innerHTML — the ResMom leg detail and the mobile ``m-open`` rows of
+    both the trades feed and the positions table must stay open."""
+    page = _open_page(pw_browser, shared_server)
+    try:
+        page.wait_for_selector("tr.openpos-agg", timeout=30000)
+        # ── ResMom aggregate detail survives the poll ──
+        page.locator("tr.openpos-agg").first.click()
+        page.wait_for_timeout(150)
+        assert page.evaluate(
+            "[...document.querySelectorAll('tr.openpos-leg')]"
+            ".some(tr => tr.style.display !== 'none')"), "detail must open"
+        page.evaluate("typeof pollAll === 'function' && pollAll()")
+        page.wait_for_timeout(1500)
+        assert page.evaluate(
+            "[...document.querySelectorAll('tr.openpos-leg')]"
+            ".some(tr => tr.style.display !== 'none')"), (
+            "resmom detail closed by poll re-render — state must be keyed")
+    finally:
+        page.close()
+
+    # ── mobile m-open rows survive the poll — real 375px viewport ──
+    page = pw_browser.new_page(viewport={"width": 375, "height": 800})
+    page.goto(shared_server + "/", wait_until="domcontentloaded", timeout=30000)
+    page.wait_for_selector("#feed-tbody tr", timeout=60000)
+    page.wait_for_timeout(1200)
+    try:
+        feed_row = page.locator("#feed-tbody tr:not(.feed-batch):not(.feed-leg)").first
+        feed_row.click()
+        page.wait_for_timeout(150)
+        assert feed_row.evaluate("tr => tr.classList.contains('m-open')"), (
+            "tap must expand the mobile trade row")
+        pos_row = page.locator(
+            "#openpos-tbody tr:not(.openpos-agg):not(.openpos-leg)").first
+        pos_row.click()
+        page.wait_for_timeout(150)
+        assert pos_row.evaluate("tr => tr.classList.contains('m-open')"), (
+            "tap must expand the mobile position row")
+        page.evaluate("typeof pollAll === 'function' && pollAll()")
+        page.wait_for_timeout(1500)
+        feed_open = page.evaluate(
+            "[...document.querySelectorAll('#feed-tbody tr')]"
+            ".filter(tr => tr.classList.contains('m-open')).length")
+        assert feed_open >= 1, (
+            "mobile trade expansion lost on poll re-render")
+        pos_open = page.evaluate(
+            "[...document.querySelectorAll('#openpos-tbody tr')]"
+            ".filter(tr => tr.classList.contains('m-open')).length")
+        assert pos_open >= 1, (
+            "mobile position expansion lost on poll re-render")
+    finally:
+        page.close()

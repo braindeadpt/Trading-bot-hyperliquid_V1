@@ -2654,7 +2654,9 @@ function _openposRowHtml(p, extraClass) {
     const uCls = u == null ? "" : (u >= 0 ? "up" : "down");
     const uTxt = u != null ? fmtUsd(u) : (p.mark_fresh === false ? "mark velho" : "—");
     const sideCls = p.side === "short" ? "down" : (p.side === "long" ? "up" : "");
-    return `<tr class="${extraClass || ""}">
+    const mkey = "openpos|" + (p.source || "?") + "|" + (p.symbol || "?");
+    const mopen = window._mOpenRows && window._mOpenRows.has(mkey) ? " m-open" : "";
+    return `<tr class="${extraClass || ""}${mopen}" data-mkey="${escHtml(mkey)}">
         <td data-label="estratégia" class="fd-strat">${escHtml(p.source || "?")}</td>
         <td data-label="moeda">${escHtml(p.symbol || "—")}</td>
         <td data-label="lado" class="${sideCls}">${escHtml(p.side || "—")}</td>
@@ -2666,18 +2668,22 @@ function _openposRowHtml(p, extraClass) {
 
 // exported explicitly — every render fn lives inside bindSocketHandlers
 // by design, so inline onclick handlers only resolve window.* names (the
-// window.openStratDetail pattern)
+// window.openStratDetail pattern).
+// Disclosure state lives in keyed sets, never in the DOM — the poll
+// rebuilds innerHTML and a display-dependent toggle can never close
+// (owner audit round-3): keys are stable identities (source names, never
+// list positions), restored by the renderers below.
+window._openposLegsOpen = window._openposLegsOpen || new Set();
+window._mOpenRows = window._mOpenRows || new Set();
 window.toggleOpenposLegs = function (src) {
     const tb = document.getElementById("openpos-tbody");
     if (!tb) return;
+    const open = !window._openposLegsOpen.has(src);
+    if (open) window._openposLegsOpen.add(src);
+    else window._openposLegsOpen.delete(src);
     const legs = tb.querySelectorAll(`tr.openpos-leg[data-parent="${CSS.escape(src)}"]`);
     const arrow = tb.querySelector(`tr.openpos-agg[data-source="${CSS.escape(src)}"] .openpos-arrow`);
-    let open = false;
-    legs.forEach(tr => {
-        const show = tr.style.display === "none" || tr.style.display === "";
-        tr.style.display = show ? "" : "none";
-        if (show) open = true;
-    });
+    legs.forEach(tr => { tr.style.display = open ? "" : "none"; });
     if (arrow) arrow.textContent = open ? "▾" : "▸";
 }
 
@@ -2705,13 +2711,17 @@ function renderOpenPositions(d) {
     const html = rows.map(p => {
         if (!p.aggregate) return _openposRowHtml(p, "");
         // one aggregated row that opens the per-leg detail (ResMom) —
-        // reference arms labeled in the legs, never in the count
+        // reference arms labeled in the legs, never in the count. Open
+        // state is restored from the keyed set so polls never close it.
+        const legsOpen = !!(window._openposLegsOpen && window._openposLegsOpen.has(p.source));
         const legs = (p.legs || []).map(l => {
             const lu = l.unreal_usd;
             const luCls = lu == null ? "" : (lu >= 0 ? "up" : "down");
             const luTxt = lu != null ? fmtUsd(lu) : "—";
             const lsideCls = l.side === "short" ? "down" : (l.side === "long" ? "up" : "");
-            return `<tr class="openpos-leg" data-parent="${escHtml(p.source)}" style="display:none;">
+            const lkey = "openpos|" + (p.source || "?") + "|" + (l.arm || "") + "|" + (l.symbol || "?");
+            const lmopen = window._mOpenRows && window._mOpenRows.has(lkey) ? " m-open" : "";
+            return `<tr class="openpos-leg${lmopen}" data-parent="${escHtml(p.source)}" data-mkey="${escHtml(lkey)}"${legsOpen ? "" : ' style="display:none;"'}>
                 <td data-label="braço" class="fd-strat openpos-leg-indent">${escHtml(l.arm_label || l.arm || "")}</td>
                 <td data-label="moeda">${escHtml(l.symbol || "—")}</td>
                 <td data-label="lado" class="${lsideCls}">${escHtml(l.side || "—")}</td>
@@ -2722,7 +2732,7 @@ function renderOpenPositions(d) {
         }).join("");
         const agg = `<tr class="openpos-agg" data-source="${escHtml(p.source)}" onclick="toggleOpenposLegs('${escHtml(p.source)}')" role="button" tabindex="0"
             onkeydown="if(event.key==='Enter')toggleOpenposLegs('${escHtml(p.source)}')" title="abrir detalhe por moeda">
-            <td data-label="estratégia" class="fd-strat"><span class="openpos-arrow">▸</span> ${escHtml(p.source || "?")}</td>
+            <td data-label="estratégia" class="fd-strat"><span class="openpos-arrow">${legsOpen ? "▾" : "▸"}</span> ${escHtml(p.source || "?")}</td>
             <td data-label="moeda">${escHtml(p.symbol || "—")}</td>
             <td data-label="lado">—</td>
             <td data-label="entrada" class="num">—</td>
@@ -3154,7 +3164,10 @@ function renderFeed(d) {
             <td class="fd-reason">${escHtml(fmtReason(t.reason))}</td>
         </tr>` + (open ? legs : "");
         }
-        return `<tr class="${isLf ? "lf-trade" : ""}"${leg ? ` title="${leg}"` : ""}>
+        const mkey = "feed|" + (t.strat || "?") + "|" + (t.symbol || "?") + "|" + (t.exit_ms || 0);
+        const mopen = window._mOpenRows && window._mOpenRows.has(mkey) ? " m-open" : "";
+        const baseCls = (isLf ? "lf-trade" : "") + mopen;
+        return `<tr${baseCls ? ` class="${baseCls}"` : ""} data-mkey="${escHtml(mkey)}"${leg ? ` title="${leg}"` : ""}>
             <td class="fd-time" data-label="hora">${fmtDate(t.exit_ms)}</td>
             <td class="fd-strat" data-label="estratégia">${escHtml(t.strat || "?")}</td><td class="fd-sym" data-label="símbolo">${escHtml(t.symbol || "?")}</td><td data-label="lado">${escHtml(t.side || "?")}${leg ? ' <span class="tiny dim">2L</span>' : ""}</td>
             <td class="num" data-label="size">${t.size != null ? fmtQty(t.size) : "—"}</td>
@@ -3545,6 +3558,15 @@ document.addEventListener("click", (e) => {
     if (tr.classList.contains("openpos-agg")) return;  // own disclosure
     if (e.target.closest("a,button,select,input,summary,details")) return;
     tr.classList.toggle("m-open");
+    // keyed persistence — the poll rebuilds innerHTML, so rows carry a
+    // stable data-mkey (strat+symbol+time, source+symbol) and the renderers
+    // restore the class; never keyed by list position (owner audit round-3)
+    const key = tr.getAttribute("data-mkey");
+    if (key) {
+        window._mOpenRows = window._mOpenRows || new Set();
+        if (tr.classList.contains("m-open")) window._mOpenRows.add(key);
+        else window._mOpenRows.delete(key);
+    }
 });
 
 // Boot dashboard only after chart helpers are defined (avoids TDZ on let chart* vars).
