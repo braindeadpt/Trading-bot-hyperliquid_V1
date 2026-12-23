@@ -27,7 +27,7 @@ Git supplies every pushed ref on stdin. The hook diffs all commits being pushed:
 5. `python scripts/ops/lookahead_audit.py --ci`;
 6. pytest `unit or integration_offline` over:
    - changed test files;
-   - `tests/test_<name>.py` matches for changed Python files (`run_x.py` also matches `test_x.py`);
+   - `tests/test_<name>.py` matches for changed Python files (`run_x.py` / `install_x.py` also match `test_x.py`);
    - the fixed critical subset: `test_critical_fixes.py`, `test_cascade_simulation.py`, `test_engine_boot_integration.py`, `test_mainnet_readiness_5_6.py`, `test_config_dual_module_identity.py`.
 
 The output must state which tests ran and why. The full battery remains in CI.

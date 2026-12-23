@@ -295,7 +295,8 @@ commits being pushed: existing refs diff against the remote SHA; new refs diff
 against the merge-base with `origin/feat/post-cutover`. The local gate always
 runs syntax checks for pushed `.py` files, the full security audit,
 `config_hash`, `audit_all.py`, `lookahead_audit.py --ci`, and pytest over the
-changed tests, same-name test matches, and the fixed critical subset
+changed tests, same-name test matches (including `run_x.py` / `install_x.py`
+matching `test_x.py`), and the fixed critical subset
 (`test_critical_fixes.py`, `test_cascade_simulation.py`,
 `test_engine_boot_integration.py`, `test_mainnet_readiness_5_6.py`,
 `test_config_dual_module_identity.py`). It prints which tests ran and why.

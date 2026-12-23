@@ -268,6 +268,50 @@ def test_pre_push_diff_unresolvable_new_branch_base_requires_full_gate(tmp_path)
     assert any("base" in reason.lower() for reason in resolution.reasons)
 
 
+def test_pre_push_diff_existing_branch_missing_remote_object_requires_full_gate(tmp_path) -> None:
+    mod = _load_hook()
+    repo, _base_sha = _make_history_repo(tmp_path)
+    local_sha = _commit_file(repo, "src/foo.py", "x = 2\n", "change foo")
+    missing_sha = "1" * 40
+
+    resolution = mod._resolve_push_diff(repo, _push_stdin_line(local_sha, missing_sha))
+
+    assert resolution.requires_full
+    assert any("not usable" in reason for reason in resolution.reasons)
+
+
+def test_pre_push_diff_multiple_refs_aggregates_all_pushed_commits(tmp_path) -> None:
+    mod = _load_hook()
+    repo, base_sha = _make_history_repo(tmp_path)
+    _git(repo, "switch", "-q", "-c", "lightning/one")
+    first_sha = _commit_file(repo, "src/foo.py", "x = 2\n", "change foo")
+    _git(repo, "switch", "-q", "-c", "lightning/two", base_sha)
+    second_sha = _commit_file(repo, "src/bar.py", "x = 3\n", "change bar")
+
+    stdin_text = (
+        _push_stdin_line(first_sha, ZERO_SHA, ref="refs/heads/lightning/one")
+        + _push_stdin_line(second_sha, ZERO_SHA, ref="refs/heads/lightning/two")
+    )
+    resolution = mod._resolve_push_diff(repo, stdin_text)
+
+    assert not resolution.requires_full
+    assert set(resolution.files) == {"src/foo.py", "src/bar.py"}
+
+
+def test_pre_push_high_risk_file_invokes_full_gate(monkeypatch, tmp_path, capsys) -> None:
+    mod = _load_hook()
+    repo, _base_sha = _make_history_repo(tmp_path)
+    local_sha = _commit_file(repo, "requirements.txt", "pytest==9.1.1\n", "change requirements")
+    monkeypatch.setattr(mod, "_run_full_pre_push_gate", lambda root: 9)
+
+    rc = mod._pre_push(repo, stdin_text=_push_stdin_line(local_sha, ZERO_SHA))
+
+    assert rc == 9
+    out = capsys.readouterr().out
+    assert "requirements.txt" in out
+    assert "full battery stays in CI" in out
+
+
 def test_pre_push_syntax_failure_still_states_full_battery_stays_in_ci(tmp_path, capsys) -> None:
     mod = _load_hook()
     repo, _base_sha = _make_history_repo(tmp_path)
@@ -323,6 +367,22 @@ def test_fast_test_selection_includes_changed_name_matched_and_critical_tests(tm
     assert any("src/foo.py" in reason for reason in selection.reasons["tests/test_foo.py"])
     assert any("changed test" in reason for reason in selection.reasons["tests/test_bar.py"])
     assert any("critical" in reason for reason in selection.reasons["tests/test_critical_fixes.py"])
+
+
+@pytest.mark.parametrize("script_name", ["run_git_hooks.py", "install_git_hooks.py"])
+def test_fast_test_selection_matches_ops_action_scripts_to_git_hooks_tests(tmp_path, script_name) -> None:
+    mod = _load_hook()
+    repo = _make_repo(tmp_path)
+    _write_critical_test_files(repo)
+    p = repo / "tests" / "test_git_hooks.py"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("# placeholder\n", encoding="utf-8")
+
+    selection = mod._select_fast_tests(repo, [f"scripts/ops/{script_name}"])
+
+    assert "tests/test_git_hooks.py" in selection.files
+    assert selection.unmatched == ()
+    assert any(script_name in reason for reason in selection.reasons["tests/test_git_hooks.py"])
 
 
 def test_pre_push_fast_path_runs_static_checks_and_selected_tests(monkeypatch, tmp_path, capsys) -> None:

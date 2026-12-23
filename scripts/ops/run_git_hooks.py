@@ -209,8 +209,9 @@ def _select_fast_tests(root: Path, files: list[str] | tuple[str, ...]) -> TestSe
 
         stem = posix.stem
         candidates = [f"tests/test_{stem}.py"]
-        if stem.startswith("run_"):
-            candidates.append(f"tests/test_{stem[len('run_'):]}.py")
+        for action_prefix in ("run_", "install_"):
+            if stem.startswith(action_prefix):
+                candidates.append(f"tests/test_{stem[len(action_prefix):]}.py")
         matched = False
         for candidate in candidates:
             if (root / candidate).exists():
@@ -338,7 +339,6 @@ def _pre_commit(root: Path, *, fail_on_high: bool) -> int:
 
 def _run_full_pre_push_gate(root: Path) -> int:
     print(">>> pre-push: full gate (CI battery + security audit + config_hash)")
-    print("[pre-push] The full battery stays in CI; this push requires it locally.")
     return subprocess.run(
         [sys.executable, str(root / "scripts" / "ops" / "run_pre_push_gate.py")],
         cwd=str(root), check=False,
@@ -473,9 +473,14 @@ def _fast_pre_push(root: Path, resolution: PushDiff) -> int:
         log_handle.close()
 
 
+def _print_full_gate_ci_note() -> None:
+    print("[pre-push] The full battery stays in CI; this push requires it locally.")
+
+
 def _pre_push(root: Path, stdin_text: str | None = None) -> int:
     if os.environ.get("BOT_PRE_PUSH_FULL") == "1":
         print("[pre-push] BOT_PRE_PUSH_FULL=1 — running the full gate.")
+        _print_full_gate_ci_note()
         return _run_full_pre_push_gate(root)
 
     if stdin_text is None:
@@ -488,11 +493,13 @@ def _pre_push(root: Path, stdin_text: str | None = None) -> int:
 
     if resolution.requires_full:
         print("[pre-push] Diff base unavailable — falling back to the full gate.")
+        _print_full_gate_ci_note()
         return _run_full_pre_push_gate(root)
 
     full_reason = _full_gate_reason_for_files(resolution.files)
     if full_reason is not None:
         print(f"[pre-push] {full_reason}")
+        _print_full_gate_ci_note()
         return _run_full_pre_push_gate(root)
 
     return _fast_pre_push(root, resolution)
