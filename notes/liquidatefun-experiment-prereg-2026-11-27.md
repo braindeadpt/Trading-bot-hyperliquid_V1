@@ -854,3 +854,28 @@ M5: a repetição de uma resposta vazia passa a ser feita sem raciocínio
   a solução documentada pela Marin para este caso. Todas as outras chamadas
   mantêm o raciocínio ligado, e cada passo regista em que modo foi feito.
 - Aplica-se apenas à investigação do M5. M1–M4 e o tecto de custo não mudam.
+
+## Nota datada — 2026-12-23
+
+Correcções de auditoria F-04, F-05 e F-08; regras de entrada, θ, SL/TP e
+trades já fechadas inalterados
+
+- **F-04 — funding.** A regra escrita passa a ser aplicada ao instante real
+  de saída gravado na trade (`exit_ts`): conta-se cada fronteira horária UTC
+  `H` com `entry_ts < H <= exit_ts`. Antes disto, uma saída encontrada pela
+  varredura de velas podia excluir a fronteira da própria vela de saída por
+  usar o timestamp da vela como limite. A correcção é forward-only: nenhuma
+  trade histórica é recalculada nem reescrita.
+- **F-05 — expiração da chave depois de `window_end`.** Depois do fim da
+  janela, `key_expired` já não abre um closeout nem pode terminar o modelo
+  como INCONCLUSIVO à frente da evidência estatística B1/B2. Antes de
+  `window_end` a regra de expiração da chave mantém-se inalterada.
+- **F-08 — janela e preço em B2.** A janela de entradas aleatórias de B2
+  começa na primeira trade válida do próprio modelo, não na data de arranque
+  vazia do experimento. Se não existir close de vela válido para um instante
+  sorteado, essa réplica/trade é excluída como `no_entry_price`; B2 nunca
+  substitui esse preço pelo `entry_mid` da trade real nem pelo preço de
+  outra trade. A distribuição passa a contar estas exclusões na evidência.
+- Nada nesta nota muda sinais, θ, regras de entrada, SL/TP, hold, custos ou
+  a regra conservadora SL+TP na mesma vela. Nenhum resultado histórico é
+  apagado ou recalculado por esta nota.

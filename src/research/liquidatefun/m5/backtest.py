@@ -88,6 +88,40 @@ def _scan_exit_incremental(position: Dict[str, Any], candle: Tuple[int, float, f
     return None
 
 
+def _scan_position_upto(rows: List[Tuple[int, float, float, float, float, float]],
+                        position: Dict[str, Any], cursor: int, closed_upto: int
+                        ) -> Tuple[Optional[Tuple[str, float, int]], int]:
+    """Scan unscanned closed candles in order. Returns (event, next_cursor)."""
+    i = int(cursor)
+    while i < closed_upto:
+        hit = _scan_exit_incremental(position, rows[i])
+        if hit is not None:
+            return (hit[0], hit[1], rows[i][0]), i + 1
+        i += 1
+    return None, i
+
+
+def _exit_trade(source: MemoryFeatureSource, coin: str, position: Dict[str, Any],
+                exit_ts: int, raw_exit_price: float, reason: str) -> Dict[str, Any]:
+    fill = exit_fill_price(raw_exit_price, position["side"])
+    qty = position["qty"]
+    funding, n_funding = _funding_usd(
+        source, coin, position["side"], position["entry_ts_ms"], exit_ts)
+    exit_fee = fee_usd(qty * fill)
+    pnl_gross = gross_pnl(position["side"], qty, position["entry_price"], fill)
+    return {
+        "coin": coin, "side": position["side"],
+        "entry_ts_ms": position["entry_ts_ms"],
+        "exit_ts_ms": exit_ts,
+        "entry_price": position["entry_price"],
+        "exit_price": fill, "exit_reason": reason,
+        "qty": qty, "pnl_gross_usd": pnl_gross,
+        "pnl_net_usd": pnl_gross - position["entry_fee_usd"] - exit_fee - funding,
+        "funding_usd": funding, "n_funding_events": n_funding,
+        "duration_min": (exit_ts - position["entry_ts_ms"]) / MINUTE_MS,
+    }
+
+
 def run_backtest(source: MemoryFeatureSource, spec: Dict[str, Any],
                  start_ms: int, end_ms: int) -> Dict[str, Any]:
     """Simulate ``spec`` over [start_ms, end_ms). Pure/in-memory, deterministic.
@@ -124,40 +158,11 @@ def run_backtest(source: MemoryFeatureSource, spec: Dict[str, Any],
             closed_upto = _bisect.bisect_right(cts, t - MINUTE_MS)
             # 1) manage open position first — exits never wait for entries
             if position is not None:
-                event: Optional[Tuple[str, float, int]] = None
-                i = cursor
-                while i < closed_upto:
-                    hit = _scan_exit_incremental(position, rows[i])
-                    if hit is not None:
-                        event = (hit[0], hit[1], rows[i][0])
-                        i += 1
-                        break
-                    i += 1
-                cursor = i
+                event, cursor = _scan_position_upto(rows, position, cursor, closed_upto)
                 if event is not None:
                     reason, level, candle_ts = event
-                    exit_ts = candle_ts + MINUTE_MS
-                    fill = exit_fill_price(level, position["side"])
-                    qty = position["qty"]
-                    funding, n_funding = _funding_usd(
-                        source, coin, position["side"],
-                        position["entry_ts_ms"], exit_ts)
-                    exit_fee = fee_usd(qty * fill)
-                    pnl_gross = gross_pnl(position["side"], qty,
-                                          position["entry_price"], fill)
-                    pnl_net = (pnl_gross - position["entry_fee_usd"]
-                               - exit_fee - funding)
-                    trades.append({
-                        "coin": coin, "side": position["side"],
-                        "entry_ts_ms": position["entry_ts_ms"],
-                        "exit_ts_ms": exit_ts,
-                        "entry_price": position["entry_price"],
-                        "exit_price": fill, "exit_reason": reason,
-                        "qty": qty, "pnl_gross_usd": pnl_gross,
-                        "pnl_net_usd": pnl_net,
-                        "funding_usd": funding, "n_funding_events": n_funding,
-                        "duration_min": (exit_ts - position["entry_ts_ms"]) / MINUTE_MS,
-                    })
+                    trades.append(_exit_trade(
+                        source, coin, position, candle_ts + MINUTE_MS, level, reason))
                     position = None
 
             # 2) entries on the cadence grid, only when flat
@@ -191,34 +196,26 @@ def run_backtest(source: MemoryFeatureSource, spec: Dict[str, Any],
                                 else fill * (1 - exits["tp_pct"] / 100.0),
                                 "deadline_ms": t + hold_ms,
                             }
-                            cursor = idx  # scan resumes at the entry minute (post-entry)
+                            cursor = idx + 1
             t += cadence_ms
+
+        final_closed_upto = _bisect.bisect_right(cts, end_ms - MINUTE_MS)
+        if position is not None:
+            event, cursor = _scan_position_upto(
+                rows, position, cursor, final_closed_upto)
+            if event is not None:
+                reason, level, candle_ts = event
+                trades.append(_exit_trade(
+                    source, coin, position, candle_ts + MINUTE_MS, level, reason))
+                position = None
 
         # end of window: force-close the still-open position at the last
         # close — flagged, counted, never hidden
         if position is not None:
-            idx = _bisect.bisect_right(cts, end_ms - MINUTE_MS) - 1
+            idx = final_closed_upto - 1
             if idx >= 0:
-                exit_ts = end_ms
-                fill = exit_fill_price(rows[idx][4], position["side"])
-                qty = position["qty"]
-                funding, n_funding = _funding_usd(
-                    source, coin, position["side"],
-                    position["entry_ts_ms"], exit_ts)
-                exit_fee = fee_usd(qty * fill)
-                pnl_gross = gross_pnl(position["side"], qty,
-                                      position["entry_price"], fill)
-                trades.append({
-                    "coin": coin, "side": position["side"],
-                    "entry_ts_ms": position["entry_ts_ms"],
-                    "exit_ts_ms": exit_ts,
-                    "entry_price": position["entry_price"],
-                    "exit_price": fill, "exit_reason": "end_of_window",
-                    "qty": qty, "pnl_gross_usd": pnl_gross,
-                    "pnl_net_usd": pnl_gross - position["entry_fee_usd"] - exit_fee - funding,
-                    "funding_usd": funding, "n_funding_events": n_funding,
-                    "duration_min": (exit_ts - position["entry_ts_ms"]) / MINUTE_MS,
-                })
+                trades.append(_exit_trade(
+                    source, coin, position, end_ms, rows[idx][4], "end_of_window"))
 
     wins = sum(t["pnl_net_usd"] for t in trades if t["pnl_net_usd"] > 0)
     losses = sum(t["pnl_net_usd"] for t in trades if t["pnl_net_usd"] < 0)

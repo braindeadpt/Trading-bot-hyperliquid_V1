@@ -1138,3 +1138,94 @@ class TestEvaluationInstant:
             pos, [pre, (T0 + MINUTE_MS, 40100.0, 39000.0, 39500.0)], T0 + 5 * MINUTE_MS)
         assert ev is not None and ev.reason == "sl"
         assert ev.ts_ms == T0 + MINUTE_MS and missing == 0
+
+
+# ---------------------------------------------------------------------------
+# Owner audit fixes 2026-12-23 — F-03/F-04/F-05
+# ---------------------------------------------------------------------------
+
+@pytest.mark.unit
+def test_second_close_of_same_position_creates_no_second_trade(tmp_path):
+    """F-03 red: close_position is conditional on status='open' inside the
+    same transaction; closing an already-closed position row is a no-op."""
+    from src.research.liquidatefun.paper import PaperLedger
+
+    led = PaperLedger(db_path=tmp_path / "paper.db")
+    assert led.open_position("M1", "BTC", "long", 1_000_000, 40000.0) is not None
+    pos = led.get_open_position("M1", "BTC")
+    first = led.close_position(pos, 2_000_000, 40100.0, "tp", 0.0, [], 0)
+    second = led.close_position(pos, 2_100_000, 40200.0, "tp", 0.0, [], 0)
+
+    assert first is not None
+    assert second is None
+    rows = led.connect().execute(
+        "SELECT COUNT(*) c FROM lf_trades WHERE position_id=?",
+        (pos["id"],)).fetchone()
+    assert rows["c"] == 1
+
+
+def test_funding_includes_boundary_at_the_real_exit_close(world):
+    """F-04 red: when a scan exit fills at the close of minute 10:59 — the
+    real exit instant 11:00 — the 11:00 funding boundary is inside the hold."""
+    rec, bot, ledger, daemon = world.rec, world.bot, world.ledger, world.daemon
+    write_start(world.tmp)
+    insert_carry(rec, "BTC", ms("2026-12-18T10:00:30Z"),
+                 "2026-12-18T10:00:20Z", hl_rate_8h=0.01)
+    insert_mid(rec, "BTC", T0 - 3000, 40000.0)
+    assert ledger.open_position("M1", "BTC", "long", T0, 40000.0) is not None
+    insert_candle(bot, "BTC", T0, high=40050.0, low=39950.0, close=40010.0)
+    hit_minute = ms("2026-12-18T10:59:00Z")
+    insert_candle(bot, "BTC", hit_minute, high=40608.12, low=40010.0, close=40500.0)
+    eval_t = ms("2026-12-18T11:05:00Z")
+    world.now["t"] = eval_t
+
+    daemon.run_cycle(eval_t)
+
+    trades = ledger.closed_trades("M1")
+    assert len(trades) == 1
+    tr = trades[0]
+    assert tr["exit_reason"] == "tp"
+    assert tr["exit_ts_ms"] == ms("2026-12-18T11:00:00Z")
+    assert tr["funding_usd"] == pytest.approx(0.0125)
+    detail = json.loads(tr["detail_json"])
+    assert [e["boundary_ms"] for e in detail["funding_events"]] == [
+        ms("2026-12-18T11:00:00Z")]
+
+
+def test_daemon_normalizes_close_time_candles_before_scan(world):
+    """Production candle rows are timestamped at close_time (:59.999). The
+    daemon must canonicalize them to minute starts or the post-entry scan is
+    one minute late."""
+    rec, bot, ledger, daemon = world.rec, world.bot, world.ledger, world.daemon
+    write_start(world.tmp)
+    entry = T0 + 45_000
+    insert_mid(rec, "BTC", entry - 1000, 40000.0)
+    assert ledger.open_position("M1", "BTC", "long", entry, 40000.0) is not None
+    hit_minute = T0 + MINUTE_MS
+    raw_close_ts = hit_minute + MINUTE_MS - 1
+    insert_candle(bot, "BTC", raw_close_ts, high=40100.0, low=39000.0, close=39500.0)
+    eval_t = hit_minute + MINUTE_MS + 30_000
+    world.now["t"] = eval_t
+
+    daemon.run_cycle(eval_t)
+
+    trades = ledger.closed_trades("M1")
+    assert len(trades) == 1
+    assert trades[0]["exit_reason"] == "sl"
+    assert trades[0]["exit_ts_ms"] == hit_minute + MINUTE_MS
+
+
+def test_key_expiry_after_window_end_does_not_force_inconclusive(world):
+    """F-05 red: key expiry after window_end is outside the experiment window
+    and cannot terminate the model as INCONCLUSIVO ahead of the B1/B2 verdict."""
+    write_start(world.tmp, end="2026-12-18T11:00:00Z")
+    insert_health(world.rec, T0 - 60000, access_until="2026-12-19")
+    eval_t = ms("2026-12-19T00:30:00Z")
+    world.now["t"] = eval_t
+
+    world.daemon.run_cycle(eval_t)
+
+    st = world.ledger.get_state("M1")
+    assert st["state"] != "inconclusive"
+    assert "key_expired" not in (st["cause"] or "")
+    assert st.get("verdict") != "INCONCLUSIVO"

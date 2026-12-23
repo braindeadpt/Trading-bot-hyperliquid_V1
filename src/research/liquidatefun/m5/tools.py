@@ -687,20 +687,42 @@ class M5Tools:
                 backtest_json=None, pitfalls_json=None,
                 cause=",".join(sorted(set(causes)))[:500])
             return _err("proposal_rejected", causes=sorted(set(causes)))
+        existing = self.store.spec_row(sha)
+        if existing is not None and existing["status"] == "active":
+            return _err("spec_already_active", spec_sha256=sha,
+                        detail="the exact spec is already active; nothing was staged")
+        if existing is not None and existing["status"] == "pending":
+            return _ok({
+                "staged": "pending", "already_pending": True,
+                "spec_sha256": sha, "name": spec.get("name"),
+                "note": "This exact spec is already pending and takes effect at"
+                        " the NEXT trading cycle, never mid-cycle."})
+
+        spec_json = json.dumps(spec, ensure_ascii=False, sort_keys=True)
+        justification_txt = justification.strip()[:4000]
+        sources_txt = json.dumps([s[:500] for s in sources], ensure_ascii=False)
+        backtest_txt = json.dumps(
+            {"backtest_id": backtest_id.strip(),
+             "metrics": self._metrics_view(json.loads(bt_row["metrics_json"]))},
+            default=str)[:8000]
+        pitfalls_txt = json.dumps(checklist, ensure_ascii=False)
         # supersede any still-pending older candidate — one pending at a time
         for old in self.store.specs_by_status("pending"):
             self.store.set_spec_status(old["sha256"], "superseded",
                                        cause="replaced_before_activation")
-        self.store.insert_spec(
-            sha256=sha, spec_json=json.dumps(spec, ensure_ascii=False, sort_keys=True),
-            name=spec.get("name"), status="pending", proposed_ts_ms=now,
-            session_uuid=self.session_uuid,
-            justification=justification.strip()[:4000],
-            sources_json=json.dumps([s[:500] for s in sources], ensure_ascii=False),
-            backtest_json=json.dumps({"backtest_id": backtest_id.strip(),
-                                      "metrics": self._metrics_view(json.loads(bt_row["metrics_json"]))},
-                                     default=str)[:8000],
-            pitfalls_json=json.dumps(checklist, ensure_ascii=False))
+        if existing is not None:
+            self.store.restage_spec(
+                sha, spec_json, spec.get("name"), now, self.session_uuid,
+                justification_txt, sources_txt, backtest_txt, pitfalls_txt)
+        else:
+            self.store.insert_spec(
+                sha256=sha, spec_json=spec_json,
+                name=spec.get("name"), status="pending", proposed_ts_ms=now,
+                session_uuid=self.session_uuid,
+                justification=justification_txt,
+                sources_json=sources_txt,
+                backtest_json=backtest_txt,
+                pitfalls_json=pitfalls_txt)
         return _ok({
             "staged": "pending", "spec_sha256": sha, "name": spec.get("name"),
             "note": "The change takes effect at the NEXT trading cycle,"

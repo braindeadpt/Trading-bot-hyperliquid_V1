@@ -47,6 +47,7 @@ from .models import (
 )
 from .paper import (
     PaperLedger,
+    canonical_candle_rows,
     entry_fill_price,
     fee_usd,
     gross_pnl,
@@ -229,10 +230,11 @@ class RandomBenchmark:
                         "SELECT timestamp_ms, high, low, close FROM candles_1m"
                         " WHERE symbol=? AND timestamp_ms>=? AND timestamp_ms<=?"
                         " ORDER BY timestamp_ms", (sym, from_ms, to_ms)).fetchall()
-                    out[sym] = ([int(r[0]) for r in rows],
-                                [float(r[1]) for r in rows],
-                                [float(r[2]) for r in rows],
-                                [float(r[3]) for r in rows])
+                    canon = canonical_candle_rows(rows)
+                    out[sym] = ([int(r[0]) for r in canon],
+                                [float(r[1]) for r in canon],
+                                [float(r[2]) for r in canon],
+                                [float(r[3]) for r in canon])
                 except sqlite3.Error:
                     out[sym] = ([], [], [], [])
         finally:
@@ -431,24 +433,12 @@ class RandomBenchmark:
                 series = candles.get(t["symbol"], ([], [], [], []))
                 ts_index, _highs, _lows, closes = series
                 entry_close, _ = self._minute_close(ts_index, closes, entry_ts)
-                entry_price_fallback = False
                 if entry_close is not None and entry_close <= 0:
                     entry_close = None
-                if entry_close is None:
-                    # Degenerate entry-price hole: use the real entry scale so
-                    # the exit rules can still replay; never invent market PnL
-                    # direction from a missing print. Counted in the evidence.
-                    try:
-                        base = float(t.get("entry_mid") or 0.0)
-                    except (TypeError, ValueError):
-                        base = 0.0
-                    entry_mid: Optional[float] = base if base > 0 else None
-                    entry_price_fallback = True
-                else:
-                    entry_mid = entry_close
+                entry_mid = entry_close
                 pnl, d = self._replica_pnl(
                     t, side, entry_ts, entry_mid, series,
-                    entry_price_fallback=entry_price_fallback)
+                    entry_price_fallback=False)
                 if d["entry_price_fallback"]:
                     diag["n_entry_price_fallback"] += 1
                 if d["unresolved"]:
@@ -481,6 +471,7 @@ class RandomBenchmark:
         window_end = self.window_end_ms if self.window_end_ms is not None else real_end
         if window_end < window_start:
             window_start, window_end = real_start, real_end
+        b2_window_start = max(window_start, real_start)
 
         max_replay_end = max(
             int(t["entry_ts_ms"]) + _trade_exit_params(t)[2]
@@ -493,7 +484,7 @@ class RandomBenchmark:
 
         seed_material = json.dumps({
             "model": model,
-            "window": [window_start, window_end],
+            "window": [b2_window_start, window_end],
             "trades": [(t["symbol"], t["side"], t["entry_ts_ms"], t["exit_ts_ms"])
                        for t in trades],
         }, separators=(",", ":"))
@@ -503,7 +494,7 @@ class RandomBenchmark:
 
         b1_pfs, b1_diag = self._b1_replicas(trades, candles, seed_b1, n_replicas)
         b2_pfs, b2_diag = self._b2_replicas(
-            model, trades, candles, window_start, window_end, seed_b2, n_replicas)
+            model, trades, candles, b2_window_start, window_end, seed_b2, n_replicas)
 
         b1 = {
             "p99": _nearest_rank_pct(b1_pfs, 99),
@@ -528,12 +519,15 @@ class RandomBenchmark:
             "n_unresolved_replays": b2_diag["n_unresolved_replays"],
             "n_slot_fallback": b2_diag["n_slot_fallback"],
             "exit_reasons": b2_diag["exit_reasons"],
-            "window_start_ms": window_start, "window_end_ms": window_end,
+            "window_start_ms": b2_window_start, "window_end_ms": window_end,
             "method": "B2 — random entry instants on the model cadence grid,"
                       " uniform over instants whose full maximum hold fits"
                       " inside the experiment window (last slot = window_end"
-                      " − hold); per-trade symbol and side preserved (same"
-                      " long/short mixture); SL/TP/hold replayed from the"
+                      " − hold), with the window opening at the model's first"
+                      " valid trade; per-trade symbol and side preserved (same"
+                      " long/short mixture); entries without a valid candle"
+                      " close are excluded as no_entry_price, never priced"
+                      " from another trade; SL/TP/hold replayed from the"
                       " replica entry through the paper ledger scan_exit"
                       " (SL wins same-minute ties); frozen §3 costs + real"
                       " funding recomputed per replica",
