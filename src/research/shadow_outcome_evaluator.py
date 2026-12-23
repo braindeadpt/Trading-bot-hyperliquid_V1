@@ -96,9 +96,14 @@ STRATEGY_CONFIG_SECTION: Dict[str, str] = {
     "VolatilityBreakout": "volatility_breakout",
     "VWAPDeviation": "vwap_deviation",
     "TopTraderFlow": "top_trader_flow",
+    "LeadLag": "lead_lag",
+    "LiquidationCatcher": "liquidation_catcher",
+    "JevJudge": "jev_judge",
 }
 
-# Documented defaults when config section is missing/empty.
+# Documented defaults when config section is missing/empty. Each value mirrors
+# the strategy's own constructor default. A name absent here has no known
+# horizon and is not evaluated (see ``resolve_max_hold_ms``).
 DEFAULT_MAX_HOLD_MS: Dict[str, int] = {
     "OrderBookScalper": 300 * 1000,
     "CVDOrderFlow": 6 * 3600 * 1000,
@@ -107,6 +112,11 @@ DEFAULT_MAX_HOLD_MS: Dict[str, int] = {
     "FundingMomentum": 12 * 3600 * 1000,
     "SpotPerpCarry": 24 * 3600 * 1000,
     "TopTraderFlow": 120 * 3600 * 1000,  # 5d swing
+    "VolatilityBreakout": 6 * 3600 * 1000,
+    "VWAPDeviation": 4 * 3600 * 1000,
+    "LeadLag": 90 * 1000,
+    "LiquidationCatcher": 60 * 60 * 1000,
+    "JevJudge": 4 * 3600 * 1000,
 }
 
 SKIP_MISSING_BRACKET = "missing_bracket_params"
@@ -114,6 +124,7 @@ SKIP_INSUFFICIENT_CANDLES = "insufficient_candles"
 SKIP_INVALID_SIDE = "invalid_side"
 SKIP_WOULD_NOT_ENTER = "would_not_enter"
 SKIP_OVERLAP_DEDUP = "overlap_dedup"
+SKIP_UNKNOWN_HORIZON = "unknown_strategy_horizon"
 
 EXIT_TP = "take_profit"
 EXIT_SL = "stop_loss"
@@ -501,8 +512,14 @@ def scoreboard_key(strategy: str, variant: str) -> str:
 def resolve_max_hold_ms(
     strategy_name: str,
     config: Optional[Config] = None,
-) -> int:
-    """Resolve max-hold timeout in ms from strategy config section."""
+) -> Optional[int]:
+    """Resolve max-hold timeout in ms from strategy config section.
+
+    Returns ``None`` for a strategy this module does not know: callers must
+    skip it rather than invent a horizon.
+    """
+    if strategy_name not in DEFAULT_MAX_HOLD_MS:
+        return None
     section_name = STRATEGY_CONFIG_SECTION.get(strategy_name)
     section: Dict[str, Any] = {}
     if config is not None and section_name:
@@ -514,7 +531,7 @@ def resolve_max_hold_ms(
             return int(float(section["max_hold_minutes"]) * 60_000)
         if "max_hold_hours" in section:
             return int(float(section["max_hold_hours"]) * 3_600_000)
-    return int(DEFAULT_MAX_HOLD_MS.get(strategy_name, 6 * 3600 * 1000))
+    return DEFAULT_MAX_HOLD_MS[strategy_name]
 
 
 def _sl_tp_prices(
@@ -1195,9 +1212,11 @@ def _finish_outcome(
     )
 
 
-def _overlap_skip_outcome(decision: ShadowDecision) -> SimulatedOutcome:
-    """Placeholder outcome for decisions dropped by the pre-simulation
-    independence filter — never evaluated, never occupies a slot."""
+def _overlap_skip_outcome(
+    decision: ShadowDecision, skip_reason: str = SKIP_OVERLAP_DEDUP
+) -> SimulatedOutcome:
+    """Placeholder outcome for decisions dropped before simulation (by default
+    the independence filter) — never evaluated, never occupies a slot."""
     return SimulatedOutcome(
         decision_id=decision.row_id,
         symbol=decision.symbol,
@@ -1215,7 +1234,7 @@ def _overlap_skip_outcome(decision: ShadowDecision) -> SimulatedOutcome:
         r_multiple=0.0,
         hold_minutes=0.0,
         evaluated=False,
-        skip_reason=SKIP_OVERLAP_DEDUP,
+        skip_reason=skip_reason,
     )
 
 
@@ -1434,6 +1453,26 @@ def evaluate_shadow_decisions(
         )
         group_maker = include_maker_variant and not is_confirm
         max_hold = resolve_max_hold_ms(strategy, cfg)
+        if max_hold is None:
+            logger.warning(
+                "No known max-hold horizon for strategy %s — %d %s decisions skipped",
+                strategy,
+                len(group),
+                variant,
+            )
+            board = aggregate_scoreboard(
+                strategy,
+                [_overlap_skip_outcome(d, SKIP_UNKNOWN_HORIZON) for d in group],
+                max_hold_ms=0,
+                candle_source="",
+                n_decisions=len(group),
+                variant=variant,
+                sealed_min_indep=prereg[1] if prereg is not None else None,
+                confirmation_cutoff_ms=prereg[0] if prereg is not None else None,
+                confirmation_expiry_ms=prereg[2] if prereg is not None else None,
+            )
+            boards[board.key] = board
+            continue
         cost_model = resolve_shadow_cost_model(strategy, cfg)
         thr = 0.55
         if strategy == "TopTraderFlow" and cfg is not None:

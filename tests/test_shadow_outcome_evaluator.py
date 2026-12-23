@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from src.data.database import Candle
 from src.data.research_database import ResearchDatabase
+from src.research import shadow_outcome_evaluator
 from src.research.shadow_outcome_evaluator import (
     EXIT_GAP_SL,
     EXIT_GAP_TP,
@@ -51,6 +52,15 @@ from src.strategies.base import MarketEvent, Signal
 from src.utils.config import Config
 
 pytestmark = [pytest.mark.unit, pytest.mark.integration_offline]
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_strategy_horizons(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Made-up strategy names need an explicit horizon to be evaluated."""
+    for name in ("TestStrat", "OBS", "SnapStrat"):
+        monkeypatch.setitem(
+            shadow_outcome_evaluator.DEFAULT_MAX_HOLD_MS, name, 6 * 3_600_000
+        )
 
 
 def _candle(

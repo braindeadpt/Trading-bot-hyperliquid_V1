@@ -55,6 +55,18 @@ from src.utils.helpers import safe_divide, safe_float
 
 logger = logging.getLogger(__name__)
 
+# Hyperliquid settles funding at every UTC hour boundary.
+_HOUR_MS = 3_600_000
+# funding_history rates are 8h-equivalent (engine snapshots are normalized to
+# 8h; Binance backfill rows are 8h settlements for the major pairs), while
+# settlement is hourly, so each boundary pays one eighth.
+_FUNDING_RATE_HOURS = 8.0
+
+
+def _next_utc_hour_ms(ts_ms: int) -> int:
+    """Return the next UTC top-of-hour strictly after *ts_ms*."""
+    return (int(ts_ms) // _HOUR_MS + 1) * _HOUR_MS
+
 
 @dataclass
 class BacktestConfig:
@@ -143,7 +155,7 @@ class _OpenPosition:
     # v3.1.19: accumulated funding cost (USD) over the life of the
     # position. Deducted from realised PnL on close.
     funding_paid: float = 0.0
-    # Last funding settlement timestamp (next settlement = this + 1h).
+    # Next UTC hour boundary at which funding settles.
     next_funding_ts: int = 0
     # Phase 07: excursion tracker key (stored separately on engine)
     excursion_id: int = 0
@@ -226,6 +238,8 @@ class BacktestEngine:
         self._pipeline_ctx = PipelineContext()
         self._full_config: Optional[Config] = None
         self._last_candle_close: Dict[str, float] = {}
+        # Latest 1m close seen per symbol, used to mark open positions.
+        self._mark_prices: Dict[str, float] = {}
         # ADX memoization: hist_15m only changes when a 15m candle closes,
         # but _build_market_event runs per 1m event. Key: (len, last ts).
         self._adx_cache: Dict[str, Tuple[Tuple[int, int], Optional[float]]] = {}
@@ -369,12 +383,28 @@ class BacktestEngine:
         capital = self.cfg.initial_capital
         self._capital = capital
         last_snapshot_ts = 0
+        prev_ts: Optional[int] = None
 
-        for idx, (ts, symbol, c1m) in enumerate(timeline):
+        for ts, symbol, c1m in timeline:
+            # Sample equity only once every symbol's bar at a timestamp has
+            # been processed, so the order within that timestamp cannot matter.
+            if prev_ts is not None and ts != prev_ts:
+                if prev_ts - last_snapshot_ts >= _HOUR_MS:
+                    self._record_equity(prev_ts, capital)
+                    last_snapshot_ts = prev_ts
+            prev_ts = ts
+            if c1m.close > 0:
+                self._mark_prices[symbol] = float(c1m.close)
+            # Reset daily counters before this bar books any PnL.
+            self._roll_day(ts)
+
             if self._risk_manager is not None:
                 self._risk_manager.set_sim_time(ts)
 
             data = symbol_data[symbol]
+            # Settle the funding boundaries this symbol's position has crossed,
+            # before any exit on this bar (gap flatten included).
+            capital = self._settle_funding(symbol, capital, ts, data)
             prev_bar = self._pipeline_ctx.last_bar_ts.get(symbol)
             if is_cross_gap(prev_bar, ts, max_gap_ms=self._research_gap_ms):
                 capital = self._flatten_symbol_at_gap(symbol, ts, c1m.close, capital)
@@ -397,10 +427,6 @@ class BacktestEngine:
                 if oi_row is not None:
                     self._pipeline_ctx.oi_ts_at[symbol] = int(oi_row[0])
 
-            # v3.1.19: apply hourly funding to every open position whose
-            # settlement boundary has been crossed since the last bar.
-            capital = self._settle_funding(event, capital, ts)
-
             self._update_excursions(symbol, c1m, ts)
             capital = self._process_exits(event, capital, c1m)
 
@@ -415,8 +441,6 @@ class BacktestEngine:
                     atr = self._atr_pct(event.candle_1h)
                     if atr is not None:
                         self._vol_circuit.update(symbol, atr, ts)
-
-                self._roll_day(ts)
 
                 if (
                     self.cfg.max_daily_trades > 0
@@ -501,22 +525,9 @@ class BacktestEngine:
                     atr = self._atr_pct(event.candle_1h)
                     if atr is not None:
                         self._vol_circuit.update(symbol, atr, ts)
-                self._roll_day(ts)
                 self._collect_entry_signal(event)
 
             self._pipeline_ctx.last_bar_ts[symbol] = ts
-
-            if ts - last_snapshot_ts >= 3_600_000 or idx == len(timeline) - 1:
-                open_pnl = self._unrealised_pnl(event.price, symbol)
-                self.equity_curve.append((ts, capital + open_pnl))
-                last_snapshot_ts = ts
-                # v3.1.19: track peak / drawdown
-                total_equity = capital + open_pnl
-                if total_equity > self._peak_capital:
-                    self._peak_capital = total_equity
-                dd = (self._peak_capital - total_equity) / self._peak_capital if self._peak_capital > 0 else 0.0
-                if dd > self._max_drawdown_pct:
-                    self._max_drawdown_pct = dd
 
         # Flatten leftovers at each symbol's OWN last close — never reuse the
         # timeline's final bar (that bar's symbol) for every open position.
@@ -537,6 +548,9 @@ class BacktestEngine:
                 capital = self._close_position(
                     pos_id, last_price, last_ts, "force_close_eod", capital
                 )
+
+        # The final point is taken after the forced closes.
+        self._record_equity(timeline[-1][0], capital)
 
         metrics = calculate_metrics(self.equity_curve, self.closed_trades)
         metrics["total_return"] = safe_divide(
@@ -597,6 +611,16 @@ class BacktestEngine:
             "total_return": metrics["total_return"],
             "manifest": manifest,
         }
+
+    def _record_equity(self, ts: int, capital: float) -> None:
+        """Append an equity sample and update peak / drawdown."""
+        total_equity = capital + self._unrealised_pnl()
+        self.equity_curve.append((ts, total_equity))
+        if total_equity > self._peak_capital:
+            self._peak_capital = total_equity
+        dd = (self._peak_capital - total_equity) / self._peak_capital if self._peak_capital > 0 else 0.0
+        if dd > self._max_drawdown_pct:
+            self._max_drawdown_pct = dd
 
     def _active_strategy_names(self) -> List[str]:
         """Collect strategy names for per-strategy fidelity evaluation."""
@@ -1084,43 +1108,59 @@ class BacktestEngine:
             return None
         return (high - low) / close
 
+    @staticmethod
+    def _hourly_funding_rate(row: Optional[Tuple[int, Any, ...]]) -> Optional[float]:
+        """Hourly settlement rate of a ``(ts, current, predicted)`` funding row.
+
+        ``predicted`` is Hyperliquid's own rate; ``current`` is the
+        cross-exchange aggregate, used only when ``predicted`` is missing.
+        0.0 is a valid rate.
+        """
+        if row is None:
+            return None
+        rate = row[2] if len(row) > 2 and row[2] is not None else row[1]
+        return None if rate is None else float(rate) / _FUNDING_RATE_HOURS
+
     def _settle_funding(
         self,
-        event: MarketEvent,
+        symbol: str,
         capital: float,
         ts: int,
+        data: Dict[str, Any],
     ) -> float:
-        """Apply hourly funding to every open position whose 1h boundary
-        has been crossed since the last bar.
+        """Apply funding to *symbol*'s position for every UTC hour crossed.
 
-        Longs pay when funding_rate > 0; shorts receive. The cumulative
-        cost is stored on the position's ``funding_paid`` field and
-        deducted from realised PnL on close.
+        Each boundary uses the rate already known at that boundary. Longs pay
+        when the rate is > 0; shorts receive. The cumulative cashflow is kept
+        on ``funding_paid`` for the trade record; it reaches capital and daily
+        PnL here only, never again at close (same as live PortfolioState).
         """
         if not self.cfg.use_funding:
             return capital
-        for pos in self.positions.values():
-            if pos.next_funding_ts == 0:
-                # First settlement 1h after entry.
-                pos.next_funding_ts = pos.entry_time_ms + 3_600_000
-                continue
-            if ts < pos.next_funding_ts:
-                continue
-            # Look up the latest funding rate for this symbol.
-            rate = event.predicted_funding or event.funding
+        pos_id = self.positions_by_symbol.get(symbol)
+        if pos_id is None:
+            return capital
+        pos = self.positions[pos_id]
+        if pos.next_funding_ts <= 0:
+            pos.next_funding_ts = _next_utc_hour_ms(pos.entry_time_ms)
+        while pos.next_funding_ts <= ts:
+            boundary = pos.next_funding_ts
+            pos.next_funding_ts += _HOUR_MS
+            rate = self._hourly_funding_rate(
+                self._lookup_at_or_before(
+                    data.get("funding_ts", []),
+                    boundary,
+                    keys=data.get("funding_keys"),
+                )
+            )
             if rate is None:
-                # No data — advance the clock and skip.
-                pos.next_funding_ts += 3_600_000
                 continue
             notional = pos.entry_price * pos.size
-            if pos.side == "long":
-                cashflow = -notional * float(rate)   # longs pay when rate>0
-            else:
-                cashflow = notional * float(rate)    # shorts receive when rate>0
+            cashflow = -notional * rate if pos.side == "long" else notional * rate
             pos.funding_paid += cashflow
             capital += cashflow
             self._daily_pnl += cashflow
-            pos.next_funding_ts += 3_600_000
+        self._capital = capital
         return capital
 
     # ------------------------------------------------------------------
@@ -1213,8 +1253,9 @@ class BacktestEngine:
                 tp = entry_price * (1.0 - tp_pct)
 
         meta = dict(signal.metadata or {})
+        # The close must report exactly the rate debited here.
+        meta["entry_fee_pct"] = fee_rate
         if order_spec is not None:
-            meta["entry_fee_pct"] = order_spec.entry_fee_pct
             meta["exit_fee_pct"] = order_spec.exit_fee_pct
             meta["entry_slippage_pct"] = order_spec.entry_slippage_pct
             meta["exit_slippage_pct"] = order_spec.exit_slippage_pct
@@ -1231,7 +1272,7 @@ class BacktestEngine:
             stop_loss_price=stop,
             take_profit_price=tp,
             metadata=meta,
-            next_funding_ts=ts + 3_600_000,
+            next_funding_ts=_next_utc_hour_ms(ts),
             excursion_id=self._next_excursion_id,
         )
         risk_usd = 0.0
@@ -1388,7 +1429,9 @@ class BacktestEngine:
             (pos.metadata or {}).get("exit_fee_pct"),
             self.cfg.commission_pct / 100.0,
         )
-        total_fees = (entry_notional * entry_fee_rate) + (exit_notional * exit_fee_rate)
+        entry_fee = entry_notional * entry_fee_rate
+        exit_fee = exit_notional * exit_fee_rate
+        total_fees = entry_fee + exit_fee
 
         if pos.side == "long":
             gross_pnl = (exit_price - pos.entry_price) * pos.size
@@ -1398,8 +1441,12 @@ class BacktestEngine:
         # v3.1.19: include accumulated funding cost in realised PnL.
         net_pnl = gross_pnl - total_fees + pos.funding_paid
         pnl_pct = safe_divide(net_pnl, entry_notional, 0.0)
-        capital += net_pnl
-        self._daily_pnl += net_pnl
+        # Cash: the entry fee left capital at open and funding at each
+        # settlement, so only the price move and the exit fee are booked now.
+        capital += gross_pnl - exit_fee
+        # Daily PnL: funding is already in; the entry fee counts at close, as
+        # in the live PortfolioState (debited from cash at open only).
+        self._daily_pnl += gross_pnl - total_fees
         self._note_trade_closed(pos, pnl_pct, reason)
         self._capital = capital
 
@@ -1615,16 +1662,16 @@ class BacktestEngine:
             return ("stop_loss", float(pos.stop_loss_price))
         return ("take_profit", float(pos.take_profit_price))
 
-    def _unrealised_pnl(self, current_price: float, symbol: str) -> float:
-        pos_id = self.positions_by_symbol.get(symbol)
-        if pos_id is None:
-            return 0.0
-        pos = self.positions.get(pos_id)
-        if pos is None:
-            return 0.0
-        if pos.side == "long":
-            return (current_price - pos.entry_price) * pos.size
-        return (pos.entry_price - current_price) * pos.size
+    def _unrealised_pnl(self) -> float:
+        """Mark every open position at its own latest known price."""
+        total = 0.0
+        for pos in self.positions.values():
+            price = self._mark_prices.get(pos.symbol, pos.entry_price)
+            if pos.side == "long":
+                total += (price - pos.entry_price) * pos.size
+            else:
+                total += (pos.entry_price - price) * pos.size
+        return total
 
     def _apply_slippage(
         self,
