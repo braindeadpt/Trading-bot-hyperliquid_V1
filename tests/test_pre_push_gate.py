@@ -71,6 +71,29 @@ def _stage_of(cmd) -> str:
     return "other"
 
 
+def _patch_stages(monkeypatch, gate, fake_run) -> None:
+    """Intercept the gate's single subprocess chokepoint with an old-style fake.
+
+    The gate no longer calls ``subprocess.run`` — every stage goes through
+    ``gate_run.run_with_timeout`` (hard timeout + tree kill). Patching the
+    old target would let the REAL battery loose inside the test suite
+    (regression 2025-12-23: patching subprocess.run after the refactor let
+    2702 real tests start inside this unit test). Fakes keep the old shape —
+    ``fake_run(cmd, **kwargs)`` returning ``_FakeResult`` — and the wrapper
+    normalizes to the ``(rc, timed_out, duration)`` tuple the gate expects.
+    """
+    def wrapper(cmd, timeout_s, cwd=None, env=None):
+        kwargs = {}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        if env is not None:
+            kwargs["env"] = env
+        result = fake_run(cmd, **kwargs)
+        return (result.returncode, False, 0.1)
+
+    monkeypatch.setattr(gate.gate_run, "run_with_timeout", wrapper)
+
+
 # ---------------------------------------------------------------------------
 # 1. The script compiles
 # ---------------------------------------------------------------------------
@@ -96,7 +119,7 @@ def test_main_drives_three_stages_in_order(monkeypatch, capsys) -> None:
         calls.append(list(cmd) if isinstance(cmd, list) else [str(cmd)])
         return _FakeResult(0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, gate, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_pre_push_gate.py"])
 
     assert gate.main() == 0
@@ -122,7 +145,7 @@ def test_audit_failure_blocks_gate_before_hash(monkeypatch, capsys) -> None:
         calls.append(stage)
         return _FakeResult(1 if stage == "audit" else 0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, gate, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_pre_push_gate.py"])
 
     assert gate.main() == 1
@@ -142,7 +165,7 @@ def test_ci_failure_short_circuits_before_audit_and_hash(monkeypatch, capsys) ->
         rc = 3 if _stage_of(cmd) == "ci" else 0
         return _FakeResult(rc)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, gate, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_pre_push_gate.py"])
 
     assert gate.main() == 3
@@ -160,7 +183,7 @@ def test_skip_flags_remove_stages(monkeypatch) -> None:
         calls.append(_stage_of(cmd))
         return _FakeResult(0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, gate, fake_run)
     monkeypatch.setattr(
         sys, "argv", ["run_pre_push_gate.py", "--skip-audit", "--skip-hash"],
     )
@@ -185,7 +208,7 @@ def test_preflight_runs_before_ci_battery(monkeypatch, capsys) -> None:
         calls.append(_stage_of(cmd))
         return _FakeResult(0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, gate, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_pre_push_gate.py", "--preflight"])
 
     assert gate.main() == 0
@@ -210,7 +233,7 @@ def test_preflight_failure_blocks_before_ci(monkeypatch, capsys) -> None:
         calls.append(stage)
         return _FakeResult(1 if stage == "preflight" else 0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, gate, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_pre_push_gate.py", "--preflight"])
 
     assert gate.main() == 1
@@ -232,7 +255,7 @@ def test_preflight_warn_continues(monkeypatch, capsys) -> None:
         calls.append(stage)
         return _FakeResult(2 if stage == "preflight" else 0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, gate, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_pre_push_gate.py", "--preflight"])
 
     assert gate.main() == 0
@@ -252,7 +275,7 @@ def test_no_preflight_flag_skips_stage(monkeypatch, capsys) -> None:
         calls.append(_stage_of(cmd))
         return _FakeResult(0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, gate, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_pre_push_gate.py"])
 
     assert gate.main() == 0
@@ -293,7 +316,7 @@ def _build_temp_root(tmp_path: Path, *, drift: bool) -> Path:
 def _run_gate_with_temp_root(tmp_path: Path, monkeypatch, capsys, gate):
     """Run the real gate, short-circuiting CI/audit and pointing the real
     hash subprocess at *tmp_path* (so settings + manifest resolve there)."""
-    real_run = subprocess.run
+    real_rwt = gate.gate_run.run_with_timeout
     calls: list = []
 
     def fake_run(cmd, **kwargs):
@@ -303,11 +326,16 @@ def _run_gate_with_temp_root(tmp_path: Path, monkeypatch, capsys, gate):
             return _FakeResult(0)
         if stage == "hash":
             # The REAL python -c snippet, with cwd redirected to the temp root.
-            return real_run(cmd, cwd=str(tmp_path),
-                            **{k: v for k, v in kwargs.items() if k != "cwd"})
-        return real_run(cmd, **kwargs)
+            rc, _timed_out, _d = real_rwt(
+                cmd, timeout_s=120, cwd=str(tmp_path), env=kwargs.get("env"),
+            )
+            return _FakeResult(rc)
+        rc, _timed_out, _d = real_rwt(
+            cmd, timeout_s=120, cwd=kwargs.get("cwd"), env=kwargs.get("env"),
+        )
+        return _FakeResult(rc)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, gate, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_pre_push_gate.py"])
     rc = gate.main()
     return rc, calls, capsys.readouterr().out

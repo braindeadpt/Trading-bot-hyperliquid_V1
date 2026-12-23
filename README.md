@@ -103,6 +103,11 @@ python -m pytest -m unit                      # unit only
 
 - Pre-push gate: CI must be green; the security audit
   (`python main.py --audit`) must stay clean.
+- Gate stages have hard wall-clock budgets (`scripts/ops/gate_run.py` —
+  pytest 20 min, audit 5 min) and expire with the whole process tree
+  killed, on Windows too; every test also has a 60s pytest-timeout.
+  Per-run telemetry (start/end/duration/result per stage) lands in
+  `~/.hyperliquid/gate-logs/` outside the git tree, rotated to 30 runs.
 - `config/settings.yaml` is hashed into a config manifest; CI fails if
   the hash drifts from the registered value. Re-register deliberate
   config changes with the ops scripts, don't edit the hash.
