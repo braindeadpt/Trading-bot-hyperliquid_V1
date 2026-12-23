@@ -86,7 +86,7 @@ def main() -> int:
 
     sep = os.pathsep
     env = {
-        **os.environ,
+        **gate_run.env_without_git_local_vars(),
         "PYTHONPATH": f"{ROOT}{sep}{ROOT / 'src'}",
         # UTF-8 mode must propagate to Python subprocesses spawned by the
         # tests: ``-X utf8`` applies only to the pytest process, while the

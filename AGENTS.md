@@ -292,7 +292,9 @@ python -m pytest tests/test_cvd_orderflow.py -v       # ad-hoc: single file
 The managed pre-push hook (`python scripts/ops/install_git_hooks.py`) is a
 **fast diff-aware gate**, not the full battery. Git's hook stdin defines the
 commits being pushed: existing refs diff against the remote SHA; new refs diff
-against the merge-base with `origin/feat/post-cutover`. The local gate always
+against the merge-base with `origin/feat/post-cutover`. Genuinely empty hook
+stdin means there is nothing to push: exit 0 with `nada para enviar`. The
+local gate always
 runs syntax checks for pushed `.py` files, the full security audit,
 `config_hash`, `audit_all.py`, `lookahead_audit.py --ci`, and pytest over the
 changed tests, same-name test matches (including `run_x.py` / `install_x.py`
@@ -302,9 +304,13 @@ matching `test_x.py`), and the fixed critical subset
 `test_config_dual_module_identity.py`). It prints which tests ran and why.
 
 The full gate runs instead for root `requirements*.txt`, any `conftest.py`,
-`pytest.ini`, anything under `config/`, an unresolvable diff base, or
-`BOT_PRE_PUSH_FULL=1`; `python scripts/ops/run_pre_push_gate.py` remains the
-manual full gate. The complete battery always remains in CI.
+`pytest.ini`, anything under `config/`, malformed hook stdin, an unresolvable
+diff base, `BOT_PRE_PUSH_FULL=1`, or manual terminal invocation;
+`python scripts/ops/run_pre_push_gate.py` remains the manual full gate. The
+complete battery always remains in CI. The hook, full gate, and CI runner strip
+the repository-local git variables listed by `git rev-parse --local-env-vars`
+before launching subprocesses, so tests that run git in temporary directories
+cannot mutate the pushing repository when the push comes from a linked worktree.
 
 ### Notes
 - `tests/test_ws.py`, `tests/test_ws_coin.py`, `tests/test_ws_ctx.py`, and

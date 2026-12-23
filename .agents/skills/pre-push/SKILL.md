@@ -18,7 +18,7 @@ Canonical behavior lives in `scripts/ops/run_git_hooks.py` (hook entry point) an
 
 ## Fast local gate (default pre-push)
 
-Git supplies every pushed ref on stdin. The hook diffs all commits being pushed: existing refs against the remote SHA from stdin; new refs against the merge-base with `origin/feat/post-cutover`. It then runs, stopping at the first failure:
+Git supplies every pushed ref on stdin. The hook diffs all commits being pushed: existing refs against the remote SHA from stdin; new refs against the merge-base with `origin/feat/post-cutover`. Genuinely empty hook stdin exits 0 with `nada para enviar`. Otherwise it runs, stopping at the first failure:
 
 1. syntax check of pushed `.py` files;
 2. full security audit of `src/` with the accepted-HIGH baseline enforced;
@@ -34,7 +34,7 @@ The output must state which tests ran and why. The full battery remains in CI.
 
 ## Full-gate fallback
 
-Use the full gate when the hook says it fell back, or force it with `BOT_PRE_PUSH_FULL=1 git push`. Fallback is mandatory for changes to root `requirements*.txt`, any `conftest.py`, `pytest.ini`, or `config/`, and when the diff base cannot be resolved. Manual full run:
+Use the full gate when the hook says it fell back, or force it with `BOT_PRE_PUSH_FULL=1 git push`. Fallback is mandatory for changes to root `requirements*.txt`, any `conftest.py`, `pytest.ini`, or `config/`, when hook stdin cannot be interpreted, when the diff base cannot be resolved, and when the script is invoked manually in a terminal. The hook, full gate, and CI runner remove the repository-local variables listed by `git rev-parse --local-env-vars` from subprocess environments; this prevents nested test git commands from operating on the pushing repository in linked worktrees. Manual full run:
 
 ```bash
 python scripts/ops/run_pre_push_gate.py              # CI battery + audit + config-hash

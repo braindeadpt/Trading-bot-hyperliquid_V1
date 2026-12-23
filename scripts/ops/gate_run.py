@@ -49,6 +49,65 @@ CI_BATTERY_TIMEOUT_LIVE_SUITES_S = PYTEST_TIMEOUT_LIVE_SUITES_S + 5 * 60
 LOG_DIR = Path.home() / ".hyperliquid" / "gate-logs"
 _LOG_KEEP = 30
 
+# Fallback for `git rev-parse --local-env-vars` (git 2.56 output). The hook
+# environment is repository-local state: a child running git in another cwd
+# must never inherit it, or that child operates on the pushing repository.
+_GIT_LOCAL_ENV_VARS_FALLBACK = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+)
+
+
+def _probe_git_local_env_vars() -> tuple[str, ...]:
+    # The probe itself must not inherit any GIT_* value: a hook-exported
+    # GIT_DIR/GIT_CONFIG_PARAMETERS pair can otherwise influence even this
+    # repository-independent query in future git versions.
+    probe_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--local-env-vars"],
+            capture_output=True, text=True, check=False, env=probe_env,
+        )
+    except OSError:
+        r = None
+    if r is not None and r.returncode == 0:
+        names = tuple(line.strip() for line in r.stdout.splitlines() if line.strip())
+        return names or _GIT_LOCAL_ENV_VARS_FALLBACK
+    return _GIT_LOCAL_ENV_VARS_FALLBACK
+
+
+# Resolve once at module import. Resolving lazily inside run_with_timeout
+# would add an extra subprocess to the timed operation itself (and tests that
+# patch subprocess/Popen would see the probe rather than the gate child).
+_GIT_LOCAL_ENV_VARS = _probe_git_local_env_vars()
+
+
+def git_local_env_vars() -> tuple[str, ...]:
+    """Return git's repository-local environment variable names."""
+    return _GIT_LOCAL_ENV_VARS
+
+
+def env_without_git_local_vars(env: dict | None = None) -> dict:
+    """Copy *env* (default: os.environ) without repository-local git state."""
+    source = os.environ if env is None else env
+    cleaned = dict(source)
+    for name in git_local_env_vars():
+        cleaned.pop(name, None)
+    return cleaned
+
 
 def kill_process_tree(pid: int) -> None:
     """Kill the process tree rooted at ``pid`` — best-effort, never raises."""
@@ -82,7 +141,7 @@ def run_with_timeout(
     (negative on POSIX signals, or whatever Windows reports); callers should
     branch on ``timed_out``, not the code.
     """
-    kwargs: dict = {"cwd": cwd, "env": env}
+    kwargs: dict = {"cwd": cwd, "env": env_without_git_local_vars(env)}
     if sys.platform == "win32":
         # CREATE_NEW_PROCESS_GROUP is not needed for taskkill /T (it walks the
         # tree parentally), but keeping the child out of our console control

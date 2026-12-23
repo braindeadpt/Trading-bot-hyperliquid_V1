@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -55,6 +56,43 @@ class _FakeResult:
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = ""
+
+
+def _git_local_env_vars() -> tuple[str, ...]:
+    probe_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    r = subprocess.run(
+        ["git", "rev-parse", "--local-env-vars"],
+        capture_output=True, text=True, check=False, env=probe_env,
+    )
+    if r.returncode == 0:
+        return tuple(line.strip() for line in r.stdout.splitlines() if line.strip())
+    return (
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    )
+
+
+_GIT_LOCAL_ENV_VARS = _git_local_env_vars()
+
+
+@pytest.fixture(autouse=True)
+def _strip_git_local_env_vars(monkeypatch):
+    """Test repos must never inherit the hook's repository-local git environment."""
+    for name in _GIT_LOCAL_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +180,14 @@ def _write_critical_test_files(repo: Path) -> None:
         p.write_text("# placeholder used only for path selection\n", encoding="utf-8")
 
 
+def _repo_state(repo: Path) -> tuple[str, str, str]:
+    return (
+        _git(repo, "rev-parse", "HEAD"),
+        _git(repo, "ls-files", "--stage"),
+        _git(repo, "status", "--porcelain=v1", "--untracked-files=all"),
+    )
+
+
 def _run_hook(repo: Path, *args: str):
     return subprocess.run(
         [sys.executable, str(RUNNER), *args],
@@ -198,20 +244,86 @@ def test_config_hash_check_clean_drift_missing(tmp_path) -> None:
 def test_pre_push_full_env_delegates_to_full_gate(monkeypatch, capsys) -> None:
     mod = _load_hook()
     calls: list = []
+    kwargs_seen: list = []
 
     def fake_run(cmd, **kwargs):
         calls.append(" ".join(cmd) if isinstance(cmd, list) else str(cmd))
+        kwargs_seen.append(kwargs)
         return _FakeResult(7)
 
     monkeypatch.setenv("BOT_PRE_PUSH_FULL", "1")
+    monkeypatch.setenv("GIT_DIR", "/poison/.git")
+    monkeypatch.setenv("GIT_INDEX_FILE", "/poison/index")
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    assert mod._pre_push(ROOT, stdin_text="") == 7
+    assert mod._pre_push(ROOT, stdin_text=_push_stdin_line("1" * 40, ZERO_SHA)) == 7
     assert len(calls) == 1
     assert "run_pre_push_gate.py" in calls[0]
+    assert "env" in kwargs_seen[0]
+    assert "GIT_DIR" not in kwargs_seen[0]["env"]
+    assert "GIT_INDEX_FILE" not in kwargs_seen[0]["env"]
     out = capsys.readouterr().out
     assert "BOT_PRE_PUSH_FULL=1" in out
     assert "full battery stays in CI" in out
+
+
+def test_gate_env_strips_all_git_local_env_vars(monkeypatch, tmp_path) -> None:
+    mod = _load_hook()
+    for name in _GIT_LOCAL_ENV_VARS:
+        monkeypatch.setenv(name, "poison")
+
+    env = mod._gate_env(tmp_path)
+
+    for name in _GIT_LOCAL_ENV_VARS:
+        assert name not in env
+
+
+def test_pre_push_empty_stdin_exits_zero_with_nothing_to_push(monkeypatch, capsys) -> None:
+    mod = _load_hook()
+    monkeypatch.setattr(
+        mod, "_run_full_pre_push_gate", lambda root: pytest.fail("empty stdin must not run the full gate")
+    )
+    monkeypatch.setattr(
+        mod, "_fast_pre_push", lambda root, resolution: pytest.fail("empty stdin must not run the fast gate")
+    )
+
+    assert mod._pre_push(ROOT, stdin_text="") == 0
+    assert "nada para enviar" in capsys.readouterr().out
+
+
+def test_pre_push_empty_stdin_exits_zero_even_when_full_env_is_set(monkeypatch, capsys) -> None:
+    mod = _load_hook()
+    monkeypatch.setenv("BOT_PRE_PUSH_FULL", "1")
+    monkeypatch.setattr(
+        mod, "_run_full_pre_push_gate", lambda root: pytest.fail("empty hook stdin means nothing to push")
+    )
+
+    assert mod._pre_push(ROOT, stdin_text="") == 0
+    assert "nada para enviar" in capsys.readouterr().out
+
+
+def test_pre_push_malformed_stdin_line_falls_back_to_full_gate(monkeypatch, capsys) -> None:
+    mod = _load_hook()
+    monkeypatch.setattr(mod, "_run_full_pre_push_gate", lambda root: 11)
+
+    assert mod._pre_push(ROOT, stdin_text="refs/heads/x only-two-fields\n") == 11
+    assert "não foi possível interpretar" in capsys.readouterr().out
+
+
+def test_pre_push_manual_terminal_without_stdin_falls_back_to_full_gate(monkeypatch) -> None:
+    mod = _load_hook()
+
+    class _TerminalStdin:
+        def isatty(self) -> bool:
+            return True
+
+        def read(self) -> str:
+            raise AssertionError("terminal stdin must not be read")
+
+    monkeypatch.setattr(sys, "stdin", _TerminalStdin())
+    monkeypatch.setattr(mod, "_run_full_pre_push_gate", lambda root: 13)
+
+    assert mod._pre_push(ROOT) == 13
 
 
 # ---------------------------------------------------------------------------
@@ -422,6 +534,89 @@ def test_pre_push_fast_path_runs_static_checks_and_selected_tests(monkeypatch, t
     assert "src/foo.py" in out
     assert "critical" in out
     assert "full battery stays in CI" in out
+
+
+def test_pre_push_worktree_hook_git_env_does_not_leak_into_gate_subprocesses(tmp_path) -> None:
+    """Real worktree + real push to a local bare repo.
+
+    The hook child performs the same kind of git init/add/commit subprocesses
+    that tests run in tmp_path. Without stripping the hook-exported local git
+    environment, those commands operate on the pushing worktree instead of
+    the child cwd, moving HEAD and poisoning its index.
+    """
+    origin = tmp_path / "origin.git"
+    main = tmp_path / "main"
+    wt = tmp_path / "wt"
+    victim = tmp_path / "victim"
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "init", "-q", str(main)], check=True)
+    _commit_file(main, "f.txt", "x\n", "base")
+    _git(main, "branch", "-M", "main")
+    _git(main, "remote", "add", "origin", str(origin))
+    _git(main, "push", "-q", "-u", "origin", "main")
+
+    _git(main, "worktree", "add", "-q", "-b", "feature", str(wt))
+    _commit_file(wt, "f.txt", "x\ny\n", "feature change")
+    before_main = _repo_state(main)
+    before_wt = _repo_state(wt)
+
+    helper = tmp_path / "hook_child.py"
+    helper.write_text(
+        textwrap.dedent(
+            """
+            import importlib.util
+            import sys
+            from pathlib import Path
+
+            ops_dir = Path(sys.argv[1])
+            victim = Path(sys.argv[2])
+            spec = importlib.util.spec_from_file_location("gate_run", ops_dir / "gate_run.py")
+            gate_run = importlib.util.module_from_spec(spec)
+            assert spec.loader is not None
+            spec.loader.exec_module(gate_run)
+
+            victim.mkdir(parents=True, exist_ok=True)
+
+            def run(*args):
+                rc, timed_out, _duration = gate_run.run_with_timeout(
+                    list(args), timeout_s=20, cwd=str(victim),
+                )
+                if timed_out or rc != 0:
+                    raise SystemExit(90 + max(rc, 0))
+
+            run("git", "init", "-q")
+            (victim / "poison.txt").write_text("poison\\n", encoding="utf-8")
+            run("git", "add", "poison.txt")
+            run(
+                "git", "-c", "user.name=Hook Test", "-c", "user.email=hook-test@example.com",
+                "commit", "-q", "-m", "poison",
+            )
+            """
+        ).lstrip(),
+        encoding="utf-8",
+    )
+    python = sys.executable.replace("\\", "/")
+    hook = hooks / "pre-push"
+    hook.write_text(
+        "#!/usr/bin/env sh\n"
+        "cat >/dev/null\n"
+        f'exec "{python}" "{helper.as_posix()}" '
+        f'"{(ROOT / "scripts" / "ops").as_posix()}" "{victim.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    _git(main, "config", "core.hooksPath", str(hooks))
+
+    push = subprocess.run(
+        ["git", "push", "origin", "feature"], cwd=str(wt), capture_output=True, text=True,
+    )
+
+    assert push.returncode == 0, push.stdout + push.stderr
+    assert (victim / ".git").exists(), "child git init did not create an independent repo"
+    assert _repo_state(wt) == before_wt
+    assert _repo_state(main) == before_main
 
 
 # ---------------------------------------------------------------------------

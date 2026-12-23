@@ -24,7 +24,10 @@ Two modes (install via scripts/ops/install_git_hooks.py):
                      pytest.ini, config/), an unresolvable diff base, or
                      BOT_PRE_PUSH_FULL=1 delegate to the full
                      ``scripts/ops/run_pre_push_gate.py`` battery instead.
-                     Exit code passes through. The full battery stays in CI.
+                     Genuinely empty hook stdin exits 0 with ``nada para
+                     enviar``; malformed stdin and manual terminal invocation
+                     use the full gate. Exit code passes through. The full
+                     battery stays in CI.
 
 Exit codes: 0 pass · 1 a check failed · 2 infrastructure error (git
 unavailable / missing frozen manifest).
@@ -78,6 +81,14 @@ class TestSelection(NamedTuple):
     unmatched: tuple[str, ...]
 
 
+class HookStdin(NamedTuple):
+    """stdin read result that preserves terminal/read-error distinctions."""
+
+    text: str
+    interactive: bool
+    readable: bool
+
+
 def _is_zero_sha(value: str) -> bool:
     return bool(value) and set(value) == {"0"}
 
@@ -85,19 +96,23 @@ def _is_zero_sha(value: str) -> bool:
 def _git_stdout(root: Path, *args: str) -> str | None:
     r = subprocess.run(
         ["git", *args], cwd=str(root), capture_output=True, text=True, check=False,
+        env=gate_run.env_without_git_local_vars(),
     )
     if r.returncode != 0:
         return None
     return r.stdout.strip()
 
 
-def _parse_pre_push_stdin(stdin_text: str) -> list[tuple[str, str, str, str]]:
+def _parse_pre_push_stdin(stdin_text: str) -> tuple[list[tuple[str, str, str, str]], int]:
     updates: list[tuple[str, str, str, str]] = []
+    malformed = 0
     for line in stdin_text.splitlines():
         parts = line.split()
-        if len(parts) >= 4:
+        if len(parts) == 4:
             updates.append((parts[0], parts[1], parts[2], parts[3]))
-    return updates
+        else:
+            malformed += 1
+    return updates, malformed
 
 
 def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
@@ -107,7 +122,16 @@ def _resolve_push_diff(root: Path, stdin_text: str) -> PushDiff:
     diff against the merge-base with origin/feat/post-cutover. Deletions have
     no new objects to inspect. Any unresolvable base is conservative: full gate.
     """
-    updates = _parse_pre_push_stdin(stdin_text)
+    updates, malformed = _parse_pre_push_stdin(stdin_text)
+    if malformed:
+        return PushDiff(
+            files=(),
+            requires_full=True,
+            reasons=(
+                f"não foi possível interpretar {malformed} linha(s) do stdin do pre-push; "
+                "running the full gate",
+            ),
+        )
     if not updates:
         return PushDiff(
             files=(),
@@ -232,6 +256,7 @@ def _staged_files(root: Path) -> list:
     r = subprocess.run(
         ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"],
         cwd=str(root), capture_output=True, text=True, check=False,
+        env=gate_run.env_without_git_local_vars(),
     )
     if r.returncode != 0:
         print(f"[FAIL] cannot read staged files from git: {r.stderr.strip()}")
@@ -341,23 +366,23 @@ def _run_full_pre_push_gate(root: Path) -> int:
     print(">>> pre-push: full gate (CI battery + security audit + config_hash)")
     return subprocess.run(
         [sys.executable, str(root / "scripts" / "ops" / "run_pre_push_gate.py")],
-        cwd=str(root), check=False,
+        cwd=str(root), check=False, env=gate_run.env_without_git_local_vars(),
     ).returncode
 
 
-def _read_hook_stdin() -> str:
+def _read_hook_stdin() -> HookStdin:
     try:
         if sys.stdin.isatty():
-            return ""
-        return sys.stdin.read()
+            return HookStdin("", interactive=True, readable=True)
+        return HookStdin(sys.stdin.read(), interactive=False, readable=True)
     except (OSError, ValueError):
-        return ""
+        return HookStdin("", interactive=False, readable=False)
 
 
 def _gate_env(root: Path) -> dict:
     sep = os.pathsep
     return {
-        **os.environ,
+        **gate_run.env_without_git_local_vars(),
         "PYTHONPATH": f"{root}{sep}{root / 'src'}",
         # UTF-8 mode must propagate to Python subprocesses spawned by the
         # tests, mirroring run_ci_tests.py; without both halves Windows cp1252
@@ -478,13 +503,31 @@ def _print_full_gate_ci_note() -> None:
 
 
 def _pre_push(root: Path, stdin_text: str | None = None) -> int:
+    interactive = False
+    readable = True
+    if stdin_text is None:
+        hook_input = _read_hook_stdin()
+        stdin_text = hook_input.text
+        interactive = hook_input.interactive
+        readable = hook_input.readable
+
+    if interactive:
+        print("[pre-push] Manual terminal invocation has no pushed-ref stdin — running the full gate.")
+        _print_full_gate_ci_note()
+        return _run_full_pre_push_gate(root)
+    if not readable:
+        print("[pre-push] não foi possível interpretar o stdin do hook — running the full gate.")
+        _print_full_gate_ci_note()
+        return _run_full_pre_push_gate(root)
+    if stdin_text == "":
+        print("[pre-push] nada para enviar.")
+        return 0
+
     if os.environ.get("BOT_PRE_PUSH_FULL") == "1":
         print("[pre-push] BOT_PRE_PUSH_FULL=1 — running the full gate.")
         _print_full_gate_ci_note()
         return _run_full_pre_push_gate(root)
 
-    if stdin_text is None:
-        stdin_text = _read_hook_stdin()
     resolution = _resolve_push_diff(root, stdin_text)
 
     print(">>> pre-push: resolving refs and commits being pushed")
@@ -533,6 +576,7 @@ def _git_root() -> Path:
     r = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
         capture_output=True, text=True, check=False,
+        env=gate_run.env_without_git_local_vars(),
     )
     if r.returncode != 0:
         print(f"[FAIL] not inside a git repository: {r.stderr.strip()}")
