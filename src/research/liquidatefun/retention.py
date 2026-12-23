@@ -233,10 +233,22 @@ def sweep_m6(con: sqlite3.Connection, now_ms: int) -> Dict[str, int]:
     cur = con.execute(
         "DELETE FROM lf_m6_hl_requests WHERE ts_ms < ?", (metric_cutoff,))
     n_hl_requests = int(cur.rowcount if cur.rowcount is not None else 0)
+    # spec Emenda 2.E: the LF context extracts are ephemeral inputs, not
+    # evidence — same 7-day retention; the compressed decision packages keep
+    # what the model actually saw. Pre-upgrade databases lack the table.
+    n_lf_context = 0
+    exists = con.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+        " AND name='lf_m6_lf_context'").fetchone()[0]
+    if exists:
+        cur = con.execute(
+            "DELETE FROM lf_m6_lf_context WHERE ts_ms < ?", (metric_cutoff,))
+        n_lf_context = int(cur.rowcount if cur.rowcount is not None else 0)
     con.commit()
     return {"lf_m6_metrics_minute": n_metrics,
             "lf_m6_decision_packages": n_packages,
-            "lf_m6_hl_requests": n_hl_requests}
+            "lf_m6_hl_requests": n_hl_requests,
+            "lf_m6_lf_context": n_lf_context}
 
 
 def enforce_m6_cap(con: sqlite3.Connection, db_path: Path) -> Tuple[int, bool]:

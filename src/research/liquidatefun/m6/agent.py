@@ -16,8 +16,8 @@ from ..agent_input import canonical_json, sha256_text
 from ..marin_client import DEFAULT_MODEL
 from ..models import COINS
 
-INPUT_VERSION = "lf_m6_input_v2"
-DEFAULT_PROMPT_PATH = Path("prompts/lf_agent_m6_v1.md")
+INPUT_VERSION = "lf_m6_input_v3"
+DEFAULT_PROMPT_PATH = Path("prompts/lf_agent_m6_v2.md")
 
 FIXED_PARAMS: Dict[str, Any] = {
     "temperature": 0.0,
@@ -88,6 +88,12 @@ RULES_VERSION: Dict[str, Any] = {
                 "note_overflow": "truncate_and_register",
                 "last_decisions_carry_execution": True},
     "cost": {"daily_cap_usd": 0.50},
+    # spec Emenda 2 (owner decision 2026-12-23): LF context in the package
+    "lf_context": {"news_period_minutes": 15, "hourly_period_minutes": 60,
+                   "event_fetch": "flow+hl_stops parallel, 5s total, missing with cause",
+                   "stale_minutes": {"news": 30, "catalysts": 120, "context": 120},
+                   "token_cap": 4000, "trim_order": "oldest_news_first",
+                   "title_max_chars": 160, "titles_are_data": True},
 }
 
 

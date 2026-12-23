@@ -22,6 +22,13 @@ from ..hl_mids import post_info
 from ..models import COINS
 from ..paper import canonical_candle_rows, fee_usd, gross_pnl
 from .agent import INPUT_VERSION
+from .lf_context import (
+    CATALYSTS_STALE_MS,
+    CONTEXT_STALE_MS,
+    NEWS_STALE_MS,
+    cap_lf_context,
+    source_view,
+)
 from .store import M6Store
 
 logger = logging.getLogger(__name__)
@@ -395,10 +402,111 @@ def price_action_block(bot_db: Path, coin: str, ts_ms: int) -> Dict[str, Any]:
     return out
 
 
+def _parse_iso_ms(text: Any) -> Optional[int]:
+    """Parse the API's UTC ISO strings ("2026-12-23T15:14:12Z") to epoch ms."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    value = text.strip()
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    try:
+        from datetime import datetime, timezone
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp() * 1000)
+
+
+def lf_context_block(store: M6Store, now_ms: int, coins: Tuple[str, ...],
+                     event_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The five LF context sources for the v3 package (spec Emenda 2).
+
+    news / catalysts / context come from the scheduled-collection extracts
+    in the store — always the newest snapshot at or before the decision
+    instant, with age and staleness marked, never hidden. News rows the site
+    had not yet seen at the decision instant are filtered out. Catalyst rows
+    carry ``minutes_until`` against the decision instant. flow / hl_stops
+    exist only on event decisions and come from the fresh parallel fetch,
+    already extracted. Missing sources are null — never invented.
+    """
+    now = int(now_ms)
+    block: Dict[str, Any] = {"news": None, "catalysts": None,
+                             "context": {}, "flow": None, "hl_stops": None}
+
+    news_row = store.latest_lf_context("news", "", now)
+    news_view = source_view(news_row, now, NEWS_STALE_MS)
+    if news_view is not None:
+        rows = (news_view.get("data") or {}).get("rows") or []
+        kept: List[Dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            seen_ms = _parse_iso_ms(row.get("first_seen"))
+            if seen_ms is not None and seen_ms > now:
+                continue  # the site had not seen this yet at the decision
+            kept.append(row)
+        block["news"] = {
+            "collected_ts_ms": news_view["collected_ts_ms"],
+            "age_ms": news_view["age_ms"],
+            "stale": news_view["stale"],
+            "rows": kept,
+        }
+
+    cat_row = store.latest_lf_context("catalysts", "", now)
+    cat_view = source_view(cat_row, now, CATALYSTS_STALE_MS)
+    if cat_view is not None:
+        rows = []
+        for row in (cat_view.get("data") or {}).get("rows") or []:
+            if not isinstance(row, dict):
+                continue
+            out_row = dict(row)
+            t_ms = _parse_iso_ms(row.get("t"))
+            out_row["minutes_until"] = (round((t_ms - now) / 60000.0, 2)
+                                        if t_ms is not None else None)
+            rows.append(out_row)
+        block["catalysts"] = {
+            "collected_ts_ms": cat_view["collected_ts_ms"],
+            "age_ms": cat_view["age_ms"],
+            "stale": cat_view["stale"],
+            "rows": rows,
+        }
+
+    for coin in coins:
+        row = store.latest_lf_context("context", coin, now)
+        view = source_view(row, now, CONTEXT_STALE_MS)
+        if view is None:
+            block["context"][coin] = None
+        else:
+            # flattened uniform shape: age markers plus the extract content
+            merged = {"collected_ts_ms": view["collected_ts_ms"],
+                      "age_ms": view["age_ms"], "stale": view["stale"]}
+            data = view.get("data") or {}
+            if isinstance(data, dict):
+                merged.update(data)
+            block["context"][coin] = merged
+
+    if event_context:
+        for source in ("flow", "hl_stops"):
+            item = event_context.get(source)
+            if not isinstance(item, dict):
+                continue
+            if "data" in item and isinstance(item["data"], dict):
+                out = dict(item["data"])
+                if item.get("as_of"):
+                    out["as_of"] = item["as_of"]
+                block[source] = out
+            elif item.get("missing"):
+                block[source] = {"missing": str(item["missing"])}
+    return cap_lf_context(block)
+
+
 def assemble_m6_input(store: M6Store, ledger, recorder_db: Path,
                       ts_ms: int, *, kind: str,
                       event: Optional[Dict[str, Any]],
                       bot_db: Path,
+                      event_context: Optional[Dict[str, Any]] = None,
                       coins: Tuple[str, ...] = COINS) -> M6InputResult:
     """Assemble the canonical M6 package at decision instant ``ts_ms``."""
     now = int(ts_ms)
@@ -496,6 +604,8 @@ def assemble_m6_input(store: M6Store, ledger, recorder_db: Path,
             "metrics": event_metrics,
             "percentiles": event_percentiles,
         }
+    lf_block = lf_context_block(store, now, coins,
+                                event_context if kind == "event" else None)
     payload: Dict[str, Any] = {
         "input_version": INPUT_VERSION,
         "ts_ms": now,
@@ -504,7 +614,14 @@ def assemble_m6_input(store: M6Store, ledger, recorder_db: Path,
         "data_ts_ms": data_ts,
         "coins": coin_out,
         "m4_input_version": m4_payload.get("input_version"),
+        "news": lf_block.get("news"),
+        "catalysts": lf_block.get("catalysts"),
+        "context": lf_block.get("context"),
+        "flow": lf_block.get("flow"),
+        "hl_stops": lf_block.get("hl_stops"),
     }
+    if lf_block.get("trimmed"):
+        payload["lf_context_trimmed"] = lf_block["trimmed"]
     if m4_causes:
         payload["m4_data_causes"] = sorted(m4_causes)
     text = canonical_json(payload)

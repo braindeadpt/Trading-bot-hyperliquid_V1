@@ -500,3 +500,30 @@ class TestM6HlRequestsRetention:
             "SELECT COUNT(*) FROM lf_m6_hl_requests").fetchone()[0]
         assert n == 2
         store.close()
+
+
+class TestSweepM6LfContextRetention:
+    """Spec Emenda 2.E — m6.db keeps only the compact LF extracts, 7-day
+    retention, inside the 100 MB cap."""
+
+    def _store(self, world):
+        from src.research.liquidatefun.m6.store import M6Store
+        m6_dir = world["lf_dir"] / "m6"
+        m6_dir.mkdir(exist_ok=True)
+        m6_path = m6_dir / "m6.db"
+        return M6Store(m6_path), m6_path
+
+    def test_lf_context_older_than_7d_deleted_newer_kept(self, world):
+        store, m6_path = self._store(world)
+        extract = {"rows": [{"title": "invented"}]}
+        store.insert_lf_context(T0 - 8 * DAY_MS, "news", "", "x", extract)
+        store.insert_lf_context(T0 - 6 * DAY_MS, "news", "", "x", extract)
+        store.insert_lf_context(T0 - 1000, "context", "BTC", "x", {"figures": []})
+        rep = run_retention(world["rec_path"], world["m5_path"], world["lf_dir"], T0,
+                            m6_db=m6_path)
+        assert rep["deleted"]["lf_m6_lf_context"] == 1
+        n = store.connect().execute(
+            "SELECT COUNT(*) FROM lf_m6_lf_context").fetchone()[0]
+        assert n == 2
+        store.close()
+

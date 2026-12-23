@@ -472,7 +472,7 @@ class LiquidateFunClient:
     """Synchronous Liquidate.Fun GET client.
 
     ``consumer`` is mandatory and must exist in the prereg's cap table
-    (``collect`` | ``m5``) — an unknown consumer is an error before any
+    (``collect`` | ``m5`` | ``m6``) — an unknown consumer is an error before any
     HTTP traffic. Parameters are injectable for tests: ``transport``
     scripts fake responses, ``sleep`` records backoff instead of waiting,
     ``budget_path`` points at a tmp file.

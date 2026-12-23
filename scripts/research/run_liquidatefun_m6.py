@@ -10,8 +10,11 @@ TWO LOOPS in one process, strictly separated:
   instant; an event arriving during a call is evaluated after it.
 
 M6 writes only data/liquidatefun/m6/m6.db plus shared paper-ledger rows with
-model='M6'. It makes zero Liquidate.Fun API calls and zero real orders. The
-process refuses to boot outside paper mode. Without a valid
+model='M6' and zero real orders. A third loop collects the Liquidate.Fun
+context sources (Emenda 2, consumer ``m6``, 500 calls/day inside the shared
+1500/day cap): news every 15 minutes, catalysts and per-coin context hourly,
+plus flow/hl_stops fetched in parallel only when an event decision fires.
+The process refuses to boot outside paper mode. Without a valid
 ``data/liquidatefun/m6_start.json`` it remains dry: decisions/cost are
 recorded, positions never open.
 
@@ -47,7 +50,7 @@ def main() -> int:
     parser.add_argument("--bot-db", default="data/live/bot.db")
     parser.add_argument("--start-path", default="data/liquidatefun/experiment_start.json")
     parser.add_argument("--m6-start-path", default="data/liquidatefun/m6_start.json")
-    parser.add_argument("--prompt", default="prompts/lf_agent_m6_v1.md")
+    parser.add_argument("--prompt", default="prompts/lf_agent_m6_v2.md")
     parser.add_argument("--once", action="store_true",
                         help="run one minute vigil and exit; zero Marin calls")
     parser.add_argument("--decide-once", action="store_true",
@@ -77,15 +80,29 @@ def main() -> int:
     from src.research.liquidatefun.m6.engine import M6Engine, next_watch_ms  # noqa: PLC0415
     from src.research.liquidatefun.m6.store import M6Store  # noqa: PLC0415
 
-    def build_engine(shared_queue=None):
+    def build_engine(shared_queue=None, lf_collector=None):
         ledger = PaperLedger(db_path=Path(args.db))
         store = M6Store(db_path=Path(args.m6_db))
         engine = M6Engine(
             ledger=ledger, store=store,
             recorder_db=Path(args.recorder_db), bot_db=Path(args.bot_db),
             start_path=Path(args.start_path), m6_start_path=Path(args.m6_start_path),
-            prompt_path=Path(args.prompt), event_queue=shared_queue)
+            prompt_path=Path(args.prompt), event_queue=shared_queue,
+            lf_collector=lf_collector)
         return engine, store, ledger
+
+    def build_lf_collector(store):
+        """LfContextCollector for one thread's store. The event client allows
+        a single attempt inside the 5-second event budget (Emenda 2.B); the
+        scheduled client keeps the default retry policy — slots are sparse
+        and the cap accounting is identical either way."""
+        from src.research.liquidatefun.client import LiquidateFunClient  # noqa: PLC0415
+        from src.research.liquidatefun.m6.lf_context import LfContextCollector  # noqa: PLC0415
+        scheduled_client = LiquidateFunClient(consumer="m6")
+        event_client = LiquidateFunClient(consumer="m6", timeout_s=4.5,
+                                          max_retries=0)
+        return LfContextCollector(client=scheduled_client, event_client=event_client,
+                                  store=store)
 
     if args.once or args.decide_once or args.benchmark:
         engine, store, ledger = build_engine()
@@ -140,8 +157,36 @@ def main() -> int:
             store.close()
             ledger.close()
 
+    def lf_scheduled_thread() -> None:
+        """Emenda 2.B: news every 15 minutes, catalysts + per-coin context
+        hourly. Runs outside the vigil and decision loops; the collector's
+        slot markers make polling cheap and idempotent."""
+        store = M6Store(db_path=Path(args.m6_db))
+        try:
+            collector = build_lf_collector(store)
+            while not stop.is_set():
+                try:
+                    summary = collector.collect_scheduled(int(time.time() * 1000))
+                    if summary["collected"] or summary["errors"]:
+                        logger.info("M6 lf scheduled collection: %s", summary)
+                except Exception as exc:  # noqa: BLE001 — a crashed poll never kills collection
+                    logger.error("M6 lf scheduled cycle crashed: %s: %s",
+                                 type(exc).__name__, exc)
+                stop.wait(20.0)
+        except Exception as exc:  # noqa: BLE001
+            # context is auxiliary evidence — its death never stops trading;
+            # staleness marks the gap in the package
+            logger.error("M6 lf scheduled thread died: %s: %s", type(exc).__name__, exc)
+        finally:
+            store.close()
+
     def decision_thread() -> None:
         engine, store, ledger = build_engine(events)
+        try:
+            engine.lf_collector = build_lf_collector(store)
+        except Exception as exc:  # noqa: BLE001 — a missing LF key must never block decisions
+            logger.error("M6 lf collector unavailable (%s: %s) — events decide without flow/stops",
+                         type(exc).__name__, exc)
         try:
             now = int(time.time() * 1000)
             next_regular = next_eval_ms(now)
@@ -171,8 +216,10 @@ def main() -> int:
 
     t_vigil = threading.Thread(target=vigil_thread, name="m6-vigil", daemon=True)
     t_decision = threading.Thread(target=decision_thread, name="m6-decisions", daemon=True)
+    t_lf = threading.Thread(target=lf_scheduled_thread, name="m6-lf-context", daemon=True)
     t_vigil.start()
     t_decision.start()
+    t_lf.start()
     logger.info("liquidatefun M6 starting — ledger=%s m6db=%s", args.db, args.m6_db)
     try:
         while t_vigil.is_alive() and t_decision.is_alive():
@@ -185,6 +232,7 @@ def main() -> int:
         stop.set()
         t_vigil.join(timeout=15.0)
         t_decision.join(timeout=15.0)
+        t_lf.join(timeout=15.0)
     return 0
 
 
