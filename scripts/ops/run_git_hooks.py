@@ -338,6 +338,7 @@ def _pre_commit(root: Path, *, fail_on_high: bool) -> int:
 
 def _run_full_pre_push_gate(root: Path) -> int:
     print(">>> pre-push: full gate (CI battery + security audit + config_hash)")
+    print("[pre-push] The full battery stays in CI; this push requires it locally.")
     return subprocess.run(
         [sys.executable, str(root / "scripts" / "ops" / "run_pre_push_gate.py")],
         cwd=str(root), check=False,
@@ -399,11 +400,11 @@ def _print_test_selection(selection: TestSelection) -> None:
         print("  No name-matched test found for:")
         for path in selection.unmatched:
             print(f"  - {path}")
-    print("[pre-push] The full battery stays in CI; BOT_PRE_PUSH_FULL=1 runs it locally.")
 
 
 def _fast_pre_push(root: Path, resolution: PushDiff) -> int:
     print("\n>>> pre-push: fast gate (quick checks + affected tests)")
+    print("[pre-push] The full battery stays in CI; BOT_PRE_PUSH_FULL=1 runs it locally.")
     changed_py = [path for path in resolution.files if path.endswith(".py")]
     if changed_py:
         print("[pre-push] Python files in the pushed diff:")

@@ -209,7 +209,9 @@ def test_pre_push_full_env_delegates_to_full_gate(monkeypatch, capsys) -> None:
     assert mod._pre_push(ROOT, stdin_text="") == 7
     assert len(calls) == 1
     assert "run_pre_push_gate.py" in calls[0]
-    assert "BOT_PRE_PUSH_FULL=1" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "BOT_PRE_PUSH_FULL=1" in out
+    assert "full battery stays in CI" in out
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +266,19 @@ def test_pre_push_diff_unresolvable_new_branch_base_requires_full_gate(tmp_path)
 
     assert resolution.requires_full
     assert any("base" in reason.lower() for reason in resolution.reasons)
+
+
+def test_pre_push_syntax_failure_still_states_full_battery_stays_in_ci(tmp_path, capsys) -> None:
+    mod = _load_hook()
+    repo, _base_sha = _make_history_repo(tmp_path)
+    local_sha = _commit_file(repo, "src/bad.py", "def f(:\n", "bad syntax")
+
+    rc = mod._pre_push(repo, stdin_text=_push_stdin_line(local_sha, ZERO_SHA))
+
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "[BLOCKED] syntax errors" in out
+    assert "full battery stays in CI" in out
 
 
 @pytest.mark.parametrize(
