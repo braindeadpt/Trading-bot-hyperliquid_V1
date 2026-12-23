@@ -97,12 +97,27 @@ def run_with_timeout(
         return rc, False, time.monotonic() - started
     except subprocess.TimeoutExpired:
         kill_process_tree(proc.pid)
-        try:
-            rc = proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            rc = proc.wait()
+        rc = _reap_after_kill(proc)
         return rc, True, time.monotonic() - started
+    except BaseException:
+        # KeyboardInterrupt (Ctrl+C) or any other exception mid-wait: the
+        # caller is unwinding and cannot clean up later, so the tree must die
+        # HERE — otherwise the gate's child (and its test-spawned
+        # grandchildren) outlives the interrupted run as orphaned python.exe
+        # processes. Kill, reap, then re-raise the original exception.
+        kill_process_tree(proc.pid)
+        _reap_after_kill(proc)
+        raise
+
+
+def _reap_after_kill(proc: subprocess.Popen) -> int:
+    """Reap a process whose tree was just killed, escalating to a direct
+    kill if the tree kill somehow left the direct child standing."""
+    try:
+        return proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.wait()
 
 
 def _log_dir() -> Path:

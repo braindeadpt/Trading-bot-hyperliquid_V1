@@ -95,6 +95,56 @@ def test_hung_child_tree_is_killed(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.timeout(30)  # the test itself must never hang the suite
+def test_exception_during_wait_kills_tree(tmp_path: Path, monkeypatch) -> None:
+    """KeyboardInterrupt (or any exception) mid-wait must kill the tree and
+    re-raise — an interrupted gate must never leak the child it was running.
+
+    Injects the interrupt by patching ``Popen.wait`` once: the first wait
+    (which is run_with_timeout's own) raises KeyboardInterrupt after the
+    child has written its pidfile; later waits (taskkill's inside the kill
+    path, the reap) run the real implementation.
+    """
+    gate_run = _load_gate_run()
+    pidfile = tmp_path / "pids.txt"
+    cmd = [sys.executable, "-c", _CHILD_PROGRAM, str(pidfile)]
+
+    real_wait = subprocess.Popen.wait
+    state = {"fired": False}
+
+    def raising_wait(self, timeout=None):
+        if not state["fired"]:
+            state["fired"] = True
+            # Let the child start, spawn the grandchild and write the pidfile
+            # BEFORE the interrupt lands — otherwise there is nothing to probe.
+            deadline = time.monotonic() + 10
+            while not pidfile.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            raise KeyboardInterrupt
+        return real_wait(self, timeout=timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", raising_wait)
+
+    with pytest.raises(KeyboardInterrupt):
+        gate_run.run_with_timeout(cmd, timeout_s=30.0)
+
+    assert pidfile.exists(), "harness broken — child never wrote its pidfile"
+    child_pid, grandchild_pid = (int(x) for x in pidfile.read_text().split())
+
+    # taskkill is asynchronous on Windows — give the tree a moment to die.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not _pid_alive(child_pid) and not _pid_alive(grandchild_pid):
+            break
+        time.sleep(0.3)
+
+    assert not _pid_alive(child_pid), f"child pid {child_pid} survived the interrupt-time kill"
+    assert not _pid_alive(grandchild_pid), (
+        f"grandchild pid {grandchild_pid} leaked — an interrupted gate run "
+        f"would leave orphaned python.exe processes behind"
+    )
+
+
 @pytest.mark.timeout(20)
 def test_fast_command_completes_without_timeout() -> None:
     gate_run = _load_gate_run()
