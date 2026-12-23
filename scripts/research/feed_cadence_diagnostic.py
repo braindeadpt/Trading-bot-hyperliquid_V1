@@ -62,6 +62,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = ROOT / "data" / "live" / "bot.db"
 REPORT_PATH = ROOT / "docs" / "archive" / "FEED_CADENCE_REPORT.md"
 HISTORY_PATH = ROOT / "data" / "research" / "feed_cadence_history.json"
+LATEST_PATH = ROOT / "data" / "research" / "feed_cadence_latest.json"
 # Per-feed caps: the history file is gitignored and bounded; the report shows
 # the most recent rows so a feed's trend is readable without a huge table.
 HISTORY_CAP_PER_FEED = 500
@@ -624,13 +625,29 @@ def write_cadence_report(
 ) -> Optional[Path]:
     """Record the run in the accumulated history and render the markdown
     report (docs/archive/FEED_CADENCE_REPORT.md). Best-effort — a write failure
-    never breaks the diagnostic or the supervisor."""
+    never breaks the diagnostic or the supervisor.
+
+    Also persists the raw report dict to ``feed_cadence_latest.json`` — the
+    dashboard watchdog panel renders from that artifact instead of re-running
+    the scan inside an HTTP request (the scan reads ~1.4M feed timestamps and
+    blocked the research bundle for 5+ s per poll, incident 2026-12-23). The
+    sidecar is only written on a production-style invocation: a run with
+    custom report/history paths is an experiment and must not overwrite the
+    artifact the dashboard renders."""
     try:
         history = record_and_save_history(report, path=history_path)
         md = render_markdown_report(report, history)
         rp = path or REPORT_PATH
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(md, encoding="utf-8")
+        if path is None and history_path is None:
+            try:
+                # Best-effort sidecar: the markdown/history artifacts already
+                # landed, so a json failure must not fail the report write.
+                LATEST_PATH.parent.mkdir(parents=True, exist_ok=True)
+                LATEST_PATH.write_text(json.dumps(report), encoding="utf-8")
+            except Exception as exc:  # noqa: BLE001
+                print(f"latest-json write failed: {exc}", file=sys.stderr)
         return rp
     except Exception as exc:  # noqa: BLE001
         print(f"write_cadence_report failed: {exc}", file=sys.stderr)

@@ -312,7 +312,7 @@ class TestInputIntegrity:
         world["clock"]["t"] = DECIDE_T
         assembled = assemble_m6_input(
             world["store"], world["ledger"], world["recorder_path"],
-            DECIDE_T, kind="regular", event=None)
+            DECIDE_T, kind="regular", event=None, bot_db=world["bot_path"])
         payload = assembled.payload
         btc = payload["coins"]["BTC"]
         assert metrics["BTC"]["mid"] == pytest.approx(100.0)
@@ -331,7 +331,7 @@ class TestInputIntegrity:
         collector.collect(WATCH_T)
         assembled = assemble_m6_input(
             world["store"], world["ledger"], world["recorder_path"],
-            DECIDE_T, kind="regular", event=None)
+            DECIDE_T, kind="regular", event=None, bot_db=world["bot_path"])
         eth = assembled.payload["coins"]["ETH"]
         assert "snapshot" not in eth.get("m4_fragments", {})
         assert any("ETH:stale_snapshot" in c or "ETH:no_snapshot_row" in c
@@ -760,16 +760,225 @@ class TestDetectorSpecCompliance:
         result2 = store.evaluate_detector("BTC", current2, DECIDE_T)
         assert result2["fired"] is True
 
-    def test_suppressed_event_rearms_cooldown_per_literal_spec(self, world):
-        """'Pausa de 5 min por moeda após um disparo' — every detector fire is
-        a disparo, including one suppressed by the cooldown itself."""
+    def test_suppressed_event_does_not_rearm_cooldown(self, world):
+        """Owner audit 2026-12-23 (PR #62 point 2): the 5-minute pause counts
+        from the last event that GENERATED a call or is still queued — never
+        from suppressed or expired ones."""
         store = world["store"]
         e1 = store.insert_event(DECIDE_T - 4 * MINUTE_MS, "BTC", "multi_p99",
                                 {}, status="triggered")
         store.update_event_status(e1, "suppressed", cause="event_cooldown")
-        # 4 minutes after a suppressed fire: still inside the re-armed pause
+        # 4 minutes after a suppressed fire: NO pause — it never generated a call
         cause = store.event_gate_cause("BTC", DECIDE_T, 0.0)
-        assert cause == "event_cooldown"
-        # 5 minutes after it: pause over
+        assert cause is None
         cause2 = store.event_gate_cause("BTC", DECIDE_T + MINUTE_MS, 0.0)
         assert cause2 is None
+
+
+# ---------------------------------------------------------------------------
+# PR #62 owner audit corrections (2026-12-23) — one pinning test per point
+# ---------------------------------------------------------------------------
+
+class TestAuditPR62Package:
+    """Point 1 — signed price/OI changes, 60m extremes, 30 closes, volume
+    vs 24h median. Closed candles only. Detector keeps absolute values."""
+
+    def _seed_action_candles(self, bot):
+        bot.execute("DELETE FROM candles_1m")
+        bot.commit()
+        # 70 closed minutes ending at T0-1m: flat 100.0 for 65 minutes, then
+        # a steady 0.5/min drop over the last 5. Volume flat 10 except a
+        # 210 spike in the last closed candle.
+        for i in range(70):
+            ts = T0 - (70 - i) * MINUTE_MS
+            close = 100.0 if i < 65 else 100.0 - 0.5 * (i - 64)
+            volume = 210.0 if i == 69 else 10.0
+            insert_candle(bot, "BTC", ts, close=close, volume=volume)
+        # the currently-forming candle must never leak into the package
+        insert_candle(bot, "BTC", T0, close=50.0, volume=99999.0)
+
+    def test_package_has_signed_price_changes_extremes_closes_and_volume_ratio(self, world):
+        self._seed_action_candles(world["bot"])
+        store = world["store"]
+        store.insert_metric(ts_ms=T0 - 5 * MINUTE_MS, coin="BTC", mid=100.0, oi=10000.0)
+        store.insert_metric(ts_ms=T0, coin="BTC", mid=99.0, oi=10100.0)
+        assembled = assemble_m6_input(
+            store, world["ledger"], world["recorder_path"],
+            DECIDE_T, kind="regular", event=None, bot_db=world["bot_path"])
+        market = assembled.payload["coins"]["BTC"]["market"]
+        # signed price changes — the drop means strictly negative values
+        for key in ("price_chg_1m_pct", "price_chg_5m_pct",
+                    "price_chg_15m_pct", "price_chg_60m_pct"):
+            assert key in market, key
+            assert market[key] is not None and market[key] < 0.0, key
+        # signed OI change at 5 minutes: 10000 -> 10100 is +1%
+        assert market["oi_chg_5m_pct"] == pytest.approx(1.0, abs=0.2)
+        # 60-minute extremes over closed candles only (i in 10..69):
+        # highest high is the flat-era 100.0 * 1.001; lowest low is 97.5 * 0.999
+        assert market["high_60m"] == pytest.approx(100.0 * 1.001)
+        assert market["low_60m"] == pytest.approx(97.5 * 0.999)
+        # the forming candle at T0 (close 50.0, volume huge) never leaks
+        assert market["low_60m"] > 97.0
+        # last 30 one-minute closes, oldest first, last one the T0-1m close
+        closes = market["closes_1m"]
+        assert isinstance(closes, list) and len(closes) == 30
+        assert closes[-1] == pytest.approx(97.5)
+        assert closes[0] == pytest.approx(100.0)
+        assert all(c > 90.0 for c in closes)
+        # volume of the last 5 closed minutes (250) vs the 24h median of
+        # rolling 5-minute volumes (50) = 5.0
+        assert market["volume_5m_vs_median_24h"] == pytest.approx(5.0, rel=0.05)
+
+    def test_signed_price_change_reflects_direction_not_magnitude(self, world):
+        """A rising market must yield positive signed changes — proving the
+        values are signed, not re-labelled absolutes."""
+        bot = world["bot"]
+        bot.execute("DELETE FROM candles_1m")
+        bot.commit()
+        for i in range(70):
+            ts = T0 - (70 - i) * MINUTE_MS
+            insert_candle(bot, "BTC", ts, close=100.0 + 0.5 * i, volume=10.0)
+        assembled = assemble_m6_input(
+            world["store"], world["ledger"], world["recorder_path"],
+            DECIDE_T, kind="regular", event=None, bot_db=world["bot_path"])
+        market = assembled.payload["coins"]["BTC"]["market"]
+        assert market["price_chg_1m_pct"] > 0.0
+        assert market["price_chg_60m_pct"] > market["price_chg_1m_pct"]
+
+
+class TestAuditPR62EventPause:
+    """Point 2 — pause counts from call-generating/queued events only; a
+    later event never suppresses one already queued."""
+
+    def test_pause_counts_from_called_or_queued_events_only(self, world):
+        store = world["store"]
+        now = DECIDE_T
+        # a call-generating event 10 minutes ago — pause long over
+        store.insert_event(ts_ms=now - 10 * MINUTE_MS, coin="BTC",
+                           cause="multi_p99", metrics={}, status="called")
+        # a suppressed fire 2 minutes ago must NOT re-arm the pause
+        e = store.insert_event(ts_ms=now - 2 * MINUTE_MS, coin="BTC",
+                               cause="multi_p99", metrics={}, status="triggered")
+        store.update_event_status(e, "suppressed", cause="event_cooldown")
+        assert store.event_gate_cause("BTC", now, 0.0) is None
+        # but a QUEUED event 2 minutes ago does hold the pause
+        store.insert_event(ts_ms=now - 2 * MINUTE_MS, coin="ETH",
+                           cause="multi_p99", metrics={}, status="triggered")
+        assert store.event_gate_cause("ETH", now, 0.0) == "event_cooldown"
+        # and so does a called one
+        store.insert_event(ts_ms=now - 2 * MINUTE_MS, coin="SOL",
+                           cause="multi_p99", metrics={}, status="called")
+        assert store.event_gate_cause("SOL", now, 0.0) == "event_cooldown"
+
+    def test_queued_event_is_never_suppressed_by_a_later_event(self, world):
+        clock = world["clock"]
+        clock["t"] = WATCH_T
+        marin = FakeMarin(clock)
+        engine = make_engine(world, marin=marin)
+        store = world["store"]
+        # event X fired at T0 and sits in the queue
+        x_id = store.insert_event(ts_ms=T0, coin="BTC", cause="multi_p99",
+                                  metrics={}, status="triggered")
+        # a newer event Y at T0+2min already generated its own call
+        store.insert_event(ts_ms=T0 + 2 * MINUTE_MS, coin="BTC",
+                           cause="multi_p99", metrics={}, status="called")
+        # X is evaluated at T0+3min — inside Y's 5-minute window, but X was
+        # already queued: the later event must not suppress it
+        clock["t"] = T0 + 3 * MINUTE_MS
+        event_x = store.get_event(x_id)
+        out = engine.run_decision(kind="event", event=event_x)
+        assert out["decision_status"] == "decided"
+        assert len(marin.calls) == 1
+        assert store.get_event(x_id)["status"] == "called"
+        engine.close()
+
+
+class TestAuditPR62Validation:
+    """Point 3 — watching_for/invalidation over 200 chars: truncate at 200
+    and register; the action is never nullified."""
+
+    def test_long_notes_are_truncated_not_nullified(self):
+        actions = {"BTC": "long", "BTC_confidence": 0.8,
+                   "BTC_watching": "w" * 250, "BTC_invalidation": "i" * 250}
+        content = json.dumps(decision_doc(actions))
+        positions = {coin: None for coin in COINS}
+        final, causes = validate_m6_output(content, positions)
+        btc = final["BTC"]
+        assert btc["action"] == "long"
+        assert len(btc["watching_for"]) == 200
+        assert len(btc["invalidation"]) == 200
+        assert btc["watching_for"] == "w" * 200
+        assert any("watching_for_truncated" in c for c in btc["validation_causes"])
+        assert any("invalidation_truncated" in c for c in btc["validation_causes"])
+        assert any("BTC:watching_for_truncated" in c for c in causes)
+
+
+class TestAuditPR62AgentClose:
+    """Point 4 — before an agent close executes, evaluate_position runs up
+    to that instant; a stop/target already touched in a closed candle wins."""
+
+    def test_agent_close_yields_to_stop_touched_in_closed_candle(self, world):
+        clock = world["clock"]
+        clock["t"] = WATCH_T
+        hl = FakeHL(clock, mid=100.0)
+        marin = FakeMarin(clock, responses=[make_marin_response({"BTC": "close"})])
+        engine = make_engine(world, hl=hl, marin=marin)
+        pos_id = world["ledger"].open_position(
+            "M6", "BTC", "long", T0 - 5 * MINUTE_MS, 100.0, agent_version="test",
+            sl_pct=1.0, tp_pct=3.0, hold_hours=8.0)
+        assert pos_id is not None
+        # the candle at T0-3m — fully closed long before the decision executes
+        # at T0+45s — dips to 98.4: the 1% stop is touched in a closed candle
+        insert_candle(world["bot"], "BTC", T0 - 3 * MINUTE_MS,
+                      close=99.5, high=100.05, low=98.4)
+        hl.mid = 101.0
+        clock["t"] = DECIDE_T
+        out = engine.run_decision(kind="regular")
+        trade = world["ledger"].connect().execute(
+            "SELECT * FROM lf_trades WHERE position_id=?", (pos_id,)).fetchone()
+        assert trade is not None
+        assert trade["exit_reason"] == "sl"
+        assert trade["exit_reason"] != "agent"
+        assert out["execution"]["BTC"]["status"] == "scan_closed"
+        engine.close()
+
+    def test_agent_close_still_executes_when_no_deterministic_exit_touched(self, world):
+        clock = world["clock"]
+        clock["t"] = WATCH_T
+        hl = FakeHL(clock, mid=100.0)
+        marin = FakeMarin(clock, responses=[make_marin_response({"BTC": "close"})])
+        engine = make_engine(world, hl=hl, marin=marin)
+        pos_id = world["ledger"].open_position(
+            "M6", "BTC", "long", WATCH_T, 100.0, agent_version="test",
+            sl_pct=1.0, tp_pct=3.0, hold_hours=8.0)
+        hl.mid = 101.0
+        clock["t"] = DECIDE_T
+        out = engine.run_decision(kind="regular")
+        trade = world["ledger"].connect().execute(
+            "SELECT * FROM lf_trades WHERE position_id=?", (pos_id,)).fetchone()
+        assert trade["exit_reason"] == "agent"
+        assert out["execution"]["BTC"]["status"] == "closed"
+        engine.close()
+
+
+class TestAuditPR62Memory:
+    """Point 5 — last_decisions carries the execution outcome so the agent
+    never believes it opened what was actually blocked."""
+
+    def test_last_decisions_include_execution_result(self, world):
+        store = world["store"]
+        store.insert_decision(
+            ts_ms=DECIDE_T, kind="regular", decision_key="k1", day="2026-12-23",
+            agent_version="v", input_hash="h", input_payload={},
+            raw_response=None,
+            final_actions={"BTC": {"action": "long", "confidence": 0.8,
+                                    "reason": "r", "watching_for": "w",
+                                    "invalidation": "i"}},
+            decision_status="decided", cost_usd=0.001, call_attempted=1,
+            execution={"BTC": {"status": "blocked", "cause": "cooldown_after_close"},
+                       "_meta": {}})
+        rows = store.decisions_for_coin("BTC", 1)
+        assert len(rows) == 1
+        assert rows[0]["execution"]["status"] == "blocked"
+        assert rows[0]["execution"]["cause"] == "cooldown_after_close"
+

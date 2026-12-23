@@ -63,6 +63,28 @@ def _stage_of(cmd) -> str:
     return "other"
 
 
+def _patch_stages(monkeypatch, runner, fake_run) -> None:
+    """Intercept the runner's single subprocess chokepoint with an old-style fake.
+
+    The runner no longer calls ``subprocess.run`` — every stage goes through
+    ``gate_run.run_with_timeout`` (hard timeout + tree kill). Patching the
+    old target would let the REAL battery loose inside the test suite
+    (regression 2025-12-23). Fakes keep the old shape — ``fake_run(cmd,
+    **kwargs)`` returning ``_FakeResult`` — and the wrapper normalizes to the
+    ``(rc, timed_out, duration)`` tuple the runner expects.
+    """
+    def wrapper(cmd, timeout_s, cwd=None, env=None):
+        kwargs = {}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        if env is not None:
+            kwargs["env"] = env
+        result = fake_run(cmd, **kwargs)
+        return (result.returncode, False, 0.1)
+
+    monkeypatch.setattr(runner.gate_run, "run_with_timeout", wrapper)
+
+
 # ---------------------------------------------------------------------------
 # 1. Compiles
 # ---------------------------------------------------------------------------
@@ -89,7 +111,7 @@ def test_trio_runs_in_order(monkeypatch, capsys) -> None:
         calls.append((_stage_of(cmd), joined))
         return _FakeResult(0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, runner, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_ci_tests.py"])
 
     assert runner.main() == 0
@@ -115,7 +137,7 @@ def test_audit_failure_short_circuits_before_hash(monkeypatch, capsys) -> None:
         calls.append(stage)
         return _FakeResult(1 if stage == "audit" else 0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, runner, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_ci_tests.py"])
 
     assert runner.main() == 1
@@ -134,7 +156,7 @@ def test_pytest_failure_short_circuits(monkeypatch) -> None:
         calls.append(stage)
         return _FakeResult(3 if stage == "pytest" else 0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, runner, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_ci_tests.py"])
 
     assert runner.main() == 3
@@ -150,7 +172,7 @@ def test_skip_flags_remove_stages(monkeypatch) -> None:
         calls.append(_stage_of(cmd))
         return _FakeResult(0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, runner, fake_run)
     monkeypatch.setattr(
         sys, "argv", ["run_ci_tests.py", "--skip-audit", "--skip-hash"],
     )
@@ -170,7 +192,7 @@ def test_pytest_stage_propagates_utf8_mode(monkeypatch) -> None:
         calls.append((cmd, kwargs))
         return _FakeResult(0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, runner, fake_run)
     monkeypatch.setattr(
         sys, "argv", ["run_ci_tests.py", "--skip-audit", "--skip-hash"],
     )
@@ -213,7 +235,7 @@ def _build_temp_root(tmp_path: Path, *, drift: bool) -> Path:
 def _run_with_temp_root(tmp_path: Path, monkeypatch, capsys, runner):
     """Run the real runner, short-circuiting pytest/audit and pointing the
     real hash subprocess at *tmp_path* (so settings + manifest resolve there)."""
-    real_run = subprocess.run
+    real_rwt = runner.gate_run.run_with_timeout
     calls: list = []
 
     def fake_run(cmd, **kwargs):
@@ -223,11 +245,16 @@ def _run_with_temp_root(tmp_path: Path, monkeypatch, capsys, runner):
             return _FakeResult(0)
         if stage == "hash":
             # The REAL python -c snippet, with cwd redirected to the temp root.
-            return real_run(cmd, cwd=str(tmp_path),
-                            **{k: v for k, v in kwargs.items() if k != "cwd"})
-        return real_run(cmd, **kwargs)
+            rc, _timed_out, _d = real_rwt(
+                cmd, timeout_s=120, cwd=str(tmp_path), env=kwargs.get("env"),
+            )
+            return _FakeResult(rc)
+        rc, _timed_out, _d = real_rwt(
+            cmd, timeout_s=120, cwd=kwargs.get("cwd"), env=kwargs.get("env"),
+        )
+        return _FakeResult(rc)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    _patch_stages(monkeypatch, runner, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_ci_tests.py"])
     rc = runner.main()
     return rc, calls, capsys.readouterr().out

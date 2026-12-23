@@ -396,6 +396,26 @@ class M6Engine:
             pos = positions.get(coin)
             result: Dict[str, Any] = {"action": action, "status": "none"}
             if action == "close" and pos is not None:
+                # deterministic exits own the tape first: scan closed candles
+                # up to this exact instant — a stop/target already touched in
+                # a closed candle prevails over the agent's close
+                scan_closed = False
+                try:
+                    scan_closed = bool(self.infra.evaluate_position(dict(pos), now, dry=False))
+                except Exception as exc:  # noqa: BLE001 — scan failure never blocks the close
+                    logger.error("M6 pre-close exit scan failed for %s: %s: %s",
+                                 coin, type(exc).__name__, exc)
+                if scan_closed:
+                    trade = self.ledger.connect().execute(
+                        "SELECT exit_reason, exit_price, exit_ts_ms FROM lf_trades"
+                        " WHERE position_id=? ORDER BY id DESC LIMIT 1",
+                        (int(pos["id"]),)).fetchone()
+                    result.update(status="scan_closed",
+                                  exit_reason=(trade["exit_reason"] if trade else None),
+                                  exit_price=(trade["exit_price"] if trade else None),
+                                  exit_ts_ms=(trade["exit_ts_ms"] if trade else None))
+                    execution[coin] = result
+                    continue
                 mid = mids.get(coin)
                 if mid is None or mid <= 0:
                     result.update(status="mid_unavailable", error=mid_error or "missing_coin_mid")
@@ -527,7 +547,8 @@ class M6Engine:
                     "cause": existing["cause"], "decision_key": key,
                     "execution": json.loads(existing["execution_json"] or "{}")}
         assembled = assemble_m6_input(
-            self.store, self.ledger, self.recorder_db, now, kind=kind, event=event)
+            self.store, self.ledger, self.recorder_db, now, kind=kind, event=event,
+            bot_db=self.bot_db)
         positions = self._positions()
         day = self._day(now)
         day_cost = self.store.daily_cost_usd(day)
@@ -549,9 +570,12 @@ class M6Engine:
         if day_cost >= DAILY_COST_CAP_USD:
             cause = "cost_cap"
         elif kind == "event" and event is not None:
+            # a queued event is never suppressed by a LATER event: the
+            # cooldown reference window closes at the event's own fire time
             gate = self.store.event_gate_cause(
                 str(event["coin"]), now, day_cost,
-                exclude_event_id=int(event["id"]))
+                exclude_event_id=int(event["id"]),
+                as_of_ms=int(event["ts_ms"]))
             if gate is not None:
                 self.store.update_event_status(int(event["id"]), "suppressed", cause=gate)
                 return {"status": "suppressed", "decision_status": "not_called",

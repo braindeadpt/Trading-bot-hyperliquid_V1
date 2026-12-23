@@ -1396,6 +1396,29 @@ function renderDecisionFeed(data) {
 
 
 // ── Research watchdogs ──
+// feed_cadence row text — pure function of the fragment so the behaviour is
+// testable outside the DOM. Rules (owner, 2026-12-23): available=false shows
+// "sem dados" + the backend reason and never "cadência ok"; with data the
+// report age is shown and marked stale past 12h.
+function _cadenceStatusText(w) {
+    if (w.available === false) {
+        return "sem dados" + (w.reason ? " — " + w.reason : "");
+    }
+    let base;
+    if (w.feeds && w.feeds.length) {
+        base = "⚠ DEGRADING (" + w.feeds.length + " feed(s))";
+    } else {
+        base = w.triggered ? "episódio anterior — a vigiar" : "cadência ok";
+    }
+    if (w.artifact_age_s != null) {
+        const h = w.artifact_age_s / 3600;
+        const ageTxt = h >= 1 ? (Math.round(h * 10) / 10) + "h" : Math.max(1, Math.round(w.artifact_age_s / 60)) + "min";
+        base += " · relatório há " + ageTxt;
+        if (w.artifact_age_s > 12 * 3600) base += " ⚠ antigo";
+    }
+    return base;
+}
+
 function renderResearchWatchdogs(payload) {
     const tbody = document.getElementById("wd-tbody");
     if (!tbody) return;
@@ -1418,9 +1441,7 @@ function renderResearchWatchdogs(payload) {
                 : (w.triggered ? "episódio anterior — a vigiar" : "sem creep — ok");
         }
         if (w.id === "feed_cadence") {
-            status = w.feeds && w.feeds.length
-                ? "⚠ DEGRADING (" + w.feeds.length + " feed(s))"
-                : (w.triggered ? "episódio anterior — a vigiar" : "cadência ok");
+            status = _cadenceStatusText(w);
         }
         // Projected decision for the IV gate: the direction the current slices
         // point to BEFORE the n>=30 trigger fires (provisional while small).
@@ -1494,7 +1515,7 @@ function renderResearchWatchdogs(payload) {
         const samples = w.samples != null ? " · " + w.samples + " amostras" : "";
         return '<tr style="border-top:1px solid var(--border);">' +
             '<td class="highlight" title="' + (w.script || "") + '">' + (w.label || "") +
-                '<div class="dim" style="font-size:9px;">' + w.current + unit + " / " + w.target + unit + samples + '</div></td>' +
+                '<div class="dim" style="font-size:9px;">' + (w.current != null ? w.current : "—") + unit + " / " + w.target + unit + samples + '</div></td>' +
             '<td><div style="background:var(--border);height:8px;width:120px;border-radius:4px;display:inline-block;vertical-align:middle;">' +
                 '<div style="height:8px;width:' + pct + '%;background:' + barCol + ';border-radius:4px;"></div></div>' +
                 '<span class="dim" style="margin-left:6px;">' + pct.toFixed(0) + '%</span></td>' +

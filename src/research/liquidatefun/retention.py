@@ -228,9 +228,15 @@ def sweep_m6(con: sqlite3.Connection, now_ms: int) -> Dict[str, int]:
         " OR raw_response_json IS NOT NULL OR reasoning IS NOT NULL)",
         (package_cutoff,))
     n_packages = int(cur.rowcount if cur.rowcount is not None else 0)
+    # public-HL request accounting is ephemeral like the minute metrics —
+    # same 7-day retention; never evidence
+    cur = con.execute(
+        "DELETE FROM lf_m6_hl_requests WHERE ts_ms < ?", (metric_cutoff,))
+    n_hl_requests = int(cur.rowcount if cur.rowcount is not None else 0)
     con.commit()
     return {"lf_m6_metrics_minute": n_metrics,
-            "lf_m6_decision_packages": n_packages}
+            "lf_m6_decision_packages": n_packages,
+            "lf_m6_hl_requests": n_hl_requests}
 
 
 def enforce_m6_cap(con: sqlite3.Connection, db_path: Path) -> Tuple[int, bool]:

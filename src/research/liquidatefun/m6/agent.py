@@ -16,7 +16,7 @@ from ..agent_input import canonical_json, sha256_text
 from ..marin_client import DEFAULT_MODEL
 from ..models import COINS
 
-INPUT_VERSION = "lf_m6_input_v1"
+INPUT_VERSION = "lf_m6_input_v2"
 DEFAULT_PROMPT_PATH = Path("prompts/lf_agent_m6_v1.md")
 
 FIXED_PARAMS: Dict[str, Any] = {
@@ -75,13 +75,18 @@ RULES_VERSION: Dict[str, Any] = {
         "price_percentile": 99.9, "other_percentile": 99.0,
         "multi_trigger_min_metrics": 2,
     },
-    "event": {"cooldown_minutes": 5, "max_calls_per_day": 96},
+    "event": {"cooldown_minutes": 5, "max_calls_per_day": 96,
+               "cooldown_reference": "called_or_queued_only",
+               "queued_never_suppressed_by_later_event": True},
     "entries": {"max_per_coin_day": 8, "close_cooldown_minutes": 15,
                  "open_min_confidence": 0.6},
     "execution": {"notional_usd": 1000.0, "sl_pct": 1.0, "tp_pct": 3.0,
                    "hold_hours": 8.0, "slippage_pct": 0.020,
-                   "taker_fee_pct": 0.045, "decision_late_ms": 90_000},
-    "memory": {"decisions": 6, "trades": 5, "note_chars": 200},
+                   "taker_fee_pct": 0.045, "decision_late_ms": 90_000,
+                   "agent_close": "deterministic_exit_scan_precedes"},
+    "memory": {"decisions": 6, "trades": 5, "note_chars": 200,
+                "note_overflow": "truncate_and_register",
+                "last_decisions_carry_execution": True},
     "cost": {"daily_cap_usd": 0.50},
 }
 
@@ -158,9 +163,12 @@ def validate_m6_output(content: str,
                 value = item.get(key)
                 if not isinstance(value, str) or (key == "reason" and not value.strip()):
                     coin_causes.append(f"invalid_{key}")
-                elif key in ("watching_for", "invalidation") and len(value) > 200:
-                    coin_causes.append(f"{key}_too_long")
                 else:
+                    # overlong notes are truncated at the schema limit and the
+                    # truncation is archived — they never invalidate the action
+                    if key in ("watching_for", "invalidation") and len(value) > 200:
+                        coin_causes.append(f"{key}_truncated")
+                        value = value[:200]
                     if dest == "reason":
                         reason = value.strip()
                     elif dest == "watching":
@@ -168,7 +176,8 @@ def validate_m6_output(content: str,
                     else:
                         invalidation = value
         action = _fallback_action(has_position)
-        if not coin_causes and model_action is not None:
+        blocking = [c for c in coin_causes if not c.endswith("_truncated")]
+        if not blocking and model_action is not None:
             if has_position:
                 if model_action in ("hold", "close"):
                     action = model_action

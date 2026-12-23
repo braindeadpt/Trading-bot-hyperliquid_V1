@@ -25,8 +25,6 @@ from scripts.research.feed_age_creep_recheck import (  # noqa: E402
     detect_creeping_age,
     resolve_contracts as resolve_creep_contracts,
 )
-from src.core.engine import feed_silence_contracts  # noqa: E402
-from src.utils.config import load_config  # noqa: E402
 from scripts.research.liquidation_flush_recheck import (
     TARGET_DAYS as FLUSH_TARGET_DAYS,
 )
@@ -37,21 +35,6 @@ from scripts.research.top_trader_bias_recheck import (
     TARGET_DATES as BIAS_TARGET_DATES,
 )
 from scripts.research.top_trader_bias_recheck import bias_date_count
-
-
-def run_cadence_diagnostic(*args: Any, **kwargs: Any) -> Dict[str, Any]:
-    """Module-level shim over ``scripts.research.feed_cadence_diagnostic``.
-
-    Deferred import: that module's per-feed timestamp scans (~1.4M objects /
-    54MB in the tracemalloc baseline) are only needed when the cadence
-    watchdog actually runs — not at dashboard import time. Kept as a module
-    attribute so tests can ``monkeypatch`` it.
-    """
-    from scripts.research.feed_cadence_diagnostic import (
-        run_cadence_diagnostic as _impl,
-    )
-
-    return _impl(*args, **kwargs)
 
 
 def _progress_pct(current: float, target: int) -> float:
@@ -199,23 +182,46 @@ def _cadence_watchdog() -> Dict[str, Any]:
     """Feed cadence — contracted feeds whose recent cadence is consistently
     slower than their own historical p99 (DEGRADING).
 
-    Runs the same live diagnostic the supervisor's watchdog uses
-    (``run_cadence_diagnostic`` + this deployment's contracts), so the panel
-    and the alert never disagree. ``current`` is the number of feeds
-    DEGRADING right now; ``feeds`` carries the comparison detail.
+    Reads the supervisor's latest persisted report
+    (``data/research/feed_cadence_latest.json``, written by
+    ``write_cadence_report`` after every scan) — the panel and the alert
+    render the SAME computation, so they cannot disagree. The scan itself
+    (~5 s of per-feed timestamp reads at current DB size) must never run
+    inside a dashboard HTTP request: it blocked the research bundle past the
+    dashboard_proxy connect timeout and produced the intermittent 502s that
+    pinned the LF panels in "Waiting..." (incident 2026-12-23). A missing or
+    unreadable artifact degrades the fragment — it never triggers a scan.
     """
-    # Deferred import: feed_cadence_diagnostic pulls heavy per-feed timestamp
-    # scans (~1.4M objects / 54MB in tracemalloc baseline). Loading it at
-    # module level charged every bot process for a diagnostic only needed
-    # when this panel is actually built. ``run_cadence_diagnostic`` resolves
-    # through the module-level shim above so tests can monkeypatch it.
-    from scripts.research.feed_cadence_diagnostic import (  # noqa: E402
-        DEFAULT_DB as CADENCE_DEFAULT_DB,
-    )
-    contracts = feed_silence_contracts(load_config())
-    report = run_cadence_diagnostic(CADENCE_DEFAULT_DB, contracts)
     state = load_shared_state()["feed_cadence"]
     runs = state.get("runs") or []
+    base: Dict[str, Any] = {
+        "id": "feed_cadence",
+        "label": "Feed cadence (gaps vs p95/p99)",
+        "script": "scripts/research/research_watchdog_supervisor.py",
+        "metric_label": "feeds DEGRADING (mediana recente > p99 histórico)",
+        "unit": "feeds",
+        "target": 0,
+        "progress_pct": 0.0,
+        "samples": len(runs),
+        "triggered": bool(state.get("triggered")),
+        "last_run": runs[-1] if runs else None,
+        "report_path": "",
+    }
+    try:
+        # Deferred import: loading feed_cadence_diagnostic at module level
+        # charged every bot process with its heavy import chain for a panel
+        # fragment. Importing here does not scan anything — only calling
+        # run_cadence_diagnostic does, and this fragment never does.
+        from scripts.research.feed_cadence_diagnostic import LATEST_PATH  # noqa: E402
+        import json  # noqa: E402
+        raw = LATEST_PATH.read_text(encoding="utf-8")
+        report = json.loads(raw)
+    except FileNotFoundError:
+        return {**base, "current": None, "feeds": [], "available": False,
+                "reason": "supervisor ainda não persistiu o relatório de cadência"}
+    except Exception as exc:  # noqa: BLE001 — degrade, never scan
+        return {**base, "current": None, "feeds": [], "available": False,
+                "reason": f"artefacto ilegível: {str(exc)[:120]}"}
     feeds = [
         {
             "feed": f,
@@ -230,20 +236,15 @@ def _cadence_watchdog() -> Dict[str, Any]:
         for f, d in sorted((report.get("feeds") or {}).items())
         if d.get("status") == "DEGRADING"
     ]
+    artifact_ms = report.get("now_ms")
+    age_s = (time.time() * 1000 - artifact_ms) / 1000.0 if artifact_ms else None
     return {
-        "id": "feed_cadence",
-        "label": "Feed cadence (gaps vs p95/p99)",
-        "script": "scripts/research/research_watchdog_supervisor.py",
-        "metric_label": "feeds DEGRADING (mediana recente > p99 histórico)",
-        "unit": "feeds",
+        **base,
         "current": len(feeds),
-        "target": 0,
-        "progress_pct": 0.0,
-        "samples": len(runs),
         "feeds": feeds,
-        "triggered": bool(state.get("triggered")),
-        "last_run": runs[-1] if runs else None,
-        "report_path": "",
+        "available": True,
+        "artifact_ms": artifact_ms,
+        "artifact_age_s": round(age_s, 1) if age_s is not None else None,
     }
 
 

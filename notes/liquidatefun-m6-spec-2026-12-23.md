@@ -202,3 +202,40 @@ Return only the JSON object required by the schema. For each coin:
 2. Em produção, 2 h em modo dry: decisões gravadas, nenhuma posição.
 3. Verificação do dry pelo auditor. Depois, `m6_start.json` com `start_date` e
    `amendment_commit`. Sem este ficheiro, o M6 fica sempre em dry.
+
+## Emenda 1 — 2026-12-23 (auditoria do PR #62, antes do merge; decisão do dono)
+
+Cinco correcções da auditoria, cada uma com um teste que falhava no código
+anterior antes de ser implementada. **O detector do §4 não muda** — continua a
+comparar cada métrica consigo própria nas últimas 24 h e a disparar no
+percentil 99,9 do preço ou em duas métricas acima do percentil 99.
+
+1. **Pacote (§3).** O bloco de mercado passa a incluir, só de velas fechadas:
+   variação **com sinal** do preço a 1, 5, 15 e 60 min e do OI a 5 min;
+   máximo e mínimo dos últimos 60 min; os últimos 30 fechos de 1m; e o volume
+   de 5 min a dividir pela mediana das somas rolantes de 5 min das últimas
+   24 h. Os valores absolutos (`price_abs_chg_*`, `oi_abs_chg_5m_pct`) ficam
+   intactos — o detector usa-os. Versão do pacote: `lf_m6_input_v2`.
+2. **Pausa de 5 min (§4).** Conta desde o último evento que **gerou chamada
+   ou está em fila** (`called`/`triggered`) — nunca desde eventos suprimidos
+   ou expirados, que não custaram nada. E um evento posterior nunca suprime
+   um que já está em fila: a janela de referência da pausa fecha no instante
+   do disparo do próprio evento em fila.
+3. **Notas longas (§7).** `watching_for`/`invalidation` acima de 200
+   caracteres são **cortados a 200 e o corte fica registado**
+   (`watching_for_truncated`/`invalidation_truncated`). A acção nunca é
+   anulada por causa do comprimento das notas.
+4. **Fecho pelo agente (§6).** Antes de executar um `close` pedido pelo
+   agente, o motor corre o scan determinístico de saídas até àquele instante.
+   Se o stop ou o target já foi tocado **numa vela fechada**, esse fecho
+   prevalece: a execução regista `scan_closed` com o motivo determinístico e
+   o fecho ao preço do agente não se aplica.
+5. **Memória (§7).** As últimas 6 decisões passam a incluir o **resultado da
+   execução** por moeda (`status` e `cause` — opened, closed, blocked e
+   porquê), para o agente nunca julgar que abriu o que foi bloqueado.
+
+**O §12, ponto 2, passa a ler-se:** «Em produção, **pelo menos 8 h** em modo
+dry: decisões gravadas, nenhuma posição.» Razão: o detector do §4 só dispara
+com 6 h de histórico próprio por métrica; um dry de 2 h nunca exercitaria um
+único evento. 8 h cobrem a história mínima com margem para arranques e
+falhas de recolha.

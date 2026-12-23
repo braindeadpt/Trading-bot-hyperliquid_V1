@@ -2088,13 +2088,13 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
 def _lf_m6_stats(now_ms: int) -> Dict[str, Any]:
     """Read-only M6 agent card fragment (Emenda 5): latest decision with
     per-coin action/reason/watching_for, today's detector events with their
-    gate outcomes, Marin cost today/total against the 0.05 USD/day cap and
+    gate outcomes, Marin cost today/total against the 0.50 USD/day cap and
     the benchmark verdict when written. m6.db missing or partial degrades
     per fragment — never raises into the dashboard."""
     try:
         from src.research.liquidatefun.m6.store import DAILY_COST_CAP_USD as cost_cap  # noqa: PLC0415 — lazy import keeps the panel independent of m6 import health
     except Exception:  # noqa: BLE001 — the fragment never raises into the dashboard
-        cost_cap = 0.05
+        cost_cap = 0.50
     out: Dict[str, Any] = {
         "available": False,
         "latest_decision": None,
@@ -2132,18 +2132,25 @@ def _lf_m6_stats(now_ms: int) -> Dict[str, Any]:
             counts = {"count": 0, "n_called": 0, "n_suppressed": 0,
                       "n_triggered": 0, "n_expired": 0}
             try:
+                # the day's counts come from an unlimited aggregate — the
+                # LIMIT below caps only the rows fetched for display
+                agg = con.execute(
+                    "SELECT status, COUNT(*) n FROM lf_m6_events WHERE ts_ms>=?"
+                    " GROUP BY status", (day_start_ms,)).fetchall()
+                for arow in agg:
+                    status = str(arow[0] or "")
+                    n = int(arow[1] or 0)
+                    counts["count"] += n
+                    key = f"n_{status}"
+                    if key in counts:
+                        counts[key] += n
                 evrows = con.execute(
                     "SELECT * FROM lf_m6_events WHERE ts_ms>=? ORDER BY ts_ms DESC"
                     " LIMIT 40", (day_start_ms,)).fetchall()
                 for ev in evrows:
-                    status = str(ev["status"] or "")
-                    counts["count"] += 1
-                    key = f"n_{status}"
-                    if key in counts:
-                        counts[key] += 1
                     items.append({
                         "ts_ms": int(ev["ts_ms"]), "coin": ev["coin"],
-                        "detector": ev["cause"], "status": status,
+                        "detector": ev["cause"], "status": str(ev["status"] or ""),
                         "cause": ev["status_detail"],
                         "decision_id": ev["decision_id"],
                     })

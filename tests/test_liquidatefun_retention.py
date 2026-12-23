@@ -478,3 +478,25 @@ class TestM6Retention:
         assert n_dec == 1               # evidence never trimmed
         assert n_ev == 1                # events never trimmed
         assert rep.get("m6_over_cap") is True or rep["deleted"]["lf_m6_cap_metrics"] > 0
+
+
+class TestM6HlRequestsRetention:
+    """PR #62 owner audit point 6 — lf_m6_hl_requests rows are ephemeral
+    request accounting: 7-day retention, same as minute metrics."""
+
+    def test_hl_requests_older_than_7d_deleted_newer_kept(self, world):
+        from src.research.liquidatefun.m6.store import M6Store
+        m6_dir = world["lf_dir"] / "m6"
+        m6_dir.mkdir(exist_ok=True)
+        m6_path = m6_dir / "m6.db"
+        store = M6Store(m6_path)
+        store.record_hl_request(T0 - 8 * DAY_MS, "l2Book", "BTC", "ok", 100, 2.0)
+        store.record_hl_request(T0 - 6 * DAY_MS, "l2Book", "BTC", "ok", 100, 2.0)
+        store.record_hl_request(T0 - 1000, "allMids", None, "ok", 50, 1.0)
+        rep = run_retention(world["rec_path"], world["m5_path"], world["lf_dir"], T0,
+                            m6_db=m6_path)
+        assert rep["deleted"]["lf_m6_hl_requests"] == 1
+        n = store.connect().execute(
+            "SELECT COUNT(*) FROM lf_m6_hl_requests").fetchone()[0]
+        assert n == 2
+        store.close()
