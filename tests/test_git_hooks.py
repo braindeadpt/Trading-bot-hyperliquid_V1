@@ -7,7 +7,9 @@ Pins the contract:
     stays green on a clean commit while blocking bad syntax, CRITICAL
     findings, a drifted settings.yaml (exit 1) and a missing frozen manifest
     (exit 2);
-  * pre-push delegates to the full run_pre_push_gate.py (exit code passes);
+  * pre-push resolves the refs being pushed, runs quick static checks plus
+    changed/name-matched/critical tests, and falls back to the full gate for
+    high-risk changes, unresolved bases, or BOT_PRE_PUSH_FULL=1;
   * the installer is idempotent, never clobbers foreign hooks without
     --force (backing up to .bak), and uninstalls only its own hooks.
 
@@ -89,6 +91,57 @@ def _stage(repo: Path, rel: str, content: str) -> None:
     subprocess.run(["git", "add", rel], cwd=str(repo), check=True)
 
 
+ZERO_SHA = "0" * 40
+CRITICAL_TEST_FILES = (
+    "tests/test_critical_fixes.py",
+    "tests/test_cascade_simulation.py",
+    "tests/test_engine_boot_integration.py",
+    "tests/test_mainnet_readiness_5_6.py",
+    "tests/test_config_dual_module_identity.py",
+)
+
+
+def _git(repo: Path, *args: str) -> str:
+    r = subprocess.run(
+        ["git", *args], cwd=str(repo), capture_output=True, text=True, check=True,
+    )
+    return r.stdout.strip()
+
+
+def _commit_file(repo: Path, rel: str, content: str, message: str) -> str:
+    p = repo / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", rel], cwd=str(repo), check=True)
+    subprocess.run(
+        [
+            "git", "-c", "user.name=Hook Test", "-c", "user.email=hook-test@example.com",
+            "commit", "-q", "-m", message,
+        ],
+        cwd=str(repo), check=True,
+    )
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _make_history_repo(base: Path) -> tuple[Path, str]:
+    """Temp repo with one base commit and origin/feat/post-cutover pointing at it."""
+    repo = _make_repo(base)
+    base_sha = _commit_file(repo, "src/base.py", "x = 1\n", "base")
+    _git(repo, "update-ref", "refs/remotes/origin/feat/post-cutover", base_sha)
+    return repo, base_sha
+
+
+def _push_stdin_line(local_sha: str, remote_sha: str, ref: str = "refs/heads/lightning/work") -> str:
+    return f"{ref} {local_sha} {ref} {remote_sha}\n"
+
+
+def _write_critical_test_files(repo: Path) -> None:
+    for rel in CRITICAL_TEST_FILES:
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# placeholder used only for path selection\n", encoding="utf-8")
+
+
 def _run_hook(repo: Path, *args: str):
     return subprocess.run(
         [sys.executable, str(RUNNER), *args],
@@ -142,7 +195,7 @@ def test_config_hash_check_clean_drift_missing(tmp_path) -> None:
     assert mod._config_hash_check(no_manifest) == 2
 
 
-def test_pre_push_delegates_to_full_gate(monkeypatch) -> None:
+def test_pre_push_full_env_delegates_to_full_gate(monkeypatch, capsys) -> None:
     mod = _load_hook()
     calls: list = []
 
@@ -150,11 +203,150 @@ def test_pre_push_delegates_to_full_gate(monkeypatch) -> None:
         calls.append(" ".join(cmd) if isinstance(cmd, list) else str(cmd))
         return _FakeResult(7)
 
+    monkeypatch.setenv("BOT_PRE_PUSH_FULL", "1")
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    assert mod._pre_push(ROOT) == 7
+    assert mod._pre_push(ROOT, stdin_text="") == 7
     assert len(calls) == 1
     assert "run_pre_push_gate.py" in calls[0]
+    assert "BOT_PRE_PUSH_FULL=1" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# pre-push diff resolution and fast-gate test selection
+# ---------------------------------------------------------------------------
+
+def test_pre_push_diff_new_branch_uses_merge_base_with_feat_post_cutover(tmp_path) -> None:
+    mod = _load_hook()
+    repo, base_sha = _make_history_repo(tmp_path)
+    _git(repo, "switch", "-q", "-c", "lightning/new")
+    _commit_file(repo, "src/foo.py", "x = 2\n", "change foo")
+    local_sha = _commit_file(repo, "tests/test_foo.py", "def test_foo():\n    assert True\n", "add foo test")
+
+    resolution = mod._resolve_push_diff(repo, _push_stdin_line(local_sha, ZERO_SHA))
+
+    assert not resolution.requires_full
+    assert set(resolution.files) == {"src/foo.py", "tests/test_foo.py"}
+    assert any("origin/feat/post-cutover" in reason for reason in resolution.reasons)
+    assert base_sha != local_sha
+
+
+def test_pre_push_diff_existing_branch_uses_remote_sha_from_hook_stdin(tmp_path) -> None:
+    mod = _load_hook()
+    repo, base_sha = _make_history_repo(tmp_path)
+    _commit_file(repo, "src/foo.py", "x = 2\n", "change foo")
+    local_sha = _commit_file(repo, "tests/test_foo.py", "def test_foo():\n    assert True\n", "add foo test")
+
+    resolution = mod._resolve_push_diff(repo, _push_stdin_line(local_sha, base_sha))
+
+    assert not resolution.requires_full
+    assert set(resolution.files) == {"src/foo.py", "tests/test_foo.py"}
+    assert any("remote ref" in reason for reason in resolution.reasons)
+
+
+def test_pre_push_diff_branch_deletion_has_no_files_and_does_not_require_full(tmp_path) -> None:
+    mod = _load_hook()
+    repo, base_sha = _make_history_repo(tmp_path)
+
+    resolution = mod._resolve_push_diff(repo, _push_stdin_line(ZERO_SHA, base_sha))
+
+    assert not resolution.requires_full
+    assert resolution.files == ()
+    assert any("delete" in reason.lower() for reason in resolution.reasons)
+
+
+def test_pre_push_diff_unresolvable_new_branch_base_requires_full_gate(tmp_path) -> None:
+    mod = _load_hook()
+    repo = _make_repo(tmp_path)
+    local_sha = _commit_file(repo, "src/foo.py", "x = 1\n", "change foo")
+
+    resolution = mod._resolve_push_diff(repo, _push_stdin_line(local_sha, ZERO_SHA))
+
+    assert resolution.requires_full
+    assert any("base" in reason.lower() for reason in resolution.reasons)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["requirements.txt", "tests/conftest.py", "pytest.ini", "config/settings.yaml"],
+)
+def test_pre_push_high_risk_files_require_full_gate(path) -> None:
+    mod = _load_hook()
+
+    reason = mod._full_gate_reason_for_files([path])
+
+    assert reason is not None
+    assert path in reason
+
+
+def test_fast_test_selection_includes_changed_name_matched_and_critical_tests(tmp_path) -> None:
+    mod = _load_hook()
+    repo = _make_repo(tmp_path)
+    _write_critical_test_files(repo)
+    for rel in ("tests/test_foo.py", "tests/test_bar.py", "tests/test_git_hooks.py"):
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# placeholder\n", encoding="utf-8")
+
+    selection = mod._select_fast_tests(
+        repo,
+        [
+            "src/foo.py",
+            "scripts/ops/run_git_hooks.py",
+            "tests/test_bar.py",
+            "src/lonely.py",
+        ],
+    )
+
+    assert "tests/test_foo.py" in selection.files
+    assert "tests/test_git_hooks.py" in selection.files
+    assert "tests/test_bar.py" in selection.files
+    for rel in CRITICAL_TEST_FILES:
+        assert rel in selection.files
+    assert "tests/test_lonely.py" not in selection.files
+    assert selection.unmatched == ("src/lonely.py",)
+    assert any("src/foo.py" in reason for reason in selection.reasons["tests/test_foo.py"])
+    assert any("changed test" in reason for reason in selection.reasons["tests/test_bar.py"])
+    assert any("critical" in reason for reason in selection.reasons["tests/test_critical_fixes.py"])
+
+
+def test_pre_push_fast_path_runs_static_checks_and_selected_tests(monkeypatch, tmp_path, capsys) -> None:
+    mod = _load_hook()
+    repo, _base_sha = _make_history_repo(tmp_path)
+    _git(repo, "switch", "-q", "-c", "lightning/fast")
+    _commit_file(repo, "src/foo.py", "x = 2\n", "change foo")
+    local_sha = _commit_file(repo, "tests/test_foo.py", "def test_foo():\n    assert True\n", "add foo test")
+    _write_critical_test_files(repo)
+    calls: list[list[str]] = []
+
+    def fake_run_with_timeout(cmd, timeout_s, cwd=None, env=None):
+        calls.append([str(part) for part in cmd])
+        return 0, False, 0.1
+
+    monkeypatch.setattr(mod.gate_run, "run_with_timeout", fake_run_with_timeout)
+    monkeypatch.setattr(
+        mod, "_run_full_pre_push_gate", lambda root: pytest.fail("fast path must not run the full gate")
+    )
+
+    rc = mod._pre_push(repo, stdin_text=_push_stdin_line(local_sha, ZERO_SHA))
+
+    assert rc == 0
+    rendered = [" ".join(cmd) for cmd in calls]
+    assert any("security.audit" in cmd for cmd in rendered)
+    assert any("audit_all.py" in cmd for cmd in rendered)
+    assert any("lookahead_audit.py" in cmd and "--ci" in cmd for cmd in rendered)
+    pytest_cmds = [cmd for cmd in calls if "-m" in cmd and "pytest" in cmd]
+    assert len(pytest_cmds) == 1
+    pytest_cmd = pytest_cmds[0]
+    assert "tests/test_foo.py" in pytest_cmd
+    for rel in CRITICAL_TEST_FILES:
+        assert rel in pytest_cmd
+
+    out = capsys.readouterr().out
+    assert "tests/test_foo.py" in out
+    assert "src/foo.py" in out
+    assert "critical" in out
+    assert "full battery stays in CI" in out
 
 
 # ---------------------------------------------------------------------------
