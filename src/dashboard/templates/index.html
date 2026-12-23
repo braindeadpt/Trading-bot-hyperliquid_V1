@@ -2510,7 +2510,8 @@ function renderLiquidateFunModels(d) {
         // ── details — everything the owner digs into occasionally, one
         // click away but out of the scan path
         const benchmarkTxt = _lfmBenchmarkHtml(
-            r.benchmark || (r.model === "M5" ? ((r.m5 || {}).benchmark || null) : null));
+            r.benchmark || (r.model === "M5" ? ((r.m5 || {}).benchmark || null)
+                : (r.model === "M6" ? ((r.m6 || {}).benchmark || null) : null)));
         const thetas = Object.entries(r.thetas || {}).map(([coin, v]) => {
             const txt = v == null
                 ? (r.theta_unit === "llm" ? "fixo §7.7" : "por calibrar")
@@ -2593,6 +2594,39 @@ function renderLiquidateFunModels(d) {
                 + ` · total $${fmtNum(m5.cost_total_usd || 0, 6)} · ${quotaTxt}</span></div>`
                 + `<div class="lfm-sub"><span class="dim">mudanças</span><div class="lfm-changes">${changesTxt}</div></div>`;
         }
+        let m6Block = "";
+        if (r.model === "M6") {
+            const m6 = r.m6 || {};
+            const dec = m6.latest_decision || null;
+            let decTxt = '<span class="tiny dim">ainda sem decisões</span>';
+            if (dec) {
+                const acts = Object.entries(dec.actions || {}).map(([coin, a]) => {
+                    const full = a.reason || "";
+                    const short = full.length > 120 ? full.slice(0, 117) + "…" : full;
+                    const conf = a.confidence != null ? " " + fmtNum(100 * a.confidence, 0) + "%" : "";
+                    const watch = a.watching_for
+                        ? `<div class="tiny dim" title="${_lfmEsc(a.watching_for)}">⏳ ${_lfmEsc(a.watching_for.length > 110 ? a.watching_for.slice(0, 107) + "…" : a.watching_for)}</div>`
+                        : "";
+                    return `<div class="lfm-reason" title="${_lfmEsc(full)}"><b>${coin}</b> ${_lfmEsc(a.action || "—")}${conf} — ${_lfmEsc(short)}${watch}</div>`;
+                }).join("");
+                decTxt = `<span class="tiny">${fmtDay(dec.ts_ms)} · ${dec.kind}`
+                    + ` · ${dec.decision_status}${dec.cause ? " · " + _lfmEsc(dec.cause) : ""}`
+                    + (dec.cost_usd != null ? ` · $${fmtNum(dec.cost_usd, 6)}` : "") + `</span>`
+                    + `<div class="lfm-reasons">${acts}</div>`;
+            }
+            const ev = m6.events_today || {count: 0, items: []};
+            const evItems = (ev.items || []).slice(0, 8).map(e =>
+                `<span class="lfm-cause" title="${_lfmEsc(e.detector || "")}${e.cause ? " · " + _lfmEsc(e.cause) : ""}">`
+                + `${fmtDay(e.ts_ms)} ${e.coin} ${_lfmEsc(e.detector || "—")} → ${e.status}</span>`).join("");
+            const evTxt = ev.count
+                ? `<span class="tiny">${ev.count} hoje · ${ev.n_called || 0} chamados · ${ev.n_suppressed || 0} suprimidos · ${ev.n_expired || 0} expirados</span>${evItems}`
+                : '<span class="tiny dim">sem eventos hoje</span>';
+            const dryTxt = m6.dry === true ? '<span class="lfm-warn">dry — sem m6_start.json válido</span>' : "";
+            m6Block = `<div class="lfm-sub"><span class="dim">última decisão</span>${decTxt}</div>`
+                + `<div class="lfm-sub"><span class="dim">eventos</span>${evTxt}</div>`
+                + `<div class="lfm-sub"><span class="dim">custo</span><span class="tiny">hoje $${fmtNum(m6.cost_today_usd || 0, 6)}/$${fmtNum(m6.cost_cap_usd || 0.5, 2)}`
+                + ` · total $${fmtNum(m6.cost_total_usd || 0, 6)}</span>${dryTxt}</div>`;
+        }
         // identity caption in the scan view — for M5 the spec IS the model;
         // for M4 the agent's wait rate is its personality
         let specCaption = "";
@@ -2601,6 +2635,12 @@ function renderLiquidateFunModels(d) {
         }
         if (r.model === "M4" && (r.agent || {}).wait_pct != null) {
             specCaption = `<span class="tiny dim">agente wait ${fmtNum((r.agent || {}).wait_pct, 0)}% · custo hoje $${fmtNum((r.agent || {}).cost_today_usd || 0, 4)}</span>`;
+        }
+        if (r.model === "M6" && (r.m6 || {}).latest_decision) {
+            const cap6 = Object.entries(((r.m6 || {}).latest_decision || {}).actions || {})
+                .filter(([, a]) => a.action && a.action !== "wait")
+                .map(([c, a]) => `${c} ${a.action}`).join(" ");
+            specCaption = `<span class="tiny dim">${cap6 ? _lfmEsc(cap6) : "eventos/flat"} · custo hoje $${fmtNum((r.m6 || {}).cost_today_usd || 0, 4)}</span>`;
         }
 
         return `<div class="lfm-card" data-model="${r.model}">
@@ -2637,6 +2677,7 @@ function renderLiquidateFunModels(d) {
                     <div class="lfm-sub"><span class="dim">24h</span><span class="tiny">sinais ${dec.signals != null ? dec.signals : 0} · entradas ${dec.entries != null ? dec.entries : 0} · no-entry ${dec.no_entry != null ? dec.no_entry : 0} · não-decididos ${dec.not_decided != null ? dec.not_decided : 0}</span>${causesTxt}</div>
                     ${agentBlock}
                     ${m5Block}
+                    ${m6Block}
                     <div class="lfm-sub"><span class="dim">diagnósticos</span><span class="tiny">${diagTxt}</span></div>
                 </div>
             </details>

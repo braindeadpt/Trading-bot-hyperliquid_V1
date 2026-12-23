@@ -886,3 +886,24 @@ trades já fechadas inalterados
 - Nada nesta nota muda sinais, θ, regras de entrada, SL/TP, hold, custos ou
   a regra conservadora SL+TP na mesma vela. Nenhum resultado histórico é
   apagado ou recalculado por esta nota.
+
+## Emenda 5 — 2026-12-23 (M6, antes de qualquer decisão ou trade do modelo)
+
+M6, agente de eventos, aprovado pelo dono; arranque obrigatoriamente em dry
+
+- A especificação completa e vinculativa do M6 fica registada em
+  `notes/liquidatefun-m6-spec-2026-12-23.md`. Essa especificação passa a fazer
+  parte deste preregistro por referência, incluindo os dados, o detector, as
+  acções, a execução, a memória, o custo, o veredicto, a retenção e o arranque.
+- O prompt inicial do agente fica versionado em `prompts/lf_agent_m6_v1.md` e
+  é exactamente o texto do §11 da especificação. O `agent_version` do M6 é o
+  hash do prompt, do schema, dos parâmetros, da versão do pacote e das regras
+  dos §4–§7; qualquer mudança cria uma versão nova.
+- M1–M5 não mudam: nem regras, nem prompts, nem dados, nem horários, nem o
+  `agent_version` do M4. O M6 é um modelo paper adicional, sem chamadas novas
+  à Liquidate.Fun e sem texto vindo da internet no pacote do agente.
+- O arranque é dry: decisões e custo são gravados, mas nenhuma posição abre.
+  O M6 só sai de dry depois de verificação do dry pelo auditor e da existência
+  de `data/liquidatefun/m6_start.json` com `start_date` e `amendment_commit`.
+  Sem esse ficheiro válido fica sempre em dry. Trades fechadas nunca são
+  recalculadas nem reescritas.

@@ -231,7 +231,8 @@ class Recorder:
         # samples / old steps, measures growth, vacuums (owner 2026-12-19)
         lf_dir = self.db_path.parent
         self.retention = RetentionScheduler(
-            self.db_path, lf_dir, lf_dir / "m5" / "m5.db", now_ms=self._now_ms)
+            self.db_path, lf_dir, lf_dir / "m5" / "m5.db",
+            now_ms=self._now_ms, m6_db=lf_dir / "m6" / "m6.db")
 
     # -- db -------------------------------------------------------------------
 

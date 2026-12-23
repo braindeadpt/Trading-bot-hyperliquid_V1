@@ -606,6 +606,51 @@ def test_m5_cost_fail_soft_when_db_missing_or_migrating(tmp_path):
     agent.close()
 
 
+def test_low_credit_alert_sums_m4_m5_and_m6_shared_credit(tmp_path):
+    """M6 uses the same Marin credit: its decision costs must count in the
+    low-credit alert, fail-soft when m6.db is absent/corrupt."""
+    import sqlite3 as _sq
+    seed_world(tmp_path)
+    messages = []
+    client = FakeMarin()
+    agent = LiquidateFunAgent(
+        client, db_path=tmp_path / "paper.db",
+        recorder_db=tmp_path / "recorder.db",
+        prompt_path=Path("prompts/lf_agent_v1.md"),
+        now_ms=lambda: T0 + 5_000,
+        notifier=messages.append,
+        initial_credit_usd=5.05)
+    m6_dir = tmp_path / "m6"
+    m6_dir.mkdir(exist_ok=True)
+    con = _sq.connect(str(m6_dir / "m6.db"))
+    con.execute("CREATE TABLE lf_m6_decisions (cost_usd REAL)")
+    con.execute("INSERT INTO lf_m6_decisions VALUES (4.9)")
+    con.commit()
+    con.close()
+    assert agent._m6_cost_usd() == 4.9
+    agent.decide_once()
+    assert len(messages) == 1
+    assert "M4+M5+M6" in messages[0] and "M6 4.9" in messages[0]
+    agent.close()
+
+
+def test_m6_cost_fail_soft_when_db_missing_or_migrating(tmp_path):
+    seed_world(tmp_path)
+    agent = LiquidateFunAgent(
+        FakeMarin(), db_path=tmp_path / "paper.db",
+        recorder_db=tmp_path / "recorder.db",
+        prompt_path=Path("prompts/lf_agent_v1.md"),
+        now_ms=lambda: T0 + 5_000,
+        notifier=lambda m: None,
+        initial_credit_usd=5.0)
+    assert agent._m6_cost_usd() == 0.0
+    m6_dir = tmp_path / "m6"
+    m6_dir.mkdir(exist_ok=True)
+    (m6_dir / "m6.db").write_bytes(b"not a sqlite database")
+    assert agent._m6_cost_usd() == 0.0
+    agent.close()
+
+
 def test_agent_module_imports_no_orders_or_execution_client():
     tree = ast.parse(Path("src/research/liquidatefun/agent.py").read_text(encoding="utf-8"))
     imported = []

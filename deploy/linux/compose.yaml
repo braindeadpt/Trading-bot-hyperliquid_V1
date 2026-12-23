@@ -249,6 +249,23 @@ services:
     container_name: hl-lf-m5
     command: python -u -X utf8 scripts/research/run_liquidatefun_m5.py
 
+  # Liquidate.Fun M6 (Emenda 5, 2026-12-23): event-driven agent. TWO loops in
+  # one process: (1) minute vigil — compact public-HL metrics, deterministic
+  # SL/TP/hold through paper.py, percentile detector; never calls Marin;
+  # (2) decisions — regular 5-minute slots plus queued events, one Marin call
+  # at a time. Zero Liquidate.Fun API calls (public HL REST only), zero real
+  # orders. Writes only m6/m6.db plus shared paper-ledger rows model='M6'.
+  # Dry forever without the owner-written data/liquidatefun/m6_start.json.
+  #
+  # DEPLOY PREPARED, NOT EXECUTED — after lf-paper/lf-agent/lf-m5 are healthy:
+  #   docker compose -f deploy/linux/compose.yaml build lf-m6
+  #   docker compose -f deploy/linux/compose.yaml run --rm lf-m6   #     python -u -X utf8 scripts/research/run_liquidatefun_m6.py --once  # smoke, zero Marin
+  #   docker compose -f deploy/linux/compose.yaml up -d lf-m6
+  lf-m6:
+    <<: [*base, *limits-medium]
+    container_name: hl-lf-m6
+    command: python -u -X utf8 scripts/research/run_liquidatefun_m6.py
+
   # pm2 cron jobs -> aligned sleep loops via src.utils.cron_loop
   # watchdogs = 45 */6 * * * | overnight = 0 5 * * * | backup-monthly ~30d (restic e o backup real)
   watchdogs:

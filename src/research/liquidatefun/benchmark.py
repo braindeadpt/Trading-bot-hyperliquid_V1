@@ -70,7 +70,7 @@ MIN_N_INDEP = 30
 # UTC hour; M4 is a 15-minute agent slot; M1/M2 use the base 5-minute grid.
 # M5 specs carry their own cadence (multiple of 5); 5 is the conservative
 # fallback when an old trade's spec hash is unavailable.
-_MODEL_CADENCE_MIN = {"M1": 5, "M2": 5, "M3": 60, "M4": 15, "M5": 5}
+_MODEL_CADENCE_MIN = {"M1": 5, "M2": 5, "M3": 60, "M4": 15, "M5": 5, "M6": 5}
 _M3_OFFSET_MIN = 5
 
 
@@ -142,7 +142,22 @@ def _exit_reason_counts() -> Dict[str, int]:
     return {"sl": 0, "tp": 0, "time": 0, "unresolved": 0, "no_entry_price": 0}
 
 
-def _trade_exit_params(trade: Dict[str, Any]) -> Tuple[float, float, int]:
+def m6_replica_hold_ms(trade: Dict[str, Any]) -> int:
+    """Maximum replica hold for M6 under the Emenda-5 timing rule.
+
+    An agent-closed real trade bounds replicas to the real duration;
+    every other exit kind keeps the fixed 8h maximum hold.
+    """
+    if str(trade.get("exit_reason") or "") == "agent":
+        return max(0, int(trade.get("exit_ts_ms") or 0) - int(trade.get("entry_ts_ms") or 0))
+    try:
+        hold = int(trade.get("hold_ms") or 0)
+    except (TypeError, ValueError):
+        hold = 0
+    return hold if hold > 0 else int(8 * HOUR_MS)
+
+
+def _trade_exit_params(trade: Dict[str, Any], model: Optional[str] = None) -> Tuple[float, float, int]:
     """(sl_pct, tp_pct, hold_ms) frozen into the real trade at entry.
 
     The ledger stores absolute SL/TP prices plus the hold. The percentages are
@@ -178,7 +193,9 @@ def _trade_exit_params(trade: Dict[str, Any]) -> Tuple[float, float, int]:
     except (TypeError, ValueError):
         hold_ms = 0
     if hold_ms <= 0:
-        hold_ms = int(TIME_EXIT_H * HOUR_MS)
+        hold_ms = int((8 if model == "M6" else TIME_EXIT_H) * HOUR_MS)
+    if model == "M6":
+        hold_ms = m6_replica_hold_ms(trade)
     return sl_pct, tp_pct, hold_ms
 
 
@@ -276,7 +293,8 @@ class RandomBenchmark:
     def _replica_pnl(self, trade: Dict[str, Any], side: str, entry_ts: int,
                      entry_mid: Optional[float],
                      series: Tuple[List[int], List[float], List[float], List[float]],
-                     entry_price_fallback: bool = False
+                     entry_price_fallback: bool = False,
+                     model: Optional[str] = None
                      ) -> Tuple[Optional[float], Dict[str, Any]]:
         """Replay one replica trade through the ledger's own exit function.
 
@@ -291,7 +309,7 @@ class RandomBenchmark:
             return None, diag
         entry_fill = entry_fill_price(float(entry_mid), side)
         qty = NOTIONAL_USD / entry_fill
-        sl_pct, tp_pct, hold_ms = _trade_exit_params(trade)
+        sl_pct, tp_pct, hold_ms = _trade_exit_params(trade, model=model)
         scan_position = {
             "entry_ts_ms": int(entry_ts),
             "side": side,
@@ -361,7 +379,7 @@ class RandomBenchmark:
 
     # -- replica constructors -------------------------------------------------
 
-    def _b1_replicas(self, trades: List[Dict[str, Any]],
+    def _b1_replicas(self, model: str, trades: List[Dict[str, Any]],
                      candles: Dict[str, Tuple[List[int], List[float], List[float], List[float]]],
                      seed: int, n_replicas: int) -> Tuple[List[float], Dict[str, Any]]:
         replica_pfs: List[float] = []
@@ -378,7 +396,8 @@ class RandomBenchmark:
                     entry_mid = None
                 series = candles.get(t["symbol"], ([], [], [], []))
                 pnl, d = self._replica_pnl(
-                    t, side, int(t["entry_ts_ms"]), entry_mid, series)
+                    t, side, int(t["entry_ts_ms"]), entry_mid, series,
+                    model=model)
                 if d["entry_price_fallback"]:
                     diag["n_entry_price_fallback"] += 1
                 if d["unresolved"]:
@@ -403,7 +422,7 @@ class RandomBenchmark:
         n_fallback = 0
         for t in trades:
             entry = int(t["entry_ts_ms"])
-            _sl_pct, _tp_pct, hold_ms = _trade_exit_params(t)
+            _sl_pct, _tp_pct, hold_ms = _trade_exit_params(t, model=model)
             latest_start = int(window_end) - hold_ms
             cadence = self._cadence_minutes(model, t)
             slots = valid_entry_slots(model, window_start, latest_start,
@@ -438,7 +457,7 @@ class RandomBenchmark:
                 entry_mid = entry_close
                 pnl, d = self._replica_pnl(
                     t, side, entry_ts, entry_mid, series,
-                    entry_price_fallback=False)
+                    entry_price_fallback=False, model=model)
                 if d["entry_price_fallback"]:
                     diag["n_entry_price_fallback"] += 1
                 if d["unresolved"]:
@@ -492,7 +511,7 @@ class RandomBenchmark:
         seed_b1 = int(hashlib.sha256((seed_material + ":B1").encode()).hexdigest()[:16], 16)
         seed_b2 = int(hashlib.sha256((seed_material + ":B2").encode()).hexdigest()[:16], 16)
 
-        b1_pfs, b1_diag = self._b1_replicas(trades, candles, seed_b1, n_replicas)
+        b1_pfs, b1_diag = self._b1_replicas(model, trades, candles, seed_b1, n_replicas)
         b2_pfs, b2_diag = self._b2_replicas(
             model, trades, candles, b2_window_start, window_end, seed_b2, n_replicas)
 
@@ -636,7 +655,7 @@ def run_model_benchmark(ledger: PaperLedger, recorder_db: Path, bot_db: Path,
 
 
 def run_and_persist_benchmarks(ledger: PaperLedger, recorder_db: Path, bot_db: Path,
-                               *, models: Tuple[str, ...] = ("M1", "M2", "M3", "M4", "M5"),
+                               *, models: Tuple[str, ...] = ("M1", "M2", "M3", "M4", "M5", "M6"),
                                start_path: Path = EXPERIMENT_START_PATH,
                                m5_db: Optional[Path] = None,
                                n_replicas: int = N_REPLICAS,
