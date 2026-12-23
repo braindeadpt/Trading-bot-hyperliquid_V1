@@ -145,6 +145,19 @@ def _open_page(browser, base, width=1440):
     return page
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _restore_lf_dir():
+    """boot_server assigns ``pt._LF_DIR`` directly — the Flask app reads it
+    per request, so it cannot be monkeypatched around a single boot. That
+    direct assignment must not leak past this module: the fixture LF data
+    (LF-M4 ETH trades) otherwise pollutes later battery tests that read the
+    real path, e.g. ``test_feed_labels_each_arm``."""
+    import src.research.paper_trades as pt
+    prev = pt._LF_DIR
+    yield
+    pt._LF_DIR = prev
+
+
 @pytest.fixture(scope="module")
 def lf_fixture():
     from dash_screenshot_harness import build_fixture_lf_dir
