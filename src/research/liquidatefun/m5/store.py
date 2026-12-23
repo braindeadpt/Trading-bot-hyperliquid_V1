@@ -184,6 +184,19 @@ class M5Store:
              justification, sources_json, backtest_json, pitfalls_json, cause))
         self.connect().commit()
 
+    def restage_spec(self, sha256: str, spec_json: str, name: Optional[str],
+                     proposed_ts_ms: int, session_uuid: Optional[str],
+                     justification: Optional[str], sources_json: Optional[str],
+                     backtest_json: Optional[str], pitfalls_json: Optional[str]) -> None:
+        self.connect().execute(
+            "UPDATE lf_m5_specs SET spec_json=?, name=?, status='pending',"
+            " proposed_ts_ms=?, effective_ts_ms=NULL, session_uuid=?,"
+            " justification=?, sources_json=?, backtest_json=?, pitfalls_json=?,"
+            " cause=NULL WHERE sha256=?",
+            (spec_json, name, int(proposed_ts_ms), session_uuid, justification,
+             sources_json, backtest_json, pitfalls_json, sha256))
+        self.connect().commit()
+
     def set_spec_status(self, sha256: str, status: str,
                         effective_ts_ms: Optional[int] = None,
                         cause: Optional[str] = None) -> None:

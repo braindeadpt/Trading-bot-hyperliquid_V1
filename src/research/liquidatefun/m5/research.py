@@ -123,6 +123,7 @@ def persisted_tool_excerpt(name: str, result: Dict[str, Any]) -> str:
 ASSISTANT_TEXT_CHARS = 6_000
 
 STARTUP_READING_DOCS = ("strategy_audit", "research_backlog", "agents_md", "prereg")
+STARTUP_READING_META_KEY = "startup_reading_completed"
 RITONCHAIN_BASE = "raw.githubusercontent.com/RitOnchain/awesome-claude-trading/main/backtesting"
 STARTUP_URLS = {
     "pitfalls": f"https://{RITONCHAIN_BASE}/pitfalls.md",
@@ -369,6 +370,12 @@ class ResearchSession:
                     self._reading_done.add("web:pitfalls")
                 if "checklist" in url:
                     self._reading_done.add("web:checklist")
+        if (self.kind == "startup" and not self._reading_missing()
+                and self.store.meta_get(STARTUP_READING_META_KEY) is None):
+            self.store.meta_set(
+                STARTUP_READING_META_KEY,
+                json.dumps({"session_uuid": self.uuid, "ts_ms": self._now_ms()},
+                           ensure_ascii=False))
 
     def _reading_missing(self) -> List[str]:
         need = {f"doc:{d}" for d in STARTUP_READING_DOCS} | {"web:pitfalls", "web:checklist"}
@@ -699,9 +706,19 @@ class ResearchLoop:
         2026-12-19: the image lacked docs//notes/AGENTS.md, every read_doc
         failed doc_missing, the session burned 30 steps and still counted as
         'done' under the old COUNT(*) rule."""
+        if self.store.meta_get(STARTUP_READING_META_KEY) is not None:
+            return True
         rows = self.store.connect().execute(
             "SELECT session_uuid FROM lf_m5_sessions WHERE kind='startup'").fetchall()
-        return any(self._reading_completed(str(r["session_uuid"])) for r in rows)
+        for row in rows:
+            session_uuid = str(row["session_uuid"])
+            if self._reading_completed(session_uuid):
+                self.store.meta_set(
+                    STARTUP_READING_META_KEY,
+                    json.dumps({"session_uuid": session_uuid,
+                                "harvested_from_steps": True}, ensure_ascii=False))
+                return True
+        return False
 
     def _reading_completed(self, session_uuid: str) -> bool:
         rows = self.store.connect().execute(

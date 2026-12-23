@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..paper import canonical_candle_rows
 from ..models import (
     FRESHNESS_CARRY_AGENT_MS,
     FRESHNESS_HL_ORDERS_MS,
@@ -196,9 +197,7 @@ class SqlFeatureSource(FeatureSource):
                 "SELECT timestamp_ms, open, high, low, close, volume"
                 " FROM candles_1m WHERE symbol=? AND timestamp_ms>=? AND timestamp_ms<?"
                 " ORDER BY timestamp_ms", (coin, from_ms, to_ms)).fetchall()
-            return [(int(r["timestamp_ms"]), float(r["open"]), float(r["high"]),
-                     float(r["low"]), float(r["close"]), float(r["volume"]))
-                    for r in rows]
+            return canonical_candle_rows(rows)
         except sqlite3.Error:
             return []
 
@@ -218,7 +217,7 @@ class MemoryFeatureSource(FeatureSource):
 
     def load_candles(self, coin: str,
                      rows: List[Tuple[int, float, float, float, float, float]]) -> None:
-        self.candle_rows[coin] = sorted(rows, key=lambda r: r[0])
+        self.candle_rows[coin] = canonical_candle_rows(rows)
         self._candle_ts[coin] = [r[0] for r in self.candle_rows[coin]]
 
     def _ts_cache(self, rows: List[Tuple[int, int, Dict[str, Any]]]) -> List[int]:
