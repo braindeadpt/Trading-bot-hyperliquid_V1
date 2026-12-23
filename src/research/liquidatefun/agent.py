@@ -496,6 +496,24 @@ class LiquidateFunAgent:
                 "input_uncompressed_bytes": assembled.uncompressed_bytes,
                 "input_compressed_bytes": assembled.compressed_bytes}
 
+    def _m6_cost_usd(self) -> float:
+        """M6's share of the shared Marin credit — lf_m6_decisions lives in
+        m6/m6.db. Same fail-soft contract as M5: absent/corrupt/migrating DB
+        yields 0.0 rather than blocking decisions or fabricating an alert."""
+        try:
+            m6_db = self.db_path.parent / "m6" / "m6.db"
+            if not m6_db.exists():
+                return 0.0
+            con = sqlite3.connect(f"file:{m6_db}?mode=ro", uri=True, timeout=2.0)
+            try:
+                row = con.execute(
+                    "SELECT COALESCE(SUM(cost_usd),0) FROM lf_m6_decisions").fetchone()
+                return float(row[0] or 0.0)
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return 0.0
+
     def _m5_cost_usd(self) -> float:
         """M5's share of the shared Marin credit — lf_m5_sessions lives in
         m5/m5.db, a separate database the agent does not own. Fail-soft by
@@ -529,7 +547,8 @@ class LiquidateFunAgent:
             return
         m4_cost = self.cumulative_cost_usd()
         m5_cost = self._m5_cost_usd()
-        total_cost = m4_cost + m5_cost
+        m6_cost = self._m6_cost_usd()
+        total_cost = m4_cost + m5_cost + m6_cost
         remaining = float(self._initial_credit_usd) - total_cost
         if remaining >= LOW_CREDIT_ALERT_USD:
             return
@@ -538,10 +557,10 @@ class LiquidateFunAgent:
         row = con.execute("SELECT value FROM lf_agent_meta WHERE key='credit_alert_day'").fetchone()
         if row is not None and row["value"] == day:
             return
-        message = (f"Liquidate.Fun M4+M5: crédito Marin estimado "
+        message = (f"Liquidate.Fun M4+M5+M6: crédito Marin estimado "
                    f"{remaining:.4f} USD (< {LOW_CREDIT_ALERT_USD:.2f} USD); "
                    f"custo acumulado {total_cost:.6f} USD"
-                   f" (M4 {m4_cost:.4f} + M5 {m5_cost:.4f})")
+                   f" (M4 {m4_cost:.4f} + M5 {m5_cost:.4f} + M6 {m6_cost:.4f})")
         try:
             self._notifier(message)
             con.execute("INSERT OR REPLACE INTO lf_agent_meta (key,value) VALUES ('credit_alert_day',?)",

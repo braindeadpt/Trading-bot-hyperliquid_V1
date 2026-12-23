@@ -1493,7 +1493,7 @@ def _collapse_rebalance_batches(rows: List[Dict[str, Any]]
 # the freshest recorded HL mids, so open-position unrealized PnL is marked
 # from the same reproducible input the daemon uses — never from a live API.
 
-_LF_MODEL_ORDER: Tuple[str, ...] = ("M1", "M2", "M3", "M4", "M5")
+_LF_MODEL_ORDER: Tuple[str, ...] = ("M1", "M2", "M3", "M4", "M5", "M6")
 _LF_STALE_MS = 15 * 60_000
 
 
@@ -2058,8 +2058,133 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
         m5 = _lf_m5_stats(now_ms)
         m5["trade_versions"] = versions
         card["m5"] = m5
+    if model == "M6":
+        versions = sorted({str(t.get("agent_version") or "sem versão")[:12]
+                           for t in trades})
+        m6 = _lf_m6_stats(now_ms)
+        m6["trade_versions"] = versions
+        card["m6"] = m6
     _mark_apy_reliability(card)
     return card
+
+
+def _lf_m6_stats(now_ms: int) -> Dict[str, Any]:
+    """Read-only M6 agent card fragment (Emenda 5): latest decision with
+    per-coin action/reason/watching_for, today's detector events with their
+    gate outcomes, Marin cost today/total against the 0.50 USD/day cap and
+    the benchmark verdict when written. m6.db missing or partial degrades
+    per fragment — never raises into the dashboard."""
+    try:
+        from src.research.liquidatefun.m6.store import DAILY_COST_CAP_USD as cost_cap  # noqa: PLC0415 — lazy import keeps the panel independent of m6 import health
+    except Exception:  # noqa: BLE001 — the fragment never raises into the dashboard
+        cost_cap = 0.50
+    out: Dict[str, Any] = {
+        "available": False,
+        "latest_decision": None,
+        "events_today": {"count": 0, "n_called": 0, "n_suppressed": 0,
+                         "n_triggered": 0, "n_expired": 0, "items": []},
+        "cost_today_usd": 0.0, "cost_total_usd": 0.0,
+        "cost_cap_usd": cost_cap,
+        "benchmark": None, "dry": None,
+    }
+    m6_path = _LF_DIR / "m6" / "m6.db"
+    con = _ro(m6_path)
+    if con is not None:
+        try:
+            row = con.execute(
+                "SELECT * FROM lf_m6_decisions ORDER BY id DESC LIMIT 1").fetchone()
+            if row is not None:
+                actions: Dict[str, Any] = {}
+                try:
+                    actions = json.loads(row["final_actions_json"] or "{}")
+                except Exception:
+                    pass
+                out["latest_decision"] = {
+                    "ts_ms": int(row["ts_ms"]),
+                    "kind": row["kind"],
+                    "decision_status": row["decision_status"],
+                    "cause": row["cause"],
+                    "cost_usd": row["cost_usd"],
+                    "data_ts_ms": row["data_ts_ms"],
+                    "actions": actions,
+                }
+            day = datetime.fromtimestamp(now_ms / 1000, timezone.utc).strftime("%Y-%m-%d")
+            day_start_ms = int(datetime.fromisoformat(day).replace(
+                tzinfo=timezone.utc).timestamp() * 1000)
+            items: List[Dict[str, Any]] = []
+            counts = {"count": 0, "n_called": 0, "n_suppressed": 0,
+                      "n_triggered": 0, "n_expired": 0}
+            try:
+                # the day's counts come from an unlimited aggregate — the
+                # LIMIT below caps only the rows fetched for display
+                agg = con.execute(
+                    "SELECT status, COUNT(*) n FROM lf_m6_events WHERE ts_ms>=?"
+                    " GROUP BY status", (day_start_ms,)).fetchall()
+                for arow in agg:
+                    status = str(arow[0] or "")
+                    n = int(arow[1] or 0)
+                    counts["count"] += n
+                    key = f"n_{status}"
+                    if key in counts:
+                        counts[key] += n
+                evrows = con.execute(
+                    "SELECT * FROM lf_m6_events WHERE ts_ms>=? ORDER BY ts_ms DESC"
+                    " LIMIT 40", (day_start_ms,)).fetchall()
+                for ev in evrows:
+                    items.append({
+                        "ts_ms": int(ev["ts_ms"]), "coin": ev["coin"],
+                        "detector": ev["cause"], "status": str(ev["status"] or ""),
+                        "cause": ev["status_detail"],
+                        "decision_id": ev["decision_id"],
+                    })
+            except sqlite3.Error:
+                pass
+            counts["items"] = items
+            out["events_today"] = counts
+            try:
+                c = con.execute(
+                    "SELECT COALESCE(SUM(cost_usd),0) FROM lf_m6_decisions"
+                    " WHERE day=?", (day,)).fetchone()
+                out["cost_today_usd"] = round(float(c[0] or 0.0), 8)
+            except sqlite3.Error:
+                pass
+            try:
+                c = con.execute(
+                    "SELECT COALESCE(SUM(cost_usd),0) FROM lf_m6_decisions").fetchone()
+                out["cost_total_usd"] = round(float(c[0] or 0.0), 8)
+            except sqlite3.Error:
+                pass
+            try:
+                meta = con.execute(
+                    "SELECT value FROM lf_m6_meta WHERE key='final_benchmark'").fetchone()
+                if meta:
+                    bench = json.loads(meta["value"])
+                    out["benchmark"] = _json_safe_nonfinite({
+                        "verdict": bench.get("verdict"),
+                        "cause": bench.get("cause"),
+                        "real_pf": bench.get("real_pf"),
+                        "p99": bench.get("p99"),
+                        "p95": bench.get("p95"),
+                        "percentile_of_real": bench.get("percentile_of_real"),
+                        "n_replicas": bench.get("n_replicas"),
+                        "n_indep": bench.get("n_indep"),
+                        "b1": bench.get("b1"),
+                        "b2": bench.get("b2"),
+                    })
+            except (sqlite3.Error, json.JSONDecodeError):
+                pass
+            out["available"] = True
+        except sqlite3.Error as exc:
+            logger.warning("m6 stats degraded: %s", type(exc).__name__)
+        finally:
+            con.close()
+    # dry state — m6_start.json is the owner gate, independent of the DB
+    try:
+        from src.research.liquidatefun.m6.engine import m6_started  # noqa: PLC0415
+        out["dry"] = not m6_started(_LF_DIR / "m6_start.json", now_ms)
+    except Exception:  # noqa: BLE001
+        out["dry"] = None
+    return out
 
 
 def _lf_m5_spec_readable(spec: Dict[str, Any], sha: str,

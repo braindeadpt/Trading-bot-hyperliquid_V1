@@ -38,7 +38,7 @@ DBS="$LIVE_DB $SHADOW_DBS"
 # Liquidate.Fun experiment DBs — optional: backed up when present. The
 # experiment is time-boxed, so unlike the shadow ledgers a missing LF DB
 # is a skip, never a failure. m5 lives in its own subdirectory.
-for lfdb in "$HL_DATA/liquidatefun/recorder.db" "$HL_DATA/liquidatefun/paper.db" "$HL_DATA/liquidatefun/m5/m5.db"; do
+for lfdb in "$HL_DATA/liquidatefun/recorder.db" "$HL_DATA/liquidatefun/paper.db" "$HL_DATA/liquidatefun/m5/m5.db" "$HL_DATA/liquidatefun/m6/m6.db"; do
     if [ -f "$lfdb" ]; then
         DBS="$DBS $lfdb"
     fi
@@ -86,7 +86,7 @@ done
 
 # Liquidate.Fun experiment state snapshots (small JSONs the daemon and
 # models need to reconstruct their exact operating point after a restore)
-for j in api_budget.json thetas.json experiment_start.json; do
+for j in api_budget.json thetas.json experiment_start.json m6_start.json; do
     if [ -f "$HL_DATA/liquidatefun/$j" ]; then
         cp -p "$HL_DATA/liquidatefun/$j" "$STAGING/lf-$j"
     fi

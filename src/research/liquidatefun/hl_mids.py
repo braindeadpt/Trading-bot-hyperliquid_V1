@@ -27,15 +27,18 @@ class HlMidsError(Exception):
     """Network/parse failure — the caller records a failed cycle row."""
 
 
-def fetch_all_mids(timeout_s: float = DEFAULT_TIMEOUT_S,
-                   opener=None) -> Dict[str, float]:
-    """One allMids POST. Returns ``{coin: mid}`` as floats.
+def post_info(body: Dict[str, object], timeout_s: float = DEFAULT_TIMEOUT_S,
+              opener=None) -> tuple[object, int]:
+    """One public ``/info`` POST. Returns ``(payload, wire_bytes)``.
 
-    Raises HlMidsError on any transport/parse failure — never returns
-    partial or invented data. ``opener`` is injectable for tests.
+    The request type is constructed inside process memory by trusted callers;
+    the URL is a module constant and the endpoint needs no key. Raises
+    HlMidsError on any transport/parse failure — never returns partial or
+    invented data. ``opener`` is injectable for tests.
     """
+    raw_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(  # audit-ok: AUDIT-003 — api.hyperliquid.xyz allowlisted (audit.py); fixed module constant, public endpoint, never caller-controlled
-        HL_INFO_URL, data=ALLMIDS_BODY,
+        HL_INFO_URL, data=raw_body,
         headers={"Content-Type": "application/json"}, method="POST")
     open_fn = opener or urllib.request.urlopen  # audit-ok: AUDIT-003 — api.hyperliquid.xyz is allowlisted (audit.py:196); fixed module constant, never caller-controlled
     try:
@@ -49,6 +52,13 @@ def fetch_all_mids(timeout_s: float = DEFAULT_TIMEOUT_S,
         payload = json.loads(raw.decode("utf-8"))
     except Exception as exc:
         raise HlMidsError(f"json: {type(exc).__name__}") from exc
+    return payload, len(raw)
+
+
+def fetch_all_mids(timeout_s: float = DEFAULT_TIMEOUT_S,
+                   opener=None) -> Dict[str, float]:
+    """One allMids POST. Returns ``{coin: mid}`` as floats."""
+    payload, _wire_bytes = post_info({"type": "allMids"}, timeout_s, opener)
     if not isinstance(payload, dict):
         raise HlMidsError("payload not a dict")
     out: Dict[str, float] = {}

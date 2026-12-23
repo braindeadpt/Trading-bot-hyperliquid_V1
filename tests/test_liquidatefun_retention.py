@@ -377,3 +377,126 @@ def test_startup_done_survives_step_retention(world):
     assert rep["deleted"]["lf_m5_steps"] == 6
     assert store.connect().execute("SELECT COUNT(*) FROM lf_m5_steps").fetchone()[0] == 0
     assert loop.startup_done() is True
+
+
+class TestM6Retention:
+    def test_m6_metrics_older_than_7d_deleted_newer_kept(self, world):
+        from src.research.liquidatefun.m6.store import M6Store
+        m6_dir = world["lf_dir"] / "m6"
+        m6_dir.mkdir(exist_ok=True)
+        m6_path = m6_dir / "m6.db"
+        store = M6Store(m6_path)
+        store.insert_metric(ts_ms=T0 - 8 * DAY_MS, coin="BTC", mid=1.0)
+        store.insert_metric(ts_ms=T0 - 6 * DAY_MS, coin="BTC", mid=1.0)
+        store.insert_metric(ts_ms=T0 - 1000, coin="BTC", mid=1.0)
+        rep = run_retention(world["rec_path"], world["m5_path"], world["lf_dir"], T0,
+                            m6_db=m6_path)
+        assert rep["deleted"]["lf_m6_metrics_minute"] == 1
+        n = store.connect().execute("SELECT COUNT(*) FROM lf_m6_metrics_minute").fetchone()[0]
+        assert n == 2
+        assert "m6.db" in rep["vacuumed"]
+        store.close()
+
+    def test_m6_decision_packages_slimmed_after_14d_but_evidence_stays(self, world):
+        from src.research.liquidatefun.m6.store import M6Store
+        m6_dir = world["lf_dir"] / "m6"
+        m6_dir.mkdir(exist_ok=True)
+        m6_path = m6_dir / "m6.db"
+        store = M6Store(m6_path)
+        old_id = store.insert_decision(
+            ts_ms=T0 - 15 * DAY_MS, kind="regular", decision_key="old",
+            day="2026-01-01", agent_version="v", input_hash="hash-old",
+            input_payload={"secret": "x" * 5000}, raw_response={"raw": "big"},
+            final_actions={"BTC": {"action": "wait", "reason": "keep me"}},
+            decision_status="decided", cost_usd=0.01, call_attempted=1,
+            reasoning="large reasoning")
+        new_id = store.insert_decision(
+            ts_ms=T0 - 1000, kind="regular", decision_key="new",
+            day="2026-01-02", agent_version="v", input_hash="hash-new",
+            input_payload={"fresh": True}, raw_response={"raw": "fresh"},
+            final_actions={"BTC": {"action": "wait", "reason": "fresh"}},
+            decision_status="decided", cost_usd=0.01, call_attempted=1,
+            reasoning="fresh reasoning")
+        rep = run_retention(world["rec_path"], world["m5_path"], world["lf_dir"], T0,
+                            m6_db=m6_path)
+        assert rep["deleted"]["lf_m6_decision_packages"] == 1
+        old = store.connect().execute(
+            "SELECT * FROM lf_m6_decisions WHERE id=?", (old_id,)).fetchone()
+        new = store.connect().execute(
+            "SELECT * FROM lf_m6_decisions WHERE id=?", (new_id,)).fetchone()
+        assert old["input_zlib"] is None
+        assert old["raw_response_json"] is None
+        assert old["reasoning"] is None
+        assert old["input_hash"] == "hash-old"
+        assert old["cost_usd"] == pytest.approx(0.01)
+        assert "keep me" in old["final_actions_json"]
+        assert new["input_zlib"] is not None
+        assert new["raw_response_json"] is not None
+        store.close()
+
+    def test_m6_subdirectory_counts_as_lf_owned_storage(self, tmp_path):
+        lf = tmp_path / "liquidatefun"
+        (lf / "m6").mkdir(parents=True)
+        (lf / "m6" / "blob.bin").write_bytes(b"x" * 1000)
+        sizes = ret.lf_storage_bytes(lf)
+        assert sizes["owned_bytes"] >= 1000
+        assert sizes["foreign_bytes"] == 0
+
+    def test_m6_100mb_own_cap_trims_oldest_metrics_never_evidence(self, world, monkeypatch):
+        """Spec §10: m6 has its own 100 MB cap inside the experiment's 500 MB.
+        Enforcement trims the oldest minute metrics (ephemeral by design) and
+        never touches decisions/events/evidence."""
+        from src.research.liquidatefun.m6.store import M6Store
+        m6_dir = world["lf_dir"] / "m6"
+        m6_dir.mkdir(exist_ok=True)
+        m6_path = m6_dir / "m6.db"
+        store = M6Store(m6_path)
+        # recent metrics — inside the 7d window, so time-based sweep keeps them
+        for i in range(50):
+            store.insert_metric(ts_ms=T0 - i * 60_000 - 1000, coin="BTC", mid=1.0)
+        dec_id = store.insert_decision(
+            ts_ms=T0 - 1000, kind="regular", decision_key="k1", day="2026-01-02",
+            agent_version="v", input_hash="h", input_payload={"a": 1},
+            raw_response=None, final_actions={"BTC": {"action": "wait"}},
+            decision_status="decided", cost_usd=0.001, call_attempted=1)
+        ev_id = store.insert_event(T0 - 1000, "BTC", "multi_p99", {}, status="triggered")
+        store.close()
+
+        # force the cap to nearly zero so enforcement triggers on any content
+        monkeypatch.setattr(ret, "M6_CAP_BYTES", 1)
+        rep = run_retention(world["rec_path"], world["m5_path"], world["lf_dir"], T0,
+                            m6_db=m6_path)
+        assert rep["deleted"]["lf_m6_cap_metrics"] >= 1
+        con = sqlite3.connect(str(m6_path))
+        try:
+            n_metrics = con.execute("SELECT COUNT(*) FROM lf_m6_metrics_minute").fetchone()[0]
+            n_dec = con.execute("SELECT COUNT(*) FROM lf_m6_decisions").fetchone()[0]
+            n_ev = con.execute("SELECT COUNT(*) FROM lf_m6_events").fetchone()[0]
+        finally:
+            con.close()
+        assert n_metrics < 50           # trimmed
+        assert n_dec == 1               # evidence never trimmed
+        assert n_ev == 1                # events never trimmed
+        assert rep.get("m6_over_cap") is True or rep["deleted"]["lf_m6_cap_metrics"] > 0
+
+
+class TestM6HlRequestsRetention:
+    """PR #62 owner audit point 6 — lf_m6_hl_requests rows are ephemeral
+    request accounting: 7-day retention, same as minute metrics."""
+
+    def test_hl_requests_older_than_7d_deleted_newer_kept(self, world):
+        from src.research.liquidatefun.m6.store import M6Store
+        m6_dir = world["lf_dir"] / "m6"
+        m6_dir.mkdir(exist_ok=True)
+        m6_path = m6_dir / "m6.db"
+        store = M6Store(m6_path)
+        store.record_hl_request(T0 - 8 * DAY_MS, "l2Book", "BTC", "ok", 100, 2.0)
+        store.record_hl_request(T0 - 6 * DAY_MS, "l2Book", "BTC", "ok", 100, 2.0)
+        store.record_hl_request(T0 - 1000, "allMids", None, "ok", 50, 1.0)
+        rep = run_retention(world["rec_path"], world["m5_path"], world["lf_dir"], T0,
+                            m6_db=m6_path)
+        assert rep["deleted"]["lf_m6_hl_requests"] == 1
+        n = store.connect().execute(
+            "SELECT COUNT(*) FROM lf_m6_hl_requests").fetchone()[0]
+        assert n == 2
+        store.close()

@@ -62,6 +62,10 @@ class StoragePathError(RuntimeError):
     showed how much damage a mis-scoped measurement does in both directions."""
 
 
+#: M6 own cap (spec §10): 100 MB inside the experiment's 500 MB. Only
+#: ephemeral minute metrics are ever trimmed to enforce it — evidence never.
+M6_CAP_BYTES = 100 * 1024 * 1024
+
 #: Subdirectories the experiment itself writes inside data/liquidatefun.
 #: Everything else at depth >= 1 is FOREIGN material (owner/ops copies such
 #: as the snap3/ pre-emenda database backup) — visible in reports, but it
@@ -69,7 +73,7 @@ class StoragePathError(RuntimeError):
 #: the diet the experiment controls; host disk protection is disk_guard's
 #: job, not this module's. If future code writes a new subdirectory, it must
 #: be added here deliberately — the frozen-experiment way.
-LF_OWNED_SUBDIRS = frozenset({"m5", "probe", "calibration"})
+LF_OWNED_SUBDIRS = frozenset({"m5", "m6", "probe", "calibration"})
 
 
 def resolve_lf_dir(lf_dir: Path) -> Path:
@@ -208,6 +212,63 @@ def sweep_recorder(con: sqlite3.Connection, now_ms: int) -> Dict[str, int]:
     return {"raw_samples": int(cur.rowcount if cur.rowcount is not None else 0)}
 
 
+def sweep_m6(con: sqlite3.Connection, now_ms: int) -> Dict[str, int]:
+    """M6 data diet: minute metrics older than 7 days go; complete
+    decision packages older than 14 days are slimmed, never deleted.
+    Hash/action/reason/cost/decision rows remain permanent evidence.
+    """
+    metric_cutoff = now_ms - RAW_SAMPLE_KEEP_MS
+    package_cutoff = now_ms - STEP_KEEP_MS
+    cur = con.execute(
+        "DELETE FROM lf_m6_metrics_minute WHERE ts_ms < ?", (metric_cutoff,))
+    n_metrics = int(cur.rowcount if cur.rowcount is not None else 0)
+    cur = con.execute(
+        "UPDATE lf_m6_decisions SET input_zlib=NULL, raw_response_json=NULL,"
+        " reasoning=NULL WHERE ts_ms < ? AND (input_zlib IS NOT NULL"
+        " OR raw_response_json IS NOT NULL OR reasoning IS NOT NULL)",
+        (package_cutoff,))
+    n_packages = int(cur.rowcount if cur.rowcount is not None else 0)
+    # public-HL request accounting is ephemeral like the minute metrics —
+    # same 7-day retention; never evidence
+    cur = con.execute(
+        "DELETE FROM lf_m6_hl_requests WHERE ts_ms < ?", (metric_cutoff,))
+    n_hl_requests = int(cur.rowcount if cur.rowcount is not None else 0)
+    con.commit()
+    return {"lf_m6_metrics_minute": n_metrics,
+            "lf_m6_decision_packages": n_packages,
+            "lf_m6_hl_requests": n_hl_requests}
+
+
+def enforce_m6_cap(con: sqlite3.Connection, db_path: Path) -> Tuple[int, bool]:
+    """Spec §10 cap: m6.db stays under 100 MB. The only rows ever deleted for
+    the cap are the oldest minute metrics — ephemeral by design (7-day
+    retention anyway) and never evidence. Decisions, events, memory and meta
+    are untouchable. Returns (rows_deleted, was_over_cap)."""
+    try:
+        size = Path(db_path).stat().st_size
+    except OSError:
+        return 0, False
+    if size <= M6_CAP_BYTES:
+        return 0, False
+    deleted = 0
+    # delete oldest-first in bounded batches, re-measuring the file; the
+    # freelist only shrinks the file after the caller's VACUUM, so the batch
+    # loop targets row count proportional to the overage instead of bytes.
+    row = con.execute("SELECT COUNT(*) FROM lf_m6_metrics_minute").fetchone()
+    total_rows = int(row[0] or 0)
+    if total_rows == 0:
+        return 0, True
+    over_frac = min(0.9, (size - M6_CAP_BYTES) / max(1, size) + 0.1)
+    target = max(1, int(total_rows * over_frac))
+    cur = con.execute(
+        "DELETE FROM lf_m6_metrics_minute WHERE id IN"
+        " (SELECT id FROM lf_m6_metrics_minute ORDER BY ts_ms ASC LIMIT ?)",
+        (target,))
+    deleted = int(cur.rowcount if cur.rowcount is not None else 0)
+    con.commit()
+    return deleted, True
+
+
 def sweep_m5(con: sqlite3.Connection, now_ms: int) -> Dict[str, int]:
     """lf_m5_steps older than 14 days. Sessions stay (they are the cost/
     outcome ledger); specs, changes, backtests, meta are permanent by the
@@ -235,6 +296,8 @@ def run_retention(
     m5_db: Optional[Path],
     lf_dir: Path,
     now_ms: Optional[int] = None,
+    *,
+    m6_db: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """The single retention entry point. Deletes only what the directive
     expires, measures the directory, vacuums both stores, and reports."""
@@ -262,6 +325,20 @@ def run_retention(
                 m5_con.close()
         except sqlite3.Error as exc:
             report["errors"].append(f"m5:{type(exc).__name__}")
+    if m6_db is not None and Path(m6_db).exists():
+        try:
+            m6_con = sqlite3.connect(str(m6_db), timeout=30.0)
+            try:
+                report["deleted"].update(sweep_m6(m6_con, now))
+                n_cap, over_cap = enforce_m6_cap(m6_con, Path(m6_db))
+                report["deleted"]["lf_m6_cap_metrics"] = n_cap
+                report["m6_over_cap"] = over_cap
+                if vacuum(m6_con, "m6.db"):
+                    report["vacuumed"].append("m6.db")
+            finally:
+                m6_con.close()
+        except sqlite3.Error as exc:
+            report["errors"].append(f"m6:{type(exc).__name__}")
     report["storage"] = storage_state(lf_dir, now)
     logger.info("retention sweep: deleted=%s vacuumed=%s storage=%sMB/500MB",
                 report["deleted"], report["vacuumed"], report["storage"]["total_mb"])
@@ -282,9 +359,11 @@ class RetentionScheduler:
         lf_dir: Path,
         m5_db: Optional[Path] = None,
         now_ms: Callable[[], int] = lambda: int(time.time() * 1000),
+        m6_db: Optional[Path] = None,
     ) -> None:
         self.recorder_db = Path(recorder_db)
         self.m5_db = Path(m5_db) if m5_db else None
+        self.m6_db = Path(m6_db) if m6_db else None
         self.lf_dir = Path(lf_dir)
         self._now_ms = now_ms
         self._last_sweep_day: Optional[str] = None
@@ -303,7 +382,7 @@ class RetentionScheduler:
             return None
         try:
             self.last_report = run_retention(
-                self.recorder_db, self.m5_db, self.lf_dir, now)
+                self.recorder_db, self.m5_db, self.lf_dir, now, m6_db=self.m6_db)
         except Exception as exc:  # noqa: BLE001 — retention failure never kills collection
             logger.error("retention sweep crashed: %s: %s", type(exc).__name__, exc)
             self.last_report = {"ts_ms": now, "errors": [f"crash:{type(exc).__name__}"]}

@@ -90,7 +90,7 @@ def test_m4_row_exposes_cost_wait_not_decided_confidence_version_and_reasons(
 
     payload = pt.build_liquidatefun_models_payload(NOW)
     rows = {r["model"]: r for r in payload["rows"]}
-    assert set(rows) == {"M1", "M2", "M3", "M4", "M5"}
+    assert set(rows) == {"M1", "M2", "M3", "M4", "M5", "M6"}
     agent = rows["M4"]["agent"]
     assert agent["available"] is True
     assert agent["agent_version"] == "a" * 64
