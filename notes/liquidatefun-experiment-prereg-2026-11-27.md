@@ -914,7 +914,8 @@ M6, agente de eventos, aprovado pelo dono; arranque obrigatoriamente em dry
 - Junta-se o consumidor **`m6`** à tabela do §7.5/§7.6 com **500 chamadas/dia**.
   `collect` fica em 850/dia e `m5` em 150/dia, inalterados. O total combinado do
   bot sobe de **1 000 para 1 500/dia**, dentro das 2 000/dia do plano de 30
-  dias da chave; a margem do projecto CLAREZA mantém-se intocável.
+  dias da chave. A margem do projecto CLAREZA desce de **1 000 para 500/dia**,
+  por decisão do dono de 2026-12-23 — substitui o valor do §7.6.
 - Um estado de orçamento escrito antes desta emenda não tem a chave `m6`: lê-se
   como **0** — sem reset e sem perda da contagem do dia dos outros consumidores.
 - Esgotar o `m6` nunca bloqueia `collect` nem `m5`: os sub-caps por consumidor

@@ -64,8 +64,9 @@ RETRY_AFTER_CAP_S = 120.0
 # Frozen prereg §7.5/§7.6 — per-consumer sub-caps in one shared state file.
 # collect 850/day (recolha) + m5 150/day (M5 exploration) + m6 500/day
 # (M6 context, owner decision 2026-12-23 — prereg note) = the bot's combined
-# 1 500/day of the key's 2 000/day 30-day plan; the rest is the CLAREZA
-# project's margin, untouchable from here.
+# 1 500/day of the key's 2 000/day 30-day plan; the remaining 500/day is
+# the CLAREZA project's margin (owner decision 2026-12-23), untouchable
+# from here.
 CONSUMER_CAPS: Dict[str, int] = {"collect": 850, "m5": 150, "m6": 500}
 TOTAL_CAP = sum(CONSUMER_CAPS.values())  # 1 500 — never exceeded
 LOCK_TIMEOUT_S = 5.0
