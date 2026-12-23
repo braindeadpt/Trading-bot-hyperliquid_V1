@@ -22,6 +22,7 @@ import logging
 import math
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from ..client import LiquidateFunBudgetExhausted
@@ -39,6 +40,22 @@ LF_CONTEXT_TOKEN_CAP = 4000
 FLOW_BUCKETS_KEPT = 3
 FLOW_VENUES_KEPT = 5
 HL_STOPS_LARGEST_KEPT = 3
+
+
+def parse_iso_ms(text: Any) -> Optional[int]:
+    """Parse the API's UTC ISO strings ("2026-12-23T15:14:12Z") to epoch ms."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    value = text.strip()
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp() * 1000)
 
 
 # ---------------------------------------------------------------------------
@@ -76,9 +93,10 @@ def sanitize_title(text: Any) -> str:
 def extract_news(payload: Dict[str, Any]) -> Dict[str, Any]:
     """published / first_seen / publisher / kind / title per row.
 
-    Rows come back in ascending time order (oldest first) — the API emits
-    newest first, and chronological order makes both the agent's reading
-    and the cap's oldest-first trimming natural. No links, no body.
+    Rows come back newest first by the instant the site saw them
+    (``first_seen``, else ``published``), whatever order the API used — the
+    cap trims from the end. Undated rows go last, so they are cut first.
+    Ties keep the API order. No links, no body.
     """
     rows = payload.get("rows") if isinstance(payload, dict) else None
     out_rows: List[Dict[str, Any]] = []
@@ -92,9 +110,15 @@ def extract_news(payload: Dict[str, Any]) -> Dict[str, Any]:
             "kind": row.get("kind"),
             "title": sanitize_title(row.get("title")),
         })
-    # the API emits newest first and the extract keeps that order — the same
-    # reading direction as last_decisions/last_trades in the package; the cap
-    # trims from the END (the oldest rows)
+
+    def _seen_ms(row: Dict[str, Any]) -> float:
+        for field in ("first_seen", "published"):
+            seen = parse_iso_ms(row.get(field))
+            if seen is not None:
+                return float(seen)
+        return float("-inf")
+
+    out_rows.sort(key=_seen_ms, reverse=True)
     return {"rows": out_rows}
 
 
@@ -281,7 +305,7 @@ def estimate_tokens(obj: Any) -> int:
 def cap_lf_context(block: Dict[str, Any]) -> Dict[str, Any]:
     """Enforce the 4 000-token cap on the five-source block.
 
-    Oldest news rows are cut first (rows are ascending), then — only if the
+    Oldest news rows are cut first (rows are newest-first), then — only if the
     news run out — the oldest catalyst rows. Every trim is recorded in the
     block so the agent and the audit can see it happened.
     """
@@ -409,20 +433,24 @@ class LfContextCollector:
     # -- event-time parallel fetch --------------------------------------------
 
     def fetch_event_context(self, coin: str, now_ms: int) -> Dict[str, Any]:
-        """flow + hl_stops in parallel inside the 5s total budget."""
+        """flow + hl_stops in parallel inside the 5s total budget.
+
+        The returned dict is a snapshot taken at the deadline: a straggler
+        that answers later can no longer change what the caller holds.
+        """
         now = int(now_ms)
-        results: Dict[str, Any] = {}
+        arrived: Dict[str, Any] = {}
 
         def worker(source: str, call, extract) -> None:
             try:
                 resp = call()
                 data = extract(resp.payload)
                 as_of = resp.as_of.isoformat() if getattr(resp, "as_of", None) else None
-                results[source] = {"data": data, "as_of": as_of}
+                arrived[source] = {"data": data, "as_of": as_of}
             except LiquidateFunBudgetExhausted as exc:
-                results[source] = {"missing": f"budget:{exc.cause}"}
+                arrived[source] = {"missing": f"budget:{exc.cause}"}
             except Exception as exc:  # noqa: BLE001 — missing with the cause, never a crash
-                results[source] = {"missing": type(exc).__name__}
+                arrived[source] = {"missing": type(exc).__name__}
 
         threads = [
             threading.Thread(
@@ -444,9 +472,10 @@ class LfContextCollector:
         deadline = time.monotonic() + self.event_timeout_s
         for t in threads:
             t.join(timeout=max(0.0, deadline - time.monotonic()))
-        for source in ("flow", "hl_stops"):
-            if source not in results:
-                results[source] = {"missing": "timeout_5s"}
+        results: Dict[str, Any] = {
+            source: arrived.get(source, {"missing": "timeout_5s"})
+            for source in ("flow", "hl_stops")
+        }
         # persistence on the calling thread only (sqlite thread-affinity)
         for source in ("flow", "hl_stops"):
             item = results[source]
