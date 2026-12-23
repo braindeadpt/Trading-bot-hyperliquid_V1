@@ -274,7 +274,7 @@ def test_fundcarry_registered_in_payload():
 def test_template_has_generic_closed_section():
     html = (Path(pt.ROOT) / "src/dashboard/templates/index.html").read_text(
         encoding="utf-8")
-    assert 'id="closed-section"' in html and "Encerradas" in html
+    assert 'id="closed-fold"' in html and "Encerradas" in html
     # Terminal rows (closed state or historical kind) must leave the active
     # grid; pin the predicate and its use in the grid filter rather than one
     # literal comparison — the mechanism may evolve.

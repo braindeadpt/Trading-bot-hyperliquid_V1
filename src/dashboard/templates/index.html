@@ -161,7 +161,7 @@ th { font-size: 10px; }
 .panel-header { height: 28px; min-height: 28px; font-size: 11px; }
 @media (max-width: 900px) { .g-3 { grid-column: span 12; } }
 </style>
-<link rel="stylesheet" href="static/dashboard.css?v=22">
+<link rel="stylesheet" href="static/dashboard.css?v=24">
 </head>
 <body>
 
@@ -187,40 +187,6 @@ th { font-size: 10px; }
     </div>
 </div>
 
-<!-- HERO STRIP — os números que importam, com hierarquia real -->
-<div class="hero" id="kpi-bar">
-    <div class="hero-block">
-        <span class="hero-label">Capital</span>
-        <span class="hero-value" id="kpi-capital">$--</span>
-        <span class="hero-sub" id="kpi-capital-time">--</span>
-    </div>
-    <div class="hero-block">
-        <span class="hero-label">P&amp;L hoje</span>
-        <span class="hero-value" id="kpi-daily-total">$--</span>
-        <span class="hero-sub" title="Closed trades + funding today vs open-position mark">
-            fechado <span id="kpi-daily-realized">$--</span>
-            · aberto <span id="kpi-daily-unrealized">$--</span>
-            <span id="kpi-realized-pct" style="display:none;"></span>
-        </span>
-    </div>
-    <div class="hero-block">
-        <span class="hero-label">Posições</span>
-        <span class="hero-value hero-value-mid" id="kpi-open-pos">--</span>
-        <span class="hero-sub" id="kpi-trades-count">hoje: -- · total: --</span>
-        <span id="kpi-unrealized-hint" style="display:none;"></span>
-    </div>
-    <div class="hero-block">
-        <span class="hero-label">Max drawdown</span>
-        <span class="hero-value hero-value-mid" id="kpi-max-dd">--%</span>
-        <span class="hero-sub" title="Peak-to-trough from peak equity this session — not the circuit-breaker limit">observado na sessão</span>
-    </div>
-    <div class="hero-block hero-block-engine">
-        <span class="hero-label">Engine</span>
-        <span class="hero-value hero-value-mid" id="kpi-engine">--</span>
-        <span class="hero-sub" id="kpi-latency">socket --</span>
-    </div>
-</div>
-
 <!-- ALERT BANNER — critical states, never miss them -->
 <div id="alert-banner" class="alert-banner" style="display:none;">
     <div class="alert-items" id="alert-items"></div>
@@ -241,59 +207,75 @@ th { font-size: 10px; }
 <!-- ══ VIEW: PRINCIPAL ══ -->
 <div id="view-main">
 
-<!-- ESTRATÉGIAS ATIVAS — fusão de «Hipóteses pré-registadas» + «Paper ledger» -->
+<!-- 1 · RESUMO — os números do experimento Liquidate.Fun; o motor antigo
+     fica em bloco secundário porque Capital/P&L/Posições/Drawdown medem
+     APENAS o paper engine JevJudge — nunca somados ao LF -->
 <div class="section-label">
-    <span class="bar"></span><span class="text">Estratégias ativas</span><span class="line"></span>
+    <span class="bar"></span><span class="text">Resumo</span><span class="line"></span>
 </div>
-<div class="strat-grid" id="strat-grid"><span class="muted">Waiting...</span></div>
-
-<!-- ENCERRADAS — estratégias com estado `closed` (genérico por estado) -->
-<div id="closed-section" style="display:none;">
-    <div class="section-label">
-        <span class="bar"></span><span class="text">Encerradas</span><span class="line"></span>
-    </div>
-    <div class="closed-list" id="closed-list"></div>
-</div>
-
-<!-- LIQUIDATE.FUN · RECOLHA — observabilidade da recolha Fase 2 (SEM trades) -->
-<div class="section-label">
-    <span class="bar"></span><span class="text">Liquidate.Fun · recolha</span><span class="line"></span>
-</div>
-<div class="panel" id="lf-panel">
+<div class="panel" id="resumo-panel">
     <div class="panel-header">
-        Recolha contínua
-        <span class="badge badge-yellow" id="lf-badge">RECOLHA — sem trades</span>
-        <span class="dim" id="lf-state">—</span>
+        Liquidate.Fun — experimento paper M1–M6
+        <span class="badge badge-yellow">EXPERIMENT — sem evidência</span>
+        <span class="dim" id="resumo-state">—</span>
     </div>
-    <div class="panel-body" id="lf-body">
+    <div class="panel-body" id="resumo-body">
         <span class="muted">Waiting...</span>
     </div>
 </div>
+<!-- 2 · POSIÇÕES ABERTAS — todas as estratégias numa tabela -->
+<div class="section-label">
+    <span class="bar"></span><span class="text">Posições abertas</span><span class="line"></span>
+</div>
+<div class="panel" id="openpos-panel">
+    <div class="panel-body" style="padding:0;">
+        <table class="pos-table" id="openpos-table">
+            <thead>
+                <tr>
+                    <th>estratégia</th><th>moeda</th><th>lado</th>
+                    <th class="r">entrada</th><th class="r">PnL aberto</th><th class="r">há</th>
+                </tr>
+            </thead>
+            <tbody id="openpos-tbody">
+                <tr><td colspan="6" class="muted">Waiting...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
 
-<!-- LIQUIDATE.FUN · MODELOS — paper experiment M1/M2/M3, read-only sobre paper.db -->
+<!-- 3 · LIQUIDATE.FUN · MODELOS — paper experiment M1–M6, read-only sobre paper.db -->
 <div class="section-label">
     <span class="bar"></span><span class="text">Liquidate.Fun · modelos</span><span class="line"></span>
 </div>
 <div class="panel" id="lfm-panel">
     <div class="panel-header">
-        Experiment paper · M1–M5
+        Experiment paper · M1–M6
         <span class="badge badge-yellow">EXPERIMENT — sem evidência</span>
         <span class="dim" id="lfm-state">—</span>
     </div>
     <div class="panel-body" id="lfm-body">
         <span class="muted">Waiting...</span>
     </div>
-    <div class="panel-body" id="lfm-nav" style="border-top:1px solid var(--border);padding-top:8px;"></div>
 </div>
 
-<!-- FEED ÚNICO — últimas trades de todas as estratégias -->
+<!-- 4 · NAV — trajetória a toda a largura, com legenda -->
+<div class="section-label">
+    <span class="bar"></span><span class="text">Liquidate.Fun · NAV</span><span class="line"></span>
+</div>
+<div class="panel" id="lfm-nav-panel">
+    <div class="panel-body" id="lfm-nav"></div>
+</div>
+
+<!-- 5 · TRADES — feed único, 15 linhas + ver mais, filtro por estratégia -->
 <div class="panel" style="margin-top:var(--gap);">
     <div class="panel-header">
         Trades
-        <span class="dim">feed único · todas as estratégias · últimas 60</span>
-        <span class="feed-toggle" onclick="const p=this.closest('.panel');p.classList.toggle('lf-only');this.classList.toggle('on',p.classList.contains('lf-only'));this.textContent=p.classList.contains('lf-only')?'só LF ✓':'só LF';" title="filtrar apenas trades do experimento LiquidateFun">só LF</span>
+        <span class="dim">feed único · todas as estratégias</span>
+        <select id="feed-filter" class="feed-filter" title="filtrar por estratégia">
+            <option value="">todas</option>
+        </select>
     </div>
-    <div class="panel-body" style="padding:0;overflow:auto;">
+    <div class="panel-body" style="padding:0;">
         <table class="feed-table">
             <thead>
                 <tr>
@@ -306,11 +288,96 @@ th { font-size: 10px; }
                 <tr><td colspan="10" class="muted">Waiting...</td></tr>
             </tbody>
         </table>
+        <div id="feed-more-wrap" style="display:none;padding:6px;text-align:center;">
+            <button type="button" id="feed-more" class="feed-more-btn">ver mais</button>
+        </div>
     </div>
 </div>
 
-<!-- ARQUIVO — estratégias fechadas (shadow board histórico) -->
-<details class="fold" style="margin-top:var(--gap);">
+<!-- 6 · OUTRAS ESTRATÉGIAS ATIVAS — fusão de «Hipóteses pré-registadas» + «Paper ledger» -->
+<div class="section-label">
+    <span class="bar"></span><span class="text">Outras estratégias ativas</span><span class="line"></span>
+</div>
+<div class="strat-grid" id="strat-grid"><span class="muted">Waiting...</span></div>
+
+<!-- MOTOR ANTIGO — secundário, depois das outras estratégias
+     (owner audit 2026-12-23 item 6) — os KPIs Capital/P&L/Posições/
+     Drawdown medem APENAS o paper engine JevJudge — nunca somados ao LF -->
+<div class="panel panel-secondary" id="engine-panel" style="margin-top:var(--gap);">
+    <div class="panel-header">
+        Motor antigo
+        <span class="dim">paper engine JevJudge — capital, P&amp;L, posições e drawdown medem só este motor</span>
+    </div>
+    <div class="panel-body" style="padding:6px;">
+        <div class="hero" id="kpi-bar">
+            <div class="hero-block">
+                <span class="hero-label">Capital</span>
+                <span class="hero-value" id="kpi-capital">$--</span>
+                <span class="hero-sub" id="kpi-capital-time">--</span>
+            </div>
+            <div class="hero-block">
+                <span class="hero-label">P&amp;L hoje</span>
+                <span class="hero-value" id="kpi-daily-total">$--</span>
+                <span class="hero-sub" title="Closed trades + funding today vs open-position mark">
+                    fechado <span id="kpi-daily-realized">$--</span>
+                    · aberto <span id="kpi-daily-unrealized">$--</span>
+                    <span id="kpi-realized-pct" style="display:none;"></span>
+                </span>
+            </div>
+            <div class="hero-block">
+                <span class="hero-label">Posições</span>
+                <span class="hero-value hero-value-mid" id="kpi-open-pos">--</span>
+                <span class="hero-sub" id="kpi-trades-count">hoje: -- · total: --</span>
+                <span id="kpi-unrealized-hint" style="display:none;"></span>
+            </div>
+            <div class="hero-block">
+                <span class="hero-label">Max drawdown</span>
+                <span class="hero-value hero-value-mid" id="kpi-max-dd">--%</span>
+                <span class="hero-sub" title="Peak-to-trough from peak equity this session — not the circuit-breaker limit">observado na sessão</span>
+            </div>
+            <div class="hero-block hero-block-engine">
+                <span class="hero-label">Engine</span>
+                <span class="hero-value hero-value-mid" id="kpi-engine">--</span>
+                <span class="hero-sub" id="kpi-latency">socket --</span>
+            </div>
+        </div>
+    </div>
+</div>
+
+
+
+<!-- 7 · FECHADOS POR DEFEITO — decomposição PnL, recolha, encerradas, arquivo, medições -->
+<details class="fold" style="margin-top:var(--gap);" id="fold-decomp">
+    <summary>Decomposição do PnL <span class="dim">bruto → taxas → funding → net, por modelo LF</span></summary>
+    <div class="fold-inner" style="padding:8px;">
+        <div id="lfm-waterfall"><span class="muted">Waiting...</span></div>
+    </div>
+</details>
+
+<details class="fold" style="margin-top:var(--gap);" id="lf-fold">
+    <summary>Liquidate.Fun · recolha <span class="dim" id="lf-fold-state">observabilidade da recolha — sem trades</span></summary>
+    <div class="fold-inner">
+        <div class="panel" id="lf-panel" style="border:none;">
+            <div class="panel-header">
+                Recolha contínua
+                <span class="badge badge-yellow" id="lf-badge">RECOLHA — sem trades</span>
+                <span class="dim" id="lf-state">—</span>
+            </div>
+            <div class="panel-body" id="lf-body">
+                <span class="muted">Waiting...</span>
+            </div>
+        </div>
+    </div>
+</details>
+
+<details class="fold" style="margin-top:var(--gap);display:none;" id="closed-fold">
+    <summary>Encerradas <span class="dim" id="closed-count"></span></summary>
+    <div class="fold-inner" style="padding:6px 2px;">
+        <div class="closed-list" id="closed-list"></div>
+    </div>
+</details>
+
+<details class="fold" style="margin-top:var(--gap);" id="fold-arquivo">
     <summary>Arquivo <span class="dim" id="arquivo-count"></span> <span class="dim">VWAPDeviation · VolatilityBreakout · FundingMomentum · SpotPerpCarry · LeadLag · LiquidationCatcher</span></summary>
     <div class="fold-inner" style="padding:6px 2px;">
         <table>
@@ -332,8 +399,7 @@ th { font-size: 10px; }
     </div>
 </details>
 
-<!-- MEDIÇÕES — latency probe -->
-<details class="fold" style="margin-top:var(--gap);">
+<details class="fold" style="margin-top:var(--gap);" id="fold-medicoes">
     <summary>Medições <span class="dim">latency probe · trade.xyz vs Binance</span></summary>
     <div class="fold-inner" style="padding:8px;">
         <div id="medicoes-body"><span class="muted">Waiting...</span></div>
@@ -858,11 +924,38 @@ function fmtNum(n, d=2) {
     if (n == null || n === undefined || isNaN(n)) return "--";
     let num = Number(n);
     // negative-zero artifact: a value that rounds to zero at this
-    // precision renders unsigned — "$-0.00" reads as an error, not as
+    // precision renders unsigned — "$-0,00" reads as an error, not as
     // "too small to see"
     if (Math.abs(num) < Math.pow(10, -d) / 2) num = 0;
-    return num.toLocaleString("en-US", {minimumFractionDigits:d, maximumFractionDigits:d});
+    // pt-PT everywhere: decimal comma, dot thousands — the single format
+    // the owner asked for ("−$4,86"), never mixed with en-US dots
+    return num.toLocaleString("pt-PT", {minimumFractionDigits:d, maximumFractionDigits:d});
 }
+// Unified money format — sign first (Unicode minus), then $, then the
+// pt-PT magnitude: −$4,86 · +$12,34 · $0,00. The one and only way money
+// renders anywhere in the dashboard.
+function fmtUsd(v, d=2) {
+    if (v == null || v === undefined || isNaN(v)) return "—";
+    const num = Number(v);
+    const abs = fmtNum(Math.abs(num), d);
+    const eps = Math.pow(10, -d) / 2;
+    // rounds-to-zero is unsigned zero — "+$0,00" reads as a gain that
+    // is not there (owner audit 2026-12-23 item 2)
+    if (Math.abs(num) < eps) return "$" + fmtNum(0, d);
+    if (num < 0) return "−$" + abs;
+    return "+$" + abs;
+}
+// Balances (Capital) are unsigned — the "+" is only for gains. Negative
+// edge cases render through fmtNum's own minus, never a fabricated plus.
+function fmtUsdBare(v, d=2) {
+    if (v == null || v === undefined || isNaN(v)) return "—";
+    return "$" + fmtNum(Number(v), d);
+}
+// the money format is presentation-critical (owner audit item 2) — exposed
+// so browser tests pin the exact contract, same export pattern as
+// window.openStratDetail
+window.fmtUsd = fmtUsd;
+window.fmtUsdBare = fmtUsdBare;
 function fmtQty(n) {
     if (n == null || n === undefined || isNaN(n)) return "—";
     // fixed 4dp reads wrong at both ends: 204792.1360 STRK noise vs
@@ -925,7 +1018,7 @@ function setPnlDisplay(elId, amount) {
     const el = document.getElementById(elId);
     if (!el) return;
     const v = amount || 0;
-    el.textContent = (v >= 0 ? "+" : "") + "$" + fmtNum(Math.abs(v));
+    el.textContent = fmtUsd(v);
     el.style.color = v >= 0 ? "var(--up)" : "var(--down)";
 }
 
@@ -939,7 +1032,7 @@ function updateKPIs(portfolio, engine) {
     const realizedPct = base > 0 ? (realized / base * 100) : 0;
     const totalPct = base > 0 ? (totalDaily / base * 100) : 0;
 
-    document.getElementById("kpi-capital").textContent = "$" + fmtNum(capital);
+    document.getElementById("kpi-capital").textContent = fmtUsdBare(capital);
     document.getElementById("kpi-capital-time").textContent = fmtTime(portfolio.timestamp_ms);
 
     setPnlDisplay("kpi-daily-total", totalDaily);
@@ -1771,6 +1864,11 @@ function updateAlertBanner() {
             items.push({ txt: "Status feed stale (" + Math.round(staleSec / 1000) + "s)", warn: true });
         }
     }
+    // recolha LF problems — computed in renderLiquidateFun, surfaced here
+    // so they stay visible at the top even with the recolha fold closed
+    if (window._lfRecolhaAlerts && window._lfRecolhaAlerts.length) {
+        items.push(...window._lfRecolhaAlerts);
+    }
     const banner = document.getElementById("alert-banner");
     const box = document.getElementById("alert-items");
     if (!banner || !box) return;
@@ -1903,6 +2001,39 @@ socket.on("trades", (data) => renderTrades(data));
 
 // REST + timers must live inside this closure: render*/updateKPIs are scoped
 // here. Defining pollAll outside caused silent ReferenceErrors (empty panels).
+// ── open-section persistence (owner spec item 10): sections the user
+// opens must survive both the poll re-renders and a full page reload.
+// Keyed by element id for static folds, by data-model for LF cards.
+const _FOLD_KEY = "dash.openFolds.v1";
+function _foldKeyFor(d) {
+    if (!d) return null;
+    if (d.id) return d.id;
+    const card = d.closest && d.closest("[data-model]");
+    if (card) return "lfm-" + card.dataset.model;
+    return null;
+}
+function _foldSaved() {
+    try { return JSON.parse(localStorage.getItem(_FOLD_KEY) || "{}") || {}; }
+    catch (e) { return {}; }
+}
+function restoreFoldState(root) {
+    const saved = _foldSaved();
+    (root || document).querySelectorAll("details").forEach(d => {
+        const k = _foldKeyFor(d);
+        if (k && saved[k] === true) d.open = true;
+    });
+}
+document.addEventListener("toggle", ev => {
+    const d = ev.target;
+    if (!(d instanceof HTMLDetailsElement)) return;
+    const k = _foldKeyFor(d);
+    if (!k) return;
+    const saved = _foldSaved();
+    if (d.open) saved[k] = true; else delete saved[k];
+    try { localStorage.setItem(_FOLD_KEY, JSON.stringify(saved)); } catch (e) {}
+}, true);
+restoreFoldState();
+
 pollAll = function pollAll() {
     // One bundle request replaces the four always-on polls — the backend
     // composes the same payloads through shared TTL caches, so nothing is
@@ -1921,6 +2052,7 @@ pollAll = function pollAll() {
         }
         if (d.topbar) renderTopbar(d.topbar);
         if (d.feed) renderFeed(d.feed);
+        if (d.open_positions) renderOpenPositions(d.open_positions);
     }).catch(() => {});
     // Avançado fallback data only when the socket is down AND the view is
     // actually visible — polling invisible tables is pure waste.
@@ -1948,8 +2080,13 @@ pollResearch = function pollResearch() {
         if (d.execution_divergence) renderDivergence(d.execution_divergence);
         if (d.shadow_panel) { renderShadowPanel(d.shadow_panel); renderArquivo(d.shadow_panel); }
         if (d.research_watchdogs) renderResearchWatchdogs(d.research_watchdogs);
-        if (d.liquidatefun_status) renderLiquidateFun(d.liquidatefun_status);
-        if (d.liquidatefun_models) renderLiquidateFunModels(d.liquidatefun_models);
+        if (d.liquidatefun_status) {
+            renderLiquidateFun(d.liquidatefun_status);
+            // surface recolha problems in the top banner the moment they
+            // are computed — the 5s interval must not delay a fresh warning
+            updateAlertBanner();
+        }
+        if (d.liquidatefun_models) { renderResumo(d.liquidatefun_models); renderLiquidateFunModels(d.liquidatefun_models); }
         if (d.liquidatefun_nav) renderLiquidateFunNav(d.liquidatefun_nav);
         if (d.dvol) renderDvolPanel(d.dvol);
         if (d.gate) renderGate(d.gate);
@@ -2001,7 +2138,7 @@ function renderTopbar(d) {
     }
 }
 
-function _sparkSVG(series, w, h) {
+function _sparkSVG(series, w, h, upOverride) {
     if (!series || series.length < 2) {
         return "";
     }
@@ -2012,7 +2149,13 @@ function _sparkSVG(series, w, h) {
     const step = w / (series.length - 1);
     const pts = series.map((p, i) =>
         (i * step).toFixed(1) + "," + (h - 2 - ((p[1] - lo) / span) * (h - 4)).toFixed(1));
-    const up = series[series.length - 1][1] >= series[0][1];
+    // upOverride: when the line accompanies a displayed PnL, the caller
+    // passes that PnL's sign so green/red always agrees with the number
+    // (owner spec item 7) — a series that trended up recently but sits
+    // net-negative must render red, never green.
+    const up = (typeof upOverride === "boolean")
+        ? upOverride
+        : series[series.length - 1][1] >= series[0][1];
     const col = up ? "var(--up)" : "var(--down)";
     return '<svg class="spark" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '">'
         + '<polyline fill="none" stroke="' + col + '" stroke-width="1.2" points="' + pts.join(" ") + '"/></svg>';
@@ -2045,10 +2188,12 @@ function _histHtml(r) {
         + (h.cum_return_pct != null ? ' · cum ' + f(h.cum_return_pct, 2, "%") : "") + '</span></div>';
 }
 function renderClosed(rows) {
-    const sec = document.getElementById("closed-section");
+    const sec = document.getElementById("closed-fold");
     const list = document.getElementById("closed-list");
     if (!sec || !list) return;
     sec.style.display = rows.length ? "" : "none";
+    const cc = document.getElementById("closed-count");
+    if (cc) cc.textContent = rows.length ? "(" + rows.length + ")" : "";
     list.innerHTML = rows.map(r => {
         const last = (r.equity && r.equity.length) ? r.equity[r.equity.length - 1][0] : null;
         const netCls = r.net == null ? "" : (r.net >= 0 ? "up" : "down");
@@ -2072,14 +2217,16 @@ function _signCls(v) {
 function _fmtNet(v, unit) {
     if (v == null) return "—";
     const num = Number(v);
+    if (unit === "usd") return fmtUsd(num);
     // tiny values round to unsigned zero at display precision (fmtNum
     // rule) — they must not carry a sign either
     const visNeg = num < 0 && Math.abs(num) >= Math.pow(10, -2) / 2;
-    const sign = visNeg ? "-" : (num > 0 ? "+" : "");
+    const visPos = num > 0 && Math.abs(num) >= Math.pow(10, -2) / 2;
+    const sign = visNeg ? "−" : (visPos ? "+" : "");
     const abs = Math.abs(num);
     if (unit === "pct") return sign + fmtNum(abs, 2) + "%";
     if (unit === "bps") return sign + fmtNum(abs, 1) + "bp";
-    return sign + "$" + fmtNum(abs, 2);
+    return fmtUsd(num);
 }
 function _apyHtml(r) {
     if (r.apy == null) return '<span class="num">—</span>';
@@ -2136,12 +2283,36 @@ function renderLiquidateFun(d) {
     if (!d || d.error) {
         body.innerHTML = '<span class="muted">sem dados</span>';
         if (stateEl) stateEl.textContent = "";
+        window._lfRecolhaAlerts = [{ txt: "Recolha Liquidate.Fun parada — recorder.db ausente ou sem dados", warn: false }];
         return;
     }
     const stCls = d.state === "running" ? "badge-green" : "badge-red";
     if (stateEl) {
         stateEl.innerHTML = `<span class="badge ${stCls}" title="${escHtml(d.state_detail || '')}">${escHtml(d.state_detail || d.state || "—")}</span>`;
     }
+    // ── recolha problems → top banner (owner spec item 9): collector
+    // stopped, stale endpoint data, or key expiring in < 7 days must be
+    // visible at the top of the page even with this section collapsed.
+    // Stale thresholds are 3× the prereg cadence per endpoint
+    // (snapshot 10m, hl_orders 15m, carry/health 1h).
+    const _LF_STALE_AFTER_S = {snapshot: 1800, hl_orders: 2700, carry: 10800, health: 10800};
+    const problems = [];
+    if (d.state !== "running") {
+        problems.push({ txt: "Recolha Liquidate.Fun parada — " + (d.state_detail || d.state || "sem dados"), warn: false });
+    }
+    for (const [ep, thresh] of Object.entries(_LF_STALE_AFTER_S)) {
+        const e = (d.endpoints || {})[ep] || {};
+        if (e.age_s != null && e.age_s > thresh) {
+            problems.push({ txt: `Recolha LF: dados velhos em ${ep} — último há ${Math.round(e.age_s / 60)} min`, warn: true });
+        } else if (e.age_s == null && d.state === "running") {
+            problems.push({ txt: `Recolha LF: sem dados de ${ep}`, warn: true });
+        }
+    }
+    if (d.key_warn || (d.key_days_left != null && d.key_days_left < 7)) {
+        const kd = d.key_days_left != null ? Math.round(d.key_days_left) : "?";
+        problems.push({ txt: `Recolha LF: chave de acesso expira em ${kd}d — renovar antes de 7 dias`, warn: false });
+    }
+    window._lfRecolhaAlerts = problems;
     // budget per consumer — collect/m5/total against the frozen caps
     const b = d.budget || {};
     const caps = b.caps || {}, bc = b.by_consumer || {};
@@ -2288,10 +2459,10 @@ function _lfmBenchmarkHtml(bench) {
 // Two honest views of the same experiment truth: WHERE the nav went
 // (trajectory vs the $10k allocation line) and WHY (gross → fees →
 // funding → net decomposition over non-dry closed trades).
-const LFM_COLORS = { M1: "#58a6ff", M2: "#bc8cff", M3: "#3fb950", M4: "#d29922", M5: "#f778ba" };
+const LFM_COLORS = { M1: "#58a6ff", M2: "#bc8cff", M3: "#3fb950", M4: "#d29922", M5: "#f778ba", M6: "#39c5cf" };
 
-function _lfmNavSvg(series) {
-    const W = 760, H = 150, PADL = 8, PADR = 46, PADT = 8, PADB = 18;
+function _lfmNavSvg(series, widthPx) {
+    const W = Math.max(300, Math.floor(widthPx || 760)), H = 170, PADL = 8, PADR = 64, PADT = 8, PADB = 26;
     const models = Object.keys(series || {}).filter(m => (series[m] || []).length >= 2);
     if (!models.length) return "";
     let tMin = Infinity, tMax = -Infinity, vMin = Infinity, vMax = -Infinity;
@@ -2313,10 +2484,10 @@ function _lfmNavSvg(series) {
     // $10k reference line
     const yRef = ys(10000);
     parts.push('<line x1="' + PADL + '" y1="' + yRef.toFixed(1) + '" x2="' + (W - PADR) + '" y2="' + yRef.toFixed(1) + '" stroke="var(--dim, #8b949e)" stroke-dasharray="4,3" stroke-width="1" opacity="0.6"/>');
-    parts.push('<text x="' + (W - PADR + 4) + '" y="' + (yRef + 3).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="8">$10k</text>');
+    parts.push('<text x="' + (W - PADR + 4) + '" y="' + (yRef + 4).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="12">$10k</text>');
     // scale extremes
-    parts.push('<text x="' + (W - PADR + 4) + '" y="' + (ys(vMax) + 7).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="8">$' + fmtNum(vMax, 0) + '</text>');
-    parts.push('<text x="' + (W - PADR + 4) + '" y="' + ys(vMin).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="8">$' + fmtNum(vMin, 0) + '</text>');
+    parts.push('<text x="' + (W - PADR + 4) + '" y="' + (ys(vMax) + 8).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="12">$' + fmtNum(vMax, 0) + '</text>');
+    parts.push('<text x="' + (W - PADR + 4) + '" y="' + ys(vMin).toFixed(1) + '" fill="var(--dim, #8b949e)" font-size="12">$' + fmtNum(vMin, 0) + '</text>');
     const legends = [];
     for (const m of models) {
         const pts = series[m];
@@ -2326,14 +2497,14 @@ function _lfmNavSvg(series) {
         const last = pts[pts.length - 1][1];
         const diff = last - 10000;
         const cls = diff >= 0 ? "up" : "down";
-        legends.push('<span style="color:' + color + ';font-size:9px;margin-right:10px;">' + escHtml(m) +
-            ' <span class="' + cls + '">' + (diff >= 0 ? "+" : "") + "$" + fmtNum(diff, 2) + '</span></span>');
+        legends.push('<span style="color:' + color + ';font-size:12px;margin-right:12px;">' + escHtml(m) +
+            ' <span class="' + cls + '">' + fmtUsd(diff) + '</span></span>');
     }
     // date range
     const fmtD = t => { const dt = new Date(t); return dt.getUTCDate() + "/" + (dt.getUTCMonth() + 1); };
-    parts.push('<text x="' + PADL + '" y="' + (H - 4) + '" fill="var(--dim, #8b949e)" font-size="8">' + fmtD(tMin) + '</text>');
-    parts.push('<text x="' + (W - PADR) + '" y="' + (H - 4) + '" fill="var(--dim, #8b949e)" font-size="8" text-anchor="end">' + fmtD(tMax) + '</text>');
-    return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" preserveAspectRatio="xMidYMid meet" style="border:1px solid var(--border);border-radius:4px;">' + parts.join("") + '</svg>' +
+    parts.push('<text x="' + PADL + '" y="' + (H - 6) + '" fill="var(--dim, #8b949e)" font-size="12">' + fmtD(tMin) + '</text>');
+    parts.push('<text x="' + (W - PADR) + '" y="' + (H - 6) + '" fill="var(--dim, #8b949e)" font-size="12" text-anchor="end">' + fmtD(tMax) + '</text>');
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" preserveAspectRatio="xMidYMid meet" style="border:1px solid var(--border);border-radius:4px;display:block;max-width:100%;">' + parts.join("") + '</svg>' +
         '<div style="margin:2px 0 6px;">' + legends.join("") + '</div>';
 }
 
@@ -2350,7 +2521,7 @@ function _lfmWaterfallSvg(waterfall) {
         }
     }
     if (vMax < 0.01) vMax = 0.01;
-    const CW = 132, H = 96, PADT = 8, PADB = 20, ZERO_Y = H / 2;
+    const CW = 190, H = 132, PADT = 10, PADB = 26, ZERO_Y = H / 2;
     const scale = v => v / vMax * (H / 2 - PADT - 2);
     const cells = models.map(m => {
         const w = waterfall[m];
@@ -2363,7 +2534,7 @@ function _lfmWaterfallSvg(waterfall) {
         cols.push(["taxas", w.fees, w.gross, false]);
         cols.push(["fund.", w.funding, w.gross + w.fees, false]);
         cols.push(["net", w.net, 0, true]);
-        const bw = 22, gap = 6;
+        const bw = 34, gap = 12;
         cols.forEach((c, i) => {
             const [label, val, start, isTotal] = c;
             const x = 8 + i * (bw + gap);
@@ -2373,36 +2544,204 @@ function _lfmWaterfallSvg(waterfall) {
             const positive = val >= 0;
             const fill = isTotal ? color : (positive ? "var(--green, #3fb950)" : "var(--red, #f85149)");
             parts.push('<rect x="' + x + '" y="' + top.toFixed(1) + '" width="' + bw + '" height="' + hgt.toFixed(1) + '" fill="' + fill + '" opacity="' + (isTotal ? "0.85" : "0.65") + '"' + (isTotal ? ' stroke="' + color + '" stroke-width="1"' : "") + '/>');
-            parts.push('<text x="' + (x + bw / 2) + '" y="' + (H - 8) + '" fill="var(--dim, #8b949e)" font-size="7" text-anchor="middle">' + label + '</text>');
+            parts.push('<text x="' + (x + bw / 2) + '" y="' + (H - 8) + '" fill="var(--dim, #8b949e)" font-size="12" text-anchor="middle">' + label + '</text>');
             const valY = top - 2 < 8 ? top + hgt + 8 : top - 2;
-            parts.push('<text x="' + (x + bw / 2) + '" y="' + valY.toFixed(1) + '" fill="' + (positive ? "var(--green, #3fb950)" : "var(--red, #f85149)") + '" font-size="7" text-anchor="middle">' + (val >= 0 ? "+" : "") + fmtNum(val, 1) + '</text>');
+            parts.push('<text x="' + (x + bw / 2) + '" y="' + valY.toFixed(1) + '" fill="' + (positive ? "var(--green, #3fb950)" : "var(--red, #f85149)") + '" font-size="12" text-anchor="middle">' + (val >= 0 ? "+" : "") + fmtNum(val, 1) + '</text>');
             // connector to the next floating column
             if (!isTotal && i < 3) {
                 parts.push('<line x1="' + (x + bw) + '" y1="' + y1.toFixed(1) + '" x2="' + (x + bw + gap) + '" y2="' + y1.toFixed(1) + '" stroke="var(--dim, #8b949e)" stroke-width="0.5" stroke-dasharray="2,2"/>');
             }
         });
         return '<div style="display:inline-block;margin-right:8px;" title="' + escHtml(m) + ' — decomposição de PnL sobre ' + (w.n_trades || 0) + ' trades fechadas (não-dry)">' +
-            '<div style="font-size:9px;color:' + color + ';margin-bottom:1px;">' + escHtml(m) + ' · ' + (w.n_trades || 0) + ' trades</div>' +
+            '<div style="font-size:12px;color:' + color + ';margin-bottom:1px;">' + escHtml(m) + ' · ' + (w.n_trades || 0) + ' trades</div>' +
             '<svg width="' + CW + '" height="' + H + '" viewBox="0 0 ' + CW + ' ' + H + '" style="border:1px solid var(--border);border-radius:4px;">' + parts.join("") + '</svg></div>';
     });
     return '<div style="overflow-x:auto;white-space:nowrap;">' + cells.join("") + '</div>';
 }
 
+let _lfmNavLastData = null;
 function renderLiquidateFunNav(d) {
     const el = document.getElementById("lfm-nav");
+    const wf = document.getElementById("lfm-waterfall");
     if (!el) return;
     if (!d || d.state === "error") {
         el.innerHTML = "";
+        if (wf) wf.innerHTML = '<span class="muted">sem dados</span>';
         return;  // silent degrade — the models card above carries the error state
     }
-    const chartHtml = _lfmNavSvg(d.series || {});
+    _lfmNavLastData = d;
+    // exact content-box width minus the svg's own border — one user unit
+    // becomes one pixel, so font-size 12 is a true 12px on screen
+    const cs = getComputedStyle(el);
+    const innerW = el.clientWidth
+        - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0) - 2;
+    const chartHtml = _lfmNavSvg(d.series || {}, innerW);
     const wfHtml = _lfmWaterfallSvg(d.waterfall || {});
-    if (!chartHtml && !wfHtml) {
-        el.innerHTML = '<span class="muted" style="font-size:10px;">NAV/waterfall: sem dados ainda — o gráfico aparece com as primeiras trades fechadas.</span>';
+    if (!chartHtml) {
+        el.innerHTML = '<span class="muted">NAV: sem dados ainda — o gráfico aparece com as primeiras trades fechadas.</span>';
+    } else {
+        el.innerHTML = '<div class="lfm-micro" style="margin-bottom:2px;">trajetória NAV vs alocação $10k</div>' + chartHtml;
+    }
+    if (wf) {
+        wf.innerHTML = wfHtml || '<span class="muted">decomposição: sem trades fechadas ainda.</span>';
+    }
+}
+
+window.addEventListener("resize", () => {
+    if (_lfmNavLastData) renderLiquidateFunNav(_lfmNavLastData);
+});
+
+// ── Resumo LF — os números do experimento no topo da página ──
+// Lê o fragmento `summary` do payload dos modelos: PnL hoje (UTC, diff da
+// série NAV contra a baseline da meia-noite), PnL total, posições abertas
+// e o dia da janela. Agrega apenas os seis modelos do experimento — nunca
+// soma o motor antigo nem outras carteiras.
+function renderResumo(d) {
+    const body = document.getElementById("resumo-body");
+    const stateEl = document.getElementById("resumo-state");
+    if (!body) return;
+    const rows = (d && Array.isArray(d.rows)) ? d.rows : [];
+    const s = (d && d.summary) || null;
+    if (!rows.length || !s) {
+        const reason = (d && d.state_detail) || "paper.db ausente";
+        body.innerHTML = `<span class="muted">${escHtml(reason)}</span>`;
+        if (stateEl) stateEl.textContent = "";
         return;
     }
-    el.innerHTML = (chartHtml ? '<div class="lfm-micro" style="margin-bottom:2px;">trajetória NAV vs alocação $10k</div>' + chartHtml : "") +
-        (wfHtml ? '<div class="lfm-micro" style="margin:4px 0 2px;">decomposição PnL — bruto → taxas → funding → net</div>' + wfHtml : "");
+    if (stateEl) {
+        stateEl.textContent = d.state_detail || "";
+    }
+    const todayCls = s.pnl_today_usd == null || s.pnl_today_usd === 0 ? "lfm-zero" : (s.pnl_today_usd > 0 ? "up" : "down");
+    const totalCls = s.pnl_total_usd == null || s.pnl_total_usd === 0 ? "lfm-zero" : (s.pnl_total_usd > 0 ? "up" : "down");
+    const todayTxt = s.pnl_today_usd != null ? fmtUsd(s.pnl_today_usd) : "—";
+    const partial = s.pnl_today_partial
+        ? '<span class="tiny dim" title="alguns modelos sem baseline de nav à meia-noite UTC — soma parcial, nunca zero fabricado">parcial</span>'
+        : "";
+    const dayTxt = (s.window_day != null && s.window_total_days != null)
+        ? `dia ${s.window_day}/${s.window_total_days}` : "janela por fixar";
+    body.innerHTML = `<div class="resumo-grid">
+        <div class="resumo-cell">
+            <span class="resumo-label">PnL hoje (UTC)</span>
+            <span class="num resumo-value ${todayCls}">${todayTxt}</span>
+            ${partial}
+        </div>
+        <div class="resumo-cell">
+            <span class="resumo-label">PnL total</span>
+            <span class="num resumo-value ${totalCls}">${s.pnl_total_usd != null ? fmtUsd(s.pnl_total_usd) : "—"}</span>
+        </div>
+        <div class="resumo-cell">
+            <span class="resumo-label">Posições abertas</span>
+            <span class="num resumo-value">${s.n_open != null ? s.n_open : "—"}</span>
+        </div>
+        <div class="resumo-cell">
+            <span class="resumo-label">Janela do experimento</span>
+            <span class="num resumo-value resumo-day">${escHtml(dayTxt)}</span>
+        </div>
+    </div>`;
+}
+
+// ── Posições abertas — tabela unificada de todas as estratégias ──
+function _fmtAgeMs(ageMs) {
+    if (ageMs == null) return "—";
+    const m = Math.floor(ageMs / 60000);
+    if (m < 60) return m + " min";
+    const h = Math.floor(m / 60);
+    if (h < 48) return h + "h" + String(m % 60).padStart(2, "0") + "m";
+    return Math.floor(h / 24) + "d" + (h % 24) + "h";
+}
+function _openposRowHtml(p, extraClass) {
+    const u = p.unreal_usd;
+    const uCls = u == null ? "" : (u >= 0 ? "up" : "down");
+    const uTxt = u != null ? fmtUsd(u) : (p.mark_fresh === false ? "mark velho" : "—");
+    const sideCls = p.side === "short" ? "down" : (p.side === "long" ? "up" : "");
+    const mkey = "openpos|" + (p.source || "?") + "|" + (p.symbol || "?");
+    const mopen = window._mOpenRows && window._mOpenRows.has(mkey) ? " m-open" : "";
+    return `<tr class="${extraClass || ""}${mopen}" data-mkey="${escHtml(mkey)}">
+        <td data-label="estratégia" class="fd-strat">${escHtml(p.source || "?")}</td>
+        <td data-label="moeda">${escHtml(p.symbol || "—")}</td>
+        <td data-label="lado" class="${sideCls}">${escHtml(p.side || "—")}</td>
+        <td data-label="entrada" class="num">${p.entry != null ? "$" + fmtPrice(p.entry) : "—"}</td>
+        <td data-label="PnL aberto" class="num ${uCls}">${uTxt}</td>
+        <td data-label="há" class="num dim">${_fmtAgeMs(p.age_ms)}</td>
+    </tr>`;
+}
+
+// exported explicitly — every render fn lives inside bindSocketHandlers
+// by design, so inline onclick handlers only resolve window.* names (the
+// window.openStratDetail pattern).
+// Disclosure state lives in keyed sets, never in the DOM — the poll
+// rebuilds innerHTML and a display-dependent toggle can never close
+// (owner audit round-3): keys are stable identities (source names, never
+// list positions), restored by the renderers below.
+window._openposLegsOpen = window._openposLegsOpen || new Set();
+window._mOpenRows = window._mOpenRows || new Set();
+window.toggleOpenposLegs = function (src) {
+    const tb = document.getElementById("openpos-tbody");
+    if (!tb) return;
+    const open = !window._openposLegsOpen.has(src);
+    if (open) window._openposLegsOpen.add(src);
+    else window._openposLegsOpen.delete(src);
+    const legs = tb.querySelectorAll(`tr.openpos-leg[data-parent="${CSS.escape(src)}"]`);
+    const arrow = tb.querySelector(`tr.openpos-agg[data-source="${CSS.escape(src)}"] .openpos-arrow`);
+    legs.forEach(tr => { tr.style.display = open ? "" : "none"; });
+    if (arrow) arrow.textContent = open ? "▾" : "▸";
+}
+
+function renderOpenPositions(d) {
+    const tb = document.getElementById("openpos-tbody");
+    if (!tb) return;
+    const rows = (d && d.rows) || [];
+    const errors = (d && d.errors) || [];
+    const allRead = !errors.length && (d ? d.all_sources_read !== false : false);
+    // failed sources are always named — never a silent partial table
+    const errHtml = errors.length
+        ? `<tr class="openpos-errrow"><td colspan="6" class="openpos-error">`
+          + `não foi possível ler: ${errors.map(e => escHtml(e.source)).join(", ")}`
+          + `</td></tr>`
+        : "";
+    if (!rows.length) {
+        // «sem posições abertas» is only honest when every source was read
+        const msg = allRead
+            ? "sem posições abertas"
+            : "sem posições nas fontes lidas";
+        tb.innerHTML = errHtml
+            + `<tr><td colspan="6" class="muted openpos-empty">${msg}</td></tr>`;
+        return;
+    }
+    const html = rows.map(p => {
+        if (!p.aggregate) return _openposRowHtml(p, "");
+        // one aggregated row that opens the per-leg detail (ResMom) —
+        // reference arms labeled in the legs, never in the count. Open
+        // state is restored from the keyed set so polls never close it.
+        const legsOpen = !!(window._openposLegsOpen && window._openposLegsOpen.has(p.source));
+        const legs = (p.legs || []).map(l => {
+            const lu = l.unreal_usd;
+            const luCls = lu == null ? "" : (lu >= 0 ? "up" : "down");
+            const luTxt = lu != null ? fmtUsd(lu) : "—";
+            const lsideCls = l.side === "short" ? "down" : (l.side === "long" ? "up" : "");
+            const lkey = "openpos|" + (p.source || "?") + "|" + (l.arm || "") + "|" + (l.symbol || "?");
+            const lmopen = window._mOpenRows && window._mOpenRows.has(lkey) ? " m-open" : "";
+            return `<tr class="openpos-leg${lmopen}" data-parent="${escHtml(p.source)}" data-mkey="${escHtml(lkey)}"${legsOpen ? "" : ' style="display:none;"'}>
+                <td data-label="braço" class="fd-strat openpos-leg-indent">${escHtml(l.arm_label || l.arm || "")}</td>
+                <td data-label="moeda">${escHtml(l.symbol || "—")}</td>
+                <td data-label="lado" class="${lsideCls}">${escHtml(l.side || "—")}</td>
+                <td data-label="entrada" class="num">${l.entry != null ? "$" + fmtPrice(l.entry) : "—"}</td>
+                <td data-label="PnL aberto" class="num ${luCls}">${luTxt}</td>
+                <td data-label="há" class="num dim">${_fmtAgeMs(l.age_ms)}</td>
+            </tr>`;
+        }).join("");
+        const agg = `<tr class="openpos-agg" data-source="${escHtml(p.source)}" onclick="toggleOpenposLegs('${escHtml(p.source)}')" role="button" tabindex="0"
+            onkeydown="if(event.key==='Enter')toggleOpenposLegs('${escHtml(p.source)}')" title="abrir detalhe por moeda">
+            <td data-label="estratégia" class="fd-strat"><span class="openpos-arrow">${legsOpen ? "▾" : "▸"}</span> ${escHtml(p.source || "?")}</td>
+            <td data-label="moeda">${escHtml(p.symbol || "—")}</td>
+            <td data-label="lado">—</td>
+            <td data-label="entrada" class="num">—</td>
+            <td data-label="PnL aberto" class="num">—</td>
+            <td data-label="há" class="num dim">${_fmtAgeMs(p.age_ms)}</td>
+        </tr>`;
+        return agg + legs;
+    }).join("");
+    tb.innerHTML = errHtml + html;
 }
 
 function renderLiquidateFunModels(d) {
@@ -2421,45 +2760,6 @@ function renderLiquidateFunModels(d) {
         stateEl.innerHTML = `<span class="badge ${cls}" title="${escHtml(d.state_detail || '')}">${escHtml(d.state_detail || d.state || "—")}</span>`;
     }
 
-    // ── experiment strip — shared context across all models: the Emenda-2
-    // calendar window is identical for M1–M5, so it renders once here
-    // instead of five times. Aggregates answer "how is the experiment
-    // going" in one scan line.
-    const nowMs = Date.now();
-    const w0 = rows.find(r => r.window_start_ms != null && r.window_end_ms != null) || {};
-    let stripHtml = "";
-    if (w0.window_start_ms != null) {
-        const totalMs = w0.window_end_ms - w0.window_start_ms;
-        const elapMs = Math.max(0, Math.min(nowMs - w0.window_start_ms, totalMs));
-        const pct = totalMs > 0 ? 100 * elapMs / totalMs : 0;
-        const totalDays = Math.round(totalMs / 86400000);
-        const dayN = Math.floor(elapMs / 86400000) + 1;
-        const _md = ts => {
-            const dt = new Date(ts);
-            const meses = ["jan","fev","mar","abr","mai","jun","jul","ago","set","out","nov","dez"];
-            return `${dt.getUTCDate()}-${meses[dt.getUTCMonth()]}`;
-        };
-        const netSum = rows.reduce((a, r) => a + (r.net != null ? r.net : 0), 0);
-        const openSum = rows.reduce((a, r) => a + (r.n_open || 0), 0);
-        const netCls = netSum === 0 ? "lfm-zero" : (netSum > 0 ? "up" : "down");
-        const netSign = netSum < 0 ? "-" : (netSum > 0 ? "+" : "");
-        stripHtml = `<div class="lfm-strip">
-            <div class="lfm-strip-cell">
-                <span class="lfm-micro">janela do experimento</span>
-                <span class="lfm-strip-days">dia ${dayN}/${totalDays}</span>
-                <span class="lfm-window-bar" title="${_md(w0.window_start_ms)} → ${_md(w0.window_end_ms)}"><i style="width:${pct.toFixed(1)}%"></i></span>
-                <span class="tiny dim">${_md(w0.window_start_ms)} → ${_md(w0.window_end_ms)}</span>
-            </div>
-            <div class="lfm-strip-cell">
-                <span class="lfm-micro">net total</span>
-                <span class="num ${netCls} lfm-strip-net">${netSign}$${fmtNum(Math.abs(netSum), 2)}</span>
-            </div>
-            <div class="lfm-strip-cell">
-                <span class="lfm-micro">posições abertas</span>
-                <span class="num lfm-strip-net">${openSum}</span>
-            </div>
-        </div>`;
-    }
 
     const stateLabel = {
         awaiting_calibration: "A CALIBRAR θ",
@@ -2483,30 +2783,27 @@ function renderLiquidateFunModels(d) {
         const nPct = Math.min(100, 100 * nIndep / killN);
         const minPct = Math.min(100, 100 * minN / killN);
 
-        // one-line human status — positions first; otherwise the machine
-        // detail when it adds information beyond the pill; otherwise the
-        // dominant 24h cause, which is why a running model is flat
+        // one-line human status (owner audit 2026-12-23 item 4) — the scan
+        // view carries ONLY «em posição» or «à espera de sinal»; the
+        // «a avaliar · theta/no_signal ×N» noise lives in Detalhes (the 24h
+        // causes breakdown already there). M6 without m6_start.json is
+        // honest about never opening. Non-running machine states (stale,
+        // KILL, dry) keep their meaningful detail — that is state, not noise.
         const posList = r.positions || [];
-        const posSyms = posList.map(p => `${escHtml(p.symbol)} ${escHtml(p.side)}`).join(" · ");
-        const dec0 = r.decisions_24h || {};
-        const causeEntries = Object.entries(dec0.causes || {}).sort((a, b) => b[1] - a[1]);
-        const domCause = causeEntries.length ? causeEntries[0] : null;
         let statusTxt;
         if (posList.length) {
-            statusTxt = `em posição · ${posSyms}`;
-        } else if (r.state_detail && r.state_detail !== "a correr") {
-            statusTxt = r.state_detail;
-        } else if (domCause) {
-            statusTxt = `a avaliar · ${domCause[0]} ×${domCause[1]} (24h)`;
+            statusTxt = "em posição";
+        } else if (r.model === "M6" && (r.m6 || {}).dry === true) {
+            statusTxt = "em teste, não abre posições";
+        } else if (r.state === "running" || r.state === "maturing"
+                   || r.state_detail === "a correr") {
+            statusTxt = "à espera de sinal";
         } else {
-            statusTxt = r.state_detail || "—";
+            statusTxt = r.state_detail || "à espera de sinal";
         }
 
         // hero net — the number the experiment is judged by
         const netTxt = r.net != null ? _fmtNet(r.net, r.net_unit) : "—";
-        const apyTxt = (r.apy != null && r.apy_n != null && r.apy_n > 0)
-            ? ` · APY ${fmtNum(r.apy, 1)}% indicativo`
-            : "";
 
         const posHtml = posList.length ? posList.map(p => {
             const u = p.unreal_usd;
@@ -2525,7 +2822,7 @@ function renderLiquidateFunModels(d) {
         const cl = (r.diagnostics || {}).clusters || {};
         const warnPills = [];
         if ((dg.trades_with_data_gap || 0) > 0) warnPills.push(`<span class="lfm-warn" title="trades com data_gap ${dg.trades_with_data_gap}/${dg.total_trades} · máx ${dg.max_gap_min}m">data_gap ${dg.trades_with_data_gap}</span>`);
-        if ((cl.trades_in_clusters || 0) > 0) warnPills.push(`<span class="lfm-warn" title="${cl.trades_in_clusters} trades em ${cl.clusters} clusters de liquidação">cluster ${cl.trades_in_clusters}t</span>`);
+
         const warnTxt = warnPills.join("");
 
         // ── details — everything the owner digs into occasionally, one
@@ -2664,35 +2961,39 @@ function renderLiquidateFunModels(d) {
             specCaption = `<span class="tiny dim">${cap6 ? _lfmEsc(cap6) : "eventos/flat"} · custo hoje $${fmtNum((r.m6 || {}).cost_today_usd || 0, 4)}</span>`;
         }
 
+        const apyDetTxt = (r.apy != null && r.apy_n != null && r.apy_n > 0)
+            ? `APY ${fmtNum(r.apy, 1)}% indicativo`
+            : "APY —";
         return `<div class="lfm-card" data-model="${r.model}">
             <div class="lfm-card-head" onclick="openStratDetail('${r.id}')" role="button" tabindex="0"
                 onkeydown="if(event.key==='Enter')openStratDetail('${r.id}')" title="${_lfmEsc(r.state_detail || '')}">
                 <span class="lfm-name">${escHtml(r.name)}</span>
                 <span class="lfm-pill ${stCls}">${stTxt}</span>
             </div>
+            <div class="lfm-desc">${_lfmEsc(r.desc || "")}</div>
             <div class="lfm-statusline"><span>${_lfmEsc(statusTxt)}</span>${specCaption}</div>
             <div class="lfm-hero" onclick="openStratDetail('${r.id}')" role="button" tabindex="0">
                 <div class="lfm-net-block">
                     <span class="lfm-net ${netCls}">${netTxt}</span>
-                    <span class="lfm-micro">net${apyTxt}</span>
+                    <span class="lfm-micro">PnL</span>
                 </div>
-                <div class="lfm-spark2">${_sparkSVG(r.equity, 150, 40)}</div>
-            </div>
-            <div class="lfm-prog" title="n_indep ${nIndep}/${killN} kill · mínimo ${minN} para leitura">
-                <div class="lfm-prog-head"><span class="lfm-micro">n_indep</span><span class="num">${nIndep}/${killN}</span></div>
-                <div class="lfm-prog-bar"><i style="width:${nPct}%"></i><em style="left:${minPct}%" title="mínimo ${minN}"></em></div>
+                <div class="lfm-spark2">${_sparkSVG(r.equity, 150, 40, r.net != null ? r.net >= 0 : undefined)}</div>
             </div>
             ${posHtml}
             ${warnTxt ? `<div class="lfm-warnrow">${warnTxt}</div>` : ""}
             <div class="lfm-metrics2">
-                <span><span class="lfm-micro">WR</span> <span class="num">${r.wr != null ? fmtNum(r.wr, 1) + "%" : "—"}</span></span>
-                <span><span class="lfm-micro">PF</span> <span class="num">${r.pf != null ? fmtNum(r.pf, 2) : "—"}</span></span>
-                <span><span class="lfm-micro">DD</span> <span class="num">${r.dd_pct != null ? fmtNum(r.dd_pct, 1) + "%" : "—"}</span></span>
-                <span><span class="lfm-micro">Open</span> <span class="num">${r.n_open || 0}</span></span>
+                <span title="trades fechadas"><span class="lfm-micro">trades</span> <span class="num">${r.n_closed != null ? r.n_closed : "—"}</span></span>
+                <span title="% de vitórias"><span class="lfm-micro">WR</span> <span class="num">${r.wr != null ? fmtNum(r.wr, 1) + "%" : "—"}</span></span>
+                <span title="profit factor líquido"><span class="lfm-micro">PF</span> <span class="num">${r.pf != null ? fmtNum(r.pf, 2) : "—"}</span></span>
             </div>
             <details class="lfm-details" onclick="event.stopPropagation()">
                 <summary>detalhes</summary>
                 <div class="lfm-details-body">
+                    <div class="lfm-prog" title="n_indep ${nIndep}/${killN} kill · mínimo ${minN} para leitura">
+                        <div class="lfm-prog-head"><span class="lfm-micro">n_indep</span><span class="num">${nIndep}/${killN}</span></div>
+                        <div class="lfm-prog-bar"><i style="width:${nPct}%"></i><em style="left:${minPct}%" title="mínimo ${minN}"></em></div>
+                    </div>
+                    <div class="lfm-sub"><span class="dim">apy / dd</span><span class="tiny">${apyDetTxt} · DD ${r.dd_pct != null ? fmtNum(r.dd_pct, 1) + "%" : "—"}</span></div>
                     <div class="lfm-sub"><span class="dim">benchmark</span>${benchmarkTxt}</div>
                     <div class="lfm-sub"><span class="dim">${r.theta_unit === "llm" ? "parâmetros" : "θ"}</span>${thetas}</div>
                     <div class="lfm-sub"><span class="dim">24h</span><span class="tiny">sinais ${dec.signals != null ? dec.signals : 0} · entradas ${dec.entries != null ? dec.entries : 0} · no-entry ${dec.no_entry != null ? dec.no_entry : 0} · não-decididos ${dec.not_decided != null ? dec.not_decided : 0}</span>${causesTxt}</div>
@@ -2706,13 +3007,10 @@ function renderLiquidateFunModels(d) {
     }).join("");
 
     // preserve user-opened <details> across this re-render — the models
-    // poll replaces innerHTML every cycle and would otherwise collapse them
-    const openBefore = [...body.querySelectorAll("details.lfm-details")]
-        .map(d => d.open);
-    body.innerHTML = stripHtml + `<div class="lfm-cards">${cards}</div>`;
-    body.querySelectorAll("details.lfm-details").forEach((d, i) => {
-        if (openBefore[i]) d.open = true;
-    });
+    // poll replaces innerHTML every cycle and would otherwise collapse
+    // them. Keyed by data-model (item 10), never positional.
+    body.innerHTML = `<div class="lfm-cards">${cards}</div>`;
+    restoreFoldState(body);
 }
 
 function renderStrategies(d) {
@@ -2741,7 +3039,7 @@ function renderStrategies(d) {
         const netHeroCls = r.net == null ? "flat" : (r.net > 0 ? "up" : (r.net < 0 ? "down" : "flat"));
         const netHeroVal = r.net_usd != null && r.net_unit !== "usd" ? _fmtNet(r.net_usd, "usd") : _fmtNet(r.net, r.net_unit);
         const netSub = r.net_usd != null && r.net_unit !== "usd" ? _fmtNet(r.net, r.net_unit) : "";
-        const spark = r.equity && r.equity.length >= 2 ? _sparkSVG(r.equity, 150, 40) : "";
+        const spark = r.equity && r.equity.length >= 2 ? _sparkSVG(r.equity, 150, 40, r.net != null ? r.net >= 0 : undefined) : "";
         return `<div class="strat-card" onclick="openStratDetail('${r.id}')" role="button" tabindex="0"
                  onkeydown="if(event.key==='Enter')openStratDetail('${r.id}')">
             <div class="sc-head">
@@ -2782,10 +3080,56 @@ function _twoLegTitle(t) {
 function renderFeed(d) {
     const tb = document.getElementById("feed-tbody");
     if (!tb) return;
-    const rows = (d && d.rows) || [];
+    const allRows = (d && d.rows) || [];
+    // ── pagination + strategy filter (owner spec item 5): 15 rows by
+    // default, «ver mais» adds 15, filter narrows by strategy. State lives
+    // on window so polls never reset the user's view.
+    if (window._feedShowN == null) window._feedShowN = 15;
+    if (window._feedFilter == null) window._feedFilter = "";
+    const sel = document.getElementById("feed-filter");
+    if (sel) {
+        const strats = [...new Set(allRows.map(t => t.strat || "?"))].sort();
+        const hasLf = strats.some(s => s.startsWith("LF-"));
+        const sig = strats.join("|");
+        if (sel.dataset.sig !== sig) {
+            const cur = window._feedFilter;
+            sel.innerHTML = '<option value="">todas</option>'
+                + (hasLf ? '<option value="__LF__"' + (cur === "__LF__" ? " selected" : "") + '>LF — experimento (todas)</option>' : "")
+                + strats.map(s => `<option value="${escHtml(s)}"${s === cur ? " selected" : ""}>${escHtml(s)}</option>`).join("");
+            sel.dataset.sig = sig;
+            if (cur && cur !== "__LF__" && !strats.includes(cur)) {
+                window._feedFilter = "";
+                sel.value = "";
+            }
+        }
+        sel.onchange = () => {
+            window._feedFilter = sel.value;
+            window._feedShowN = 15;
+            renderFeed(window._lastFeed || d);
+        };
+    }
+    const rows = window._feedFilter === "__LF__"
+        ? allRows.filter(t => (t.strat || "").startsWith("LF-"))
+        : window._feedFilter
+            ? allRows.filter(t => (t.strat || "?") === window._feedFilter)
+            : allRows;
     if (!rows.length) {
         tb.innerHTML = '<tr><td colspan="10" class="muted">Sem trades fechadas</td></tr>';
+        const w0 = document.getElementById("feed-more-wrap");
+        if (w0) w0.style.display = "none";
         return;
+    }
+    const shown = rows.slice(0, window._feedShowN);
+    const moreWrap = document.getElementById("feed-more-wrap");
+    const moreBtn = document.getElementById("feed-more");
+    if (moreWrap && moreBtn) {
+        const hidden = rows.length - shown.length;
+        moreWrap.style.display = hidden > 0 ? "" : "none";
+        moreBtn.textContent = hidden > 0 ? `ver mais (${hidden} restantes)` : "ver mais";
+        moreBtn.onclick = () => {
+            window._feedShowN += 15;
+            renderFeed(window._lastFeed || d);
+        };
     }
     window._feedExpanded = window._feedExpanded || new Set();
     window._feedToggle = function (key) {
@@ -2794,7 +3138,7 @@ function renderFeed(d) {
         renderFeed(window._lastFeed || d);
     };
     window._lastFeed = d;
-    const cells = rows.map(t => {
+    const cells = shown.map(t => {
         const pnl = t.pnl_usd;
         const cls = pnl == null ? "" : (pnl >= 0 ? "up" : "down");
         const isLf = (t.strat || "").startsWith("LF-");
@@ -2820,15 +3164,18 @@ function renderFeed(d) {
             <td class="fd-reason">${escHtml(fmtReason(t.reason))}</td>
         </tr>` + (open ? legs : "");
         }
-        return `<tr class="${isLf ? "lf-trade" : ""}"${leg ? ` title="${leg}"` : ""}>
-            <td class="fd-time">${fmtDate(t.exit_ms)}</td>
-            <td class="fd-strat">${escHtml(t.strat || "?")}</td><td class="fd-sym">${escHtml(t.symbol || "?")}</td><td>${escHtml(t.side || "?")}${leg ? ' <span class="tiny dim">2L</span>' : ""}</td>
-            <td class="num">${t.size != null ? fmtQty(t.size) : "—"}</td>
-            <td class="num">${t.entry != null ? "$" + fmtPrice(t.entry) : "—"}</td>
-            <td class="num">${t.exit != null ? "$" + fmtPrice(t.exit) : "—"}</td>
-            <td class="num ${cls}">${pnl != null ? _fmtNet(pnl, "usd") : "—"}</td>
-            <td class="num ${_signCls(t.funding_usd)}">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
-            <td class="fd-reason">${escHtml(fmtReason(t.reason))}</td>
+        const mkey = "feed|" + (t.strat || "?") + "|" + (t.symbol || "?") + "|" + (t.exit_ms || 0);
+        const mopen = window._mOpenRows && window._mOpenRows.has(mkey) ? " m-open" : "";
+        const baseCls = (isLf ? "lf-trade" : "") + mopen;
+        return `<tr${baseCls ? ` class="${baseCls}"` : ""} data-mkey="${escHtml(mkey)}"${leg ? ` title="${leg}"` : ""}>
+            <td class="fd-time" data-label="hora">${fmtDate(t.exit_ms)}</td>
+            <td class="fd-strat" data-label="estratégia">${escHtml(t.strat || "?")}</td><td class="fd-sym" data-label="símbolo">${escHtml(t.symbol || "?")}</td><td data-label="lado">${escHtml(t.side || "?")}${leg ? ' <span class="tiny dim">2L</span>' : ""}</td>
+            <td class="num" data-label="size">${t.size != null ? fmtQty(t.size) : "—"}</td>
+            <td class="num" data-label="entrada">${t.entry != null ? "$" + fmtPrice(t.entry) : "—"}</td>
+            <td class="num" data-label="saída">${t.exit != null ? "$" + fmtPrice(t.exit) : "—"}</td>
+            <td class="num ${cls}" data-label="PnL">${pnl != null ? _fmtNet(pnl, "usd") : "—"}</td>
+            <td class="num ${_signCls(t.funding_usd)}" data-label="funding">${t.funding_usd != null ? _fmtNet(t.funding_usd, "usd") : "—"}</td>
+            <td class="fd-reason" data-label="razão">${escHtml(fmtReason(t.reason))}</td>
         </tr>`;
     }).join("");
     tb.innerHTML = cells;
@@ -3200,6 +3547,27 @@ function buildTradeMarkers(trades, candles) {
     }
     return markers;
 }
+
+// mobile compact rows (owner audit item 7): tap toggles the hidden cells.
+// Class is inert on desktop — the expansion CSS lives in the ≤600px query.
+document.addEventListener("click", (e) => {
+    const tr = e.target.closest("tr");
+    if (!tr) return;
+    if (tr.closest("#feed-tbody") == null && tr.closest("#openpos-tbody") == null) return;
+    if (tr.classList.contains("feed-batch") || tr.classList.contains("feed-leg")) return;
+    if (tr.classList.contains("openpos-agg")) return;  // own disclosure
+    if (e.target.closest("a,button,select,input,summary,details")) return;
+    tr.classList.toggle("m-open");
+    // keyed persistence — the poll rebuilds innerHTML, so rows carry a
+    // stable data-mkey (strat+symbol+time, source+symbol) and the renderers
+    // restore the class; never keyed by list position (owner audit round-3)
+    const key = tr.getAttribute("data-mkey");
+    if (key) {
+        window._mOpenRows = window._mOpenRows || new Set();
+        if (tr.classList.contains("m-open")) window._mOpenRows.add(key);
+        else window._mOpenRows.delete(key);
+    }
+});
 
 // Boot dashboard only after chart helpers are defined (avoids TDZ on let chart* vars).
 verifyAuthAndConnect();
