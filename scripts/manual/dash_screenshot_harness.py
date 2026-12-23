@@ -166,6 +166,306 @@ def build_fixture_lf_dir(base: Path) -> Path:
     return lf
 
 
+def seed_recorder_cycles_healthy(lf_dir: Path) -> None:
+    """Fresh rows in every endpoint table — recolha reads «running», so the
+    fixture dashboard shows a healthy collection state (no banner noise)."""
+    now = _now_ms()
+    rec = sqlite3.connect(str(lf_dir / "recorder.db"))
+    cols = ("ts_fetch_ms INTEGER, coin TEXT, as_of TEXT, age_s REAL,"
+            " alerts_json TEXT, ok INTEGER, cause TEXT")
+    for table, age in (("snapshot_cycles", 120.0), ("hl_orders_cycles", 300.0),
+                       ("carry_cycles", 600.0), ("health_cycles", 600.0)):
+        rec.execute(
+            f"CREATE TABLE IF NOT EXISTS {table} (id INTEGER PRIMARY KEY, {cols})")
+        rec.execute(
+            f"INSERT INTO {table} (ts_fetch_ms,coin,as_of,age_s,alerts_json,ok,cause)"
+            " VALUES (?,?,?,?,NULL,1,NULL)",
+            (now - 2 * MINUTE_MS, "BTC", "2026-12-23T13:00:00Z", age))
+    try:
+        rec.execute("ALTER TABLE health_cycles ADD COLUMN access_until TEXT")
+    except sqlite3.OperationalError:
+        pass
+    rec.execute("UPDATE health_cycles SET access_until='2027-06-01'")
+    rec.commit()
+    rec.close()
+
+
+def build_fixture_research_dir(base: Path) -> Path:
+    """Synthetic shadow-ledger dir — CarryA1, UnlockShort, Boros and ResMom
+    with open positions AND closed trades, so the positions table, the feed
+    and the strategy cards all have honest fixture data."""
+    res = base / "research"
+    res.mkdir(parents=True, exist_ok=True)
+    now = _now_ms()
+    midnight = _utc_midnight_ms(now)
+
+    # ── CarryA1 — one open episode + two closed + fresh heartbeat ──
+    from src.research.carry_shadow.ledger import _SCHEMA as CARRY_SCHEMA
+    con = sqlite3.connect(str(res / "carry_shadow.db"))
+    con.row_factory = sqlite3.Row
+    con.executescript(CARRY_SCHEMA)
+    con.execute(
+        "INSERT INTO episodes (pair,perp,state,entry_decision_ms,opened_ms,"
+        " p0,s0,q,margin,cum_f,realized_pnl,cost_bps)"
+        " VALUES ('BTC','BTCUSDT','open',?,?,87100.0,86850.0,1.0,0.6,4.25,1.10,3.0)",
+        (now - 5 * 3_600_000, now - 5 * 3_600_000))
+    for i, pnl in enumerate((6.2, -2.1)):
+        con.execute(
+            "INSERT INTO episodes (pair,perp,state,entry_decision_ms,opened_ms,"
+            " closed_ms,close_reason,p0,s0,q,margin,cum_f,realized_pnl,cost_bps)"
+            " VALUES ('ETH','ETHUSDT','closed',?,?,?,?,61000.0,60500.0,1.0,0.6,?,?,3.0)",
+            (now - (3 - i) * DAY_MS, now - (3 - i) * DAY_MS,
+             now - (2 - i) * DAY_MS, "funding_exit" if i == 0 else "delev_floor",
+             0.8, pnl))
+    # the card's liveness heartbeat is the events stream — episodes stay
+    # open for days, so a fresh funding/mark event is what reads «running»
+    con.execute(
+        "INSERT INTO events (ts_ms,episode_id,kind,data) VALUES (?,1,'funding','{}')",
+        (now - 20 * MINUTE_MS,))
+    con.execute(
+        "INSERT INTO events (ts_ms,episode_id,kind,data) VALUES (?,1,'fill','{}')",
+        (now - 5 * 3_600_000,))
+    con.commit()
+    con.close()
+
+    # ── UnlockShort — one open sim + one closed ──
+    from src.research.unlock_shadow.ledger import _SCHEMA as UNLOCK_SCHEMA
+    con = sqlite3.connect(str(res / "unlock_shadow.db"))
+    con.row_factory = sqlite3.Row
+    con.executescript(UNLOCK_SCHEMA)
+    con.execute(
+        "INSERT INTO unlock_sims (kind,token,state,hedge_notional_usd,"
+        " tok_px_in,btc_px_in,beta,window_start_ms,window_end_ms)"
+        " VALUES ('event','HYPE','open',2500.0,22.5,61000.0,1.4,?,?)",
+        (now - 3 * 3_600_000, now + 5 * DAY_MS))
+    con.execute(
+        "INSERT INTO unlock_sims (kind,token,state,hedge_notional_usd,"
+        " tok_px_in,tok_px_out,btc_px_in,beta,window_start_ms,window_end_ms,"
+        " gross_usd,fees_usd,net_usd,net_bps,priced_in_ms,priced_out_ms)"
+        " VALUES ('event','ARB','closed',2500.0,0.82,0.71,61000.0,1.1,?,?,"
+        " 130.0,12.0,118.0,118.0,?,?)",
+        (now - 8 * DAY_MS, now - 4 * DAY_MS, now - 6 * DAY_MS, now - 4 * DAY_MS))
+    # heartbeat — the card's liveness is the daily snapshot writer, not
+    # event closes (monthly)
+    con.execute(
+        "INSERT INTO unlock_snapshots (ts_ms,source,token,sha256,payload_json,n_raw)"
+        " VALUES (?,'defillama','HYPE','deadbeef','{}',3)",
+        (now - 2 * 3_600_000,))
+    con.commit()
+    con.close()
+
+    # ── Boros — one open trade with marks + one closed ──
+    from src.boros_shadow.ledger import _SCHEMA as BOROS_SCHEMA
+    con = sqlite3.connect(str(res / "boros_shadow.db"))
+    con.row_factory = sqlite3.Row
+    con.executescript(BOROS_SCHEMA)
+    cur = con.execute(
+        "INSERT INTO boros_trades (asset,venue_b,maturity_ms,structure,direction,"
+        " state,entry_ms,capital_usd,fixed_bruto,net_apy)"
+        " VALUES ('ETH','hyperliquid',?,'perp','long','open',?,2000.0,0.082,0.071)",
+        (now + 30 * DAY_MS, now - 26 * 3_600_000))
+    open_id = int(cur.lastrowid)
+    for mi in range(7):
+        # hourly-ish marks ending 30 min ago — the card reads staleness off
+        # the freshest mark (90 min budget)
+        con.execute(
+            "INSERT INTO boros_marks (trade_id,ts_ms,on_schedule,legs_json,yu_json,"
+            " equity_pooled,funding_usd) VALUES (?,?,1,'[]','{}',?,?)",
+            (open_id, now - (6 - mi) * 4 * 3_600_000 - (30 * MINUTE_MS if mi == 6 else 0),
+             2000.0 + mi * 2.0, mi * 0.5))
+    cur = con.execute(
+        "INSERT INTO boros_trades (asset,venue_b,maturity_ms,structure,direction,"
+        " state,entry_ms,capital_usd,fixed_bruto,net_apy)"
+        " VALUES ('BTC','hyperliquid',?,'perp','long','closed',?,2000.0,0.075,0.066)",
+        (now - 10 * DAY_MS, now - 20 * DAY_MS))
+    close_trade_id = int(cur.lastrowid)
+    try:
+        con.execute(
+            "INSERT INTO boros_close (trade_id,ts_ms,reason,fixed_usd,floating_usd,"
+            " basis_usd,costs_usd,realized_usd,realized_apy_cap)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (close_trade_id, now - 10 * DAY_MS, "matured", 40.0, 5.0, 3.0, 2.0, 36.0, 0.06))
+    except sqlite3.OperationalError:
+        pass  # boros_close shape drift — feed degrades, positions unaffected
+    con.commit()
+    con.close()
+
+    # ── ResMom — arm A open basket (10 legs) + closed legs, BIN reference ──
+    from src.resmom_shadow.ledger import _SCHEMA as RESMOM_SCHEMA
+    con = sqlite3.connect(str(res / "resmom_shadow.db"))
+    con.row_factory = sqlite3.Row
+    con.executescript(RESMOM_SCHEMA)
+    syms = ["DOGE", "AVAX", "LINK", "NEAR", "ARB", "OP", "INJ", "TIA", "SEI", "SUI"]
+    px = {"DOGE": 0.31, "AVAX": 28.0, "LINK": 14.5, "NEAR": 4.2, "ARB": 0.75,
+          "OP": 1.85, "INJ": 19.0, "TIA": 4.8, "SEI": 0.42, "SUI": 3.1}
+    for i, sym in enumerate(syms):
+        con.execute(
+            "INSERT INTO resmom_positions (rebalance_id,arm,symbol,side,weight,"
+            " qty,entry_px,entry_ms,funding_usd,status)"
+            " VALUES (2,'A',?,?,?,?,?,?,0.0,'open')",
+            (sym, "long" if i % 2 == 0 else "short", 0.1,
+             1000.0 / px[sym], px[sym], now - (20 + i) * 3_600_000))
+    for i, sym in enumerate(syms[:3]):
+        con.execute(
+            "INSERT INTO resmom_positions (rebalance_id,arm,symbol,side,weight,"
+            " qty,entry_px,entry_ms,funding_usd,status)"
+            " VALUES (2,'BIN',?,?,?,?,?,?,0.0,'open')",
+            (sym + "USDT", "long", 0.1, 500.0 / px[sym], px[sym], now - 30 * 3_600_000))
+    # closed legs from the previous weekly batch — feed rows
+    for i, sym in enumerate(syms):
+        pnl = round((i - 4.5) * 3.2, 2)
+        con.execute(
+            "INSERT INTO resmom_positions (rebalance_id,arm,symbol,side,weight,"
+            " qty,entry_px,exit_px,entry_ms,exit_ms,status,funding_usd,pnl_usd,"
+            " close_reason) VALUES (1,'A',?,?,?,?,?,?,?,?,'closed',0.3,?,?)",
+            (sym, "long" if i % 2 == 0 else "short", 0.1, 1000.0 / px[sym],
+             px[sym], px[sym] * 1.01, now - 9 * DAY_MS, now - 2 * DAY_MS,
+             pnl, "rebalance"))
+    # nav series — card equity + dd — daily rows with the freshest inside
+    # the 30 h staleness budget
+    nav = 10_000.0
+    for wi in range(4):
+        nav += 35.0 * (1 if wi % 2 == 0 else -0.6)
+        for arm in ("A", "B", "BIN"):
+            con.execute(
+                "INSERT INTO resmom_nav (ts_ms,arm,nav_usd,gross_usd,n_positions,dd_pct)"
+                " VALUES (?,?,?,?,10,?)",
+                (now - (4 - wi) * 7 * DAY_MS, arm, round(nav, 2), 10_000.0, -1.2))
+    for arm in ("A", "B", "BIN"):
+        con.execute(
+            "INSERT INTO resmom_nav (ts_ms,arm,nav_usd,gross_usd,n_positions,dd_pct)"
+            " VALUES (?,?,?,?,10,?)",
+            (now - 6 * 3_600_000, arm, round(nav + 12.0, 2), 10_000.0, -0.8))
+    # funding cashflow on the open basket — the aggregate row sums it
+    con.execute(
+        "UPDATE resmom_positions SET funding_usd = 0.42"
+        " WHERE status='open' AND arm='A'")
+    con.execute(
+        "UPDATE resmom_positions SET funding_usd = -0.11"
+        " WHERE status='open' AND arm='BIN'")
+    # daemon heartbeat meta — the card prefers it over nav freshness
+    con.execute(
+        "INSERT INTO resmom_meta (k,v,ts_ms) VALUES ('hb_ts_ms',?,?)",
+        (str(now - 10 * MINUTE_MS), now - 10 * MINUTE_MS))
+    con.commit()
+    con.close()
+    return res
+
+
+def build_fixture_live_dir(base: Path) -> Path:
+    """Synthetic data/live — JevJudge bot.db with one open trade (draining
+    the KILLED experiment) plus closed history, and ivgate's fresh
+    scoreboard in the research hyperliquid.db. Keeps every strategy card
+    out of the error state without touching the real data dir."""
+    live = base / "live"
+    live.mkdir(parents=True, exist_ok=True)
+    now = _now_ms()
+    con = sqlite3.connect(str(live / "bot.db"))
+    con.row_factory = sqlite3.Row
+    con.execute(
+        "CREATE TABLE trades (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " strategy TEXT, symbol TEXT, side TEXT, size REAL, entry_price REAL,"
+        " exit_price REAL, pnl_usd REAL, pnl_pct REAL, entry_fee REAL,"
+        " funding_paid REAL, signal_metadata TEXT, status TEXT,"
+        " entry_time INTEGER, exit_time INTEGER, exit_reason TEXT)")
+    con.execute(
+        "CREATE TABLE candles_1m (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " symbol TEXT, timestamp_ms INTEGER, open REAL, high REAL, low REAL,"
+        " close REAL, volume REAL)")
+    # one open paper row — the card reads «drenando posições abertas», the
+    # state a KILLED experiment with open rows honestly has
+    con.execute(
+        "INSERT INTO trades (strategy,symbol,side,size,entry_price,status,entry_time)"
+        " VALUES ('JevJudge','SOL','long',4.0,124.80,'open',?)",
+        (now - 7 * 3_600_000,))
+    for i, pnl in enumerate((3.4, -1.8, 2.6, -0.9, 4.1)):
+        entry = now - (10 - i) * DAY_MS
+        con.execute(
+            "INSERT INTO trades (strategy,symbol,side,size,entry_price,exit_price,"
+            " pnl_usd,pnl_pct,entry_fee,funding_paid,signal_metadata,status,"
+            " entry_time,exit_time,exit_reason)"
+            " VALUES ('JevJudge','ETH',?,?,?,?,?,?,?,0.0,'{}','closed',?,?,'tp')",
+            ("long" if i % 2 == 0 else "short", 2.0, 2400.0 + i * 10,
+             2405.0 + i * 10, pnl, round(pnl / 4800 * 100, 2), 0.4,
+             entry, entry + 6 * 3_600_000))
+    con.execute(
+        "INSERT INTO candles_1m (symbol,timestamp_ms,open,high,low,close,volume)"
+        " VALUES ('SOL',?,126.0,126.4,125.8,126.20,1000)",
+        (now - MINUTE_MS,))
+    con.execute(
+        "INSERT INTO candles_1m (symbol,timestamp_ms,open,high,low,close,volume)"
+        " VALUES ('ETH',?,2420.0,2422.0,2418.0,2421.0,800)",
+        (now - MINUTE_MS,))
+    con.commit()
+    con.close()
+
+    # ivgate — fresh confirmation board in the research hyperliquid.db
+    import json as _json
+    res = base / "research"
+    res.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(res / "hyperliquid.db"))
+    con.execute(
+        "CREATE TABLE shadow_outcome_scoreboards (id INTEGER PRIMARY KEY"
+        " AUTOINCREMENT, evaluated_at_ms INTEGER, metrics_json TEXT)")
+    board = {
+        "strategy": "VWAPDeviation", "variant": "iv_gate",
+        "sealed": False, "n_independent": 12, "n_evaluated": 18,
+        "confirmation_min_indep": 30,
+        "net_hypothetical_pnl_pct": 1.84, "win_rate": 0.55,
+        "evaluated_ms": now - 3 * 3_600_000, "batch_ms": now - 3 * 3_600_000,
+    }
+    con.execute(
+        "INSERT INTO shadow_outcome_scoreboards (evaluated_at_ms,metrics_json)"
+        " VALUES (?,?)", (now - 3 * 3_600_000, _json.dumps(board)))
+    con.commit()
+    con.close()
+    return live
+
+
+def make_fake_engine(now: int):
+    """Stub engine exposing exactly what the dashboard reads — portfolio KPI
+    metrics and one open position. Capital is the owner's audit example so
+    the unsigned-balance format is visible in the captures."""
+    class _Pos:
+        def __init__(self, entry_price, size, side, entry_ms):
+            self.entry_price = entry_price
+            self.size = size
+            self.side = side
+            self.current_price = entry_price
+            self.entry_time_ms = entry_ms
+            self.metadata = {"strategy": "JevJudge"}
+
+    class _Portfolio:
+        def build_live_dashboard_metrics(self, _marks):
+            return {
+                "capital": 18_864.03,
+                "daily_pnl": 41.20, "daily_pnl_pct": 0.22,
+                "daily_equity_pnl": 41.20,
+                "daily_unrealized_pnl": -12.50,
+                "daily_realized_pnl": 53.70,
+                "day_start_equity": 18_822.83,
+                "max_drawdown_pct": 1.85, "daily_max_drawdown_pct": 0.4,
+                "open_positions": 1, "daily_trades": 3, "total_trades": 212,
+                "timestamp_ms": now, "unrealized_pnl": -12.50,
+            }
+
+        def get_positions_sync(self):
+            return {"ETH": _Pos(2_940.0, 0.5, "long", now - 45 * MINUTE_MS)}
+
+    class _Engine:
+        portfolio = _Portfolio()
+        _latest_price: dict = {}
+        _last_market_events: dict = {}
+        _config = {"mode": "paper"}
+        _running = True
+        uptime_sec = 3_600
+
+        def get_mark_prices_sync(self):
+            return {"ETH": 2_915.0}
+
+    return _Engine()
+
+
 def free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -196,13 +496,22 @@ def main() -> int:
 
     tmp = Path(tempfile.mkdtemp(prefix="lfshot-"))
     lf_dir = build_fixture_lf_dir(tmp)
+    seed_recorder_cycles_healthy(lf_dir)
+    research_dir = build_fixture_research_dir(tmp)
+    live_dir = build_fixture_live_dir(tmp)
 
-    # monkeypatch the LF data dir before any builder runs
+    # monkeypatch the data dirs before any builder runs
     import src.research.paper_trades as pt
     pt._LF_DIR = lf_dir
+    pt._RESEARCH = research_dir
+    pt._LIVE = live_dir
 
     from werkzeug.serving import make_server
+    import src.dashboard.web as webmod
     from src.dashboard.web import create_app
+
+    # fixture motor — the KPI block and the positions table read the engine
+    webmod._engine = make_fake_engine(_now_ms())
 
     app, socketio, _emit = create_app({"cors_allowed_origins": ["*"]})
     port = free_port()

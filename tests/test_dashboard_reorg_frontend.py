@@ -105,13 +105,26 @@ def seed_recorder_cycles(lf_dir: Path, *, access_until: str = "2027-06-01",
     rec.close()
 
 
-def boot_server(lf_dir: Path, *, clear_cache: bool = False):
-    """Boot the real Flask app against the fixture LF dir."""
+def boot_server(lf_dir: Path, *, clear_cache: bool = False,
+                with_research: bool = True, with_engine: bool = True):
+    """Boot the real Flask app against the fixture LF dir. By default the
+    full fixture world is wired — shadow ledgers (Carry/Unlock/Boros/ResMom)
+    and the stub engine — so the positions table and the motor block render
+    honest fixture data."""
     import src.research.paper_trades as pt
     pt._LF_DIR = lf_dir
     from werkzeug.serving import make_server
     import src.dashboard.web as webmod
     from src.dashboard.web import create_app
+    if with_research:
+        from dash_screenshot_harness import (
+            build_fixture_research_dir, build_fixture_live_dir)
+        res_base = Path(tempfile.mkdtemp(prefix="lfres-"))
+        pt._RESEARCH = build_fixture_research_dir(res_base)
+        pt._LIVE = build_fixture_live_dir(res_base)
+    if with_engine:
+        from dash_screenshot_harness import make_fake_engine
+        webmod._engine = make_fake_engine(_now_ms())
     # the TTL cache is module-global — variant tests clear it explicitly so
     # a second boot never serves the previous variant's cached payloads
     if clear_cache:
@@ -147,15 +160,21 @@ def _open_page(browser, base, width=1440):
 
 @pytest.fixture(scope="module", autouse=True)
 def _restore_lf_dir():
-    """boot_server assigns ``pt._LF_DIR`` directly — the Flask app reads it
-    per request, so it cannot be monkeypatched around a single boot. That
-    direct assignment must not leak past this module: the fixture LF data
-    (LF-M4 ETH trades) otherwise pollutes later battery tests that read the
-    real path, e.g. ``test_feed_labels_each_arm``."""
+    """boot_server assigns ``pt._LF_DIR``/``pt._RESEARCH``/``web._engine``
+    directly — the Flask app reads them per request, so they cannot be
+    monkeypatched around a single boot. Those direct assignments must not
+    leak past this module: fixture data (LF-M4 ETH trades, shadow-ledger
+    positions) otherwise pollutes later battery tests that read the real
+    paths, e.g. ``test_feed_labels_each_arm``."""
     import src.research.paper_trades as pt
-    prev = pt._LF_DIR
+    import src.dashboard.web as webmod
+    prev_lf, prev_res, prev_live = pt._LF_DIR, pt._RESEARCH, pt._LIVE
+    prev_engine = webmod._engine
     yield
-    pt._LF_DIR = prev
+    pt._LF_DIR = prev_lf
+    pt._RESEARCH = prev_res
+    pt._LIVE = prev_live
+    webmod._engine = prev_engine
 
 
 @pytest.fixture(scope="module")
@@ -183,6 +202,184 @@ def shared_server(lf_fixture):
     yield base
     srv.shutdown()
     srv.server_close()
+
+
+@requires_chromium
+def test_item1_positions_all_strategies_and_resmom_expand(pw_browser, shared_server):
+    """The unified positions table carries one row per source — LF models,
+    motor, CarryA1, UnlockShort, Boros and the aggregated ResMom arm-A
+    basket — and the ResMom row expands into per-leg detail on click."""
+    page = _open_page(pw_browser, shared_server)
+    try:
+        page.wait_for_selector("#openpos-tbody tr", timeout=30000)
+        page.wait_for_function(
+            "document.querySelector('#openpos-tbody') && "
+            "!document.querySelector('#openpos-tbody').textContent.includes('Waiting')",
+            timeout=30000)
+        srcs = page.evaluate(
+            "[...document.querySelectorAll('#openpos-tbody tr td.fd-strat')]"
+            ".map(td => td.textContent.trim())")
+        for expected in ("LF-M2", "LF-M4", "CarryA1", "UnlockShort", "Boros", "ResMom"):
+            assert any(expected in s for s in srcs), (
+                f"positions table missing {expected}: {sorted(set(srcs))}")
+        # the motor row — the fixture engine holds ETH long for JevJudge
+        assert any("jevjudge" in s.lower() for s in srcs), (
+            f"motor row missing: {sorted(set(srcs))}")
+        # ResMom aggregates the 10-leg basket into a single row
+        agg = page.locator("tr.openpos-agg").first
+        assert "10" in agg.inner_text(), f"ResMom aggregate row: {agg.inner_text()!r}"
+        legs_before = page.evaluate(
+            "document.querySelectorAll('tr.openpos-leg').length")
+        assert legs_before > 0, "no resmom detail legs rendered"
+        hidden = page.evaluate(
+            "[...document.querySelectorAll('tr.openpos-leg')]"
+            ".filter(tr => tr.style.display === 'none').length")
+        assert hidden == legs_before, "detail legs must start collapsed"
+        agg.click()
+        page.wait_for_timeout(200)
+        visible = page.evaluate(
+            "[...document.querySelectorAll('tr.openpos-leg')]"
+            ".filter(tr => tr.style.display !== 'none').length")
+        assert visible == legs_before, "click did not expand the resmom detail"
+        leg_txt = page.evaluate(
+            "[...document.querySelectorAll('tr.openpos-leg')]"
+            ".map(tr => tr.textContent).join(' ')")
+        assert "DOGE" in leg_txt, f"leg detail missing symbols: {leg_txt[:200]}"
+    finally:
+        page.close()
+
+
+@requires_chromium
+def test_item2_money_format(pw_browser, shared_server):
+    """Capital renders unsigned ($18 864,03 — nbsp thousands, decimal
+    comma); gains carry «+»; zero or rounds-to-zero renders $0,00 with
+    no sign anywhere."""
+    page = _open_page(pw_browser, shared_server)
+    try:
+        cap = page.locator("#kpi-capital").inner_text()
+        assert not cap.startswith(("+", "−", "-")), f"capital signed: {cap!r}"
+        assert cap == "$18\xa0864,03", f"capital format: {cap!r}"
+        # a real gain in the fixture — motor daily pnl +41,20
+        daily = page.locator("#kpi-daily-total").inner_text()
+        assert daily.startswith("+$"), f"gain missing plus: {daily!r}"
+        # format-function invariants — the audit examples verbatim
+        checks = page.evaluate("""({
+            zero: fmtUsd(0), tiny: fmtUsd(0.004), tinyNeg: fmtUsd(-0.004),
+            gain: fmtUsd(4.86), loss: fmtUsd(-4.86),
+            bigBare: fmtUsdBare(18864.03), negBare: fmtUsdBare(-100),
+        })""")
+        assert checks["zero"] == "$0,00", checks
+        assert checks["tiny"] == "$0,00", checks
+        assert checks["tinyNeg"] == "$0,00", checks
+        assert checks["gain"] == "+$4,86", checks
+        assert checks["loss"] == "−$4,86", checks
+        assert checks["bigBare"] == "$18\xa0864,03", checks
+        assert not checks["negBare"].startswith("+"), checks
+    finally:
+        page.close()
+
+
+@requires_chromium
+def test_item3_nav_full_width_real_fonts_distinct_colors(pw_browser, shared_server):
+    """The NAV svg truly spans the panel content width at 1440px, its axis
+    text is a real 12px on screen, and the six model colors are pairwise
+    distinct."""
+    page = _open_page(pw_browser, shared_server, width=1440)
+    try:
+        page.wait_for_selector("#lfm-nav svg", timeout=30000)
+        geo = page.evaluate("""(() => {
+            const panel = document.getElementById('lfm-nav');
+            const svg = panel.querySelector('svg');
+            const cs = getComputedStyle(panel);
+            const inner = panel.clientWidth
+                - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0);
+            return {svgW: svg.getBoundingClientRect().width, inner};
+        })()""")
+        assert geo["svgW"] >= geo["inner"] - 6, (
+            f"nav svg {geo['svgW']:.0f}px does not fill panel inner {geo['inner']:.0f}px")
+        # 1 user unit = 1 px — the svg is not scaled down, so font-size 12
+        # in the markup is a real 12px on screen
+        sizes = page.evaluate(
+            "[...document.querySelectorAll('#lfm-nav svg text')]"
+            ".map(t => parseFloat(getComputedStyle(t).fontSize))")
+        assert sizes, "no svg axis text found"
+        assert min(sizes) >= 12, f"svg text below 12px: {sizes}"
+        # distinctness of what the user actually sees — the six series
+        # strokes in the svg and the legend swatches must be pairwise
+        # distinct (M1/M6 were identical before the audit fix)
+        strokes = page.evaluate(
+            "[...document.querySelectorAll('#lfm-nav svg path')]"
+            ".map(p => p.getAttribute('stroke')).filter(Boolean)")
+        assert len(strokes) == 6, f"expected 6 series paths, got {len(strokes)}"
+        assert len(set(strokes)) == 6, f"series colors not distinct: {strokes}"
+    finally:
+        page.close()
+
+
+@requires_chromium
+def test_item4_card_statusline_and_details(pw_browser, shared_server):
+    """Visible status is only «em posição» / «à espera de sinal» — or «em
+    teste, não abre posições» for the dry M6. cluster and the
+    a-avaliar/theta/no_signal line live inside Details, never at sight."""
+    page = _open_page(pw_browser, shared_server)
+    try:
+        page.wait_for_selector(".lfm-card", timeout=30000)
+        scan = page.evaluate("""[...document.querySelectorAll('.lfm-statusline')]
+            .map(el => (el.querySelector('span') || el).textContent.trim())""")
+        assert scan, "no scan lines rendered"
+        allowed = ("em posição", "à espera de sinal", "em teste, não abre posições")
+        for line in scan:
+            assert any(a in line for a in allowed), f"unexpected visible status: {line!r}"
+            assert "a avaliar" not in line, f"theta/no_signal leaked to sight: {line!r}"
+            assert "cluster" not in line, f"cluster leaked to sight: {line!r}"
+        # the fixture has no m6_start.json — M6 is dry and must say so
+        m6 = page.evaluate("""(() => {
+            const c = [...document.querySelectorAll('.lfm-card')]
+                .find(el => el.textContent.includes('M6'));
+            const s = c ? c.querySelector('.lfm-statusline span') : null;
+            return s ? s.textContent : '';
+        })()""")
+        assert "em teste, não abre posições" in m6, f"M6 dry line: {m6!r}"
+        # cluster/theta still exist — inside the collapsed details block
+        det = page.evaluate("""[...document.querySelectorAll('.lfm-details')]
+            .map(el => el.textContent).join(' ')""")
+        assert "cluster" in det or "a avaliar" in det, (
+            "details lost the cluster/theta info entirely")
+    finally:
+        page.close()
+
+
+@requires_chromium
+def test_item8_min_font_12px_main_view(pw_browser, shared_server):
+    """Every visible text element in the Principal view computes at 12px
+    or more — html and svg text included — at 1440px and at 375px."""
+    probe = """(() => {
+        const view = document.getElementById('view-main');
+        const bad = [];
+        const walk = view.querySelectorAll('*');
+        for (const el of walk) {
+            if (!el.getClientRects().length) continue;
+            const fs = parseFloat(getComputedStyle(el).fontSize);
+            if (fs < 12 && (el.textContent || '').trim()) {
+                const own = [...el.childNodes].some(
+                    n => n.nodeType === 3 && n.textContent.trim());
+                if (own || el.tagName === 'text') {
+                    const cls = el.className.baseVal !== undefined
+                        ? el.className.baseVal : el.className;
+                    bad.push(el.tagName + '.' + String(cls).split(' ')[0] + '=' + fs + 'px');
+                }
+            }
+        }
+        return [...new Set(bad)].slice(0, 12);
+    })()"""
+    for width in (1440, 375):
+        page = _open_page(pw_browser, shared_server, width=width)
+        try:
+            page.wait_for_selector(".lfm-card", timeout=30000)
+            bad = page.evaluate(probe)
+            assert not bad, f"text below 12px at {width}px: {bad}"
+        finally:
+            page.close()
 
 
 @requires_chromium

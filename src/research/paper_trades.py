@@ -1888,6 +1888,12 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
                 baseline = float(nr["nav"])
         if baseline is not None and latest is not None:
             pnl_today = round(latest - baseline, 6)
+    if pnl_today is None and not trades and not pos_rows:
+        # never traded and flat: nav is definitionally $10k at midnight and
+        # now, so the day PnL is exactly zero — not unknown. A model with
+        # trades (or an open position) and no baseline stays honestly null
+        # and keeps the summary «partial» (owner audit 2026-12-23 item 9).
+        pnl_today = 0.0
     try:
         dec_rows = con.execute(
             "SELECT decision, dry, cause FROM lf_decisions"
@@ -2420,6 +2426,14 @@ def _lf_summary_fragment(rows: List[Dict[str, Any]], now_ms: int) -> Dict[str, A
     }
 
 
+def _openpos_entry(entry_ms: Any, now: int) -> Tuple[Optional[int], Optional[int]]:
+    try:
+        ms = int(entry_ms or 0)
+    except (TypeError, ValueError):
+        ms = 0
+    return (ms or None, max(0, now - ms) if ms else None)
+
+
 def build_open_positions_payload(now_ms: Optional[int] = None,
                                  engine_positions: Optional[List[Dict[str, Any]]] = None,
                                  models_payload: Optional[Dict[str, Any]] = None
@@ -2427,20 +2441,32 @@ def build_open_positions_payload(now_ms: Optional[int] = None,
     """Unified open-positions table across every ledger, read-only.
 
     Rows are labeled per source — ``LF-<model>`` for the experiment, the
-    engine position's own strategy name for the old motor. Age is derived
-    here (not stored) so the table is trivially sortable client-side.
-    Missing paper.db or a missing engine degrades to fewer rows, never to
-    an error — empty means flat, and the UI says exactly that. The caller
-    may pass a cached models payload to avoid recomputation.
+    engine position's own strategy name for the old motor, and one row per
+    shadow-ledger position for CarryA1 / UnlockShort / Boros. ResMom is a
+    single aggregated row for the registered arm (count in «N moedas») with
+    the per-leg detail embedded in ``legs`` — reference arms labeled as
+    such. Fields the ledger does not have are honest nulls (the UI renders
+    «—»), never invented numbers.
+
+    Every source is read independently: a missing or unreadable ledger
+    names itself in ``errors`` — «sem posições abertas» is only honest when
+    ``all_sources_read`` is true. The caller may pass a cached models
+    payload to avoid recomputation.
     """
     now = now_ms or int(time.time() * 1000)
     rows: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
+
+    # ── Liquidate.Fun models ──
     try:
         models = models_payload or build_liquidatefun_models_payload(now)
+        if models.get("state") == "error" or not models.get("rows"):
+            detail = models.get("state_detail") or models.get("error") or "paper.db ausente"
+            errors.append({"source": "Liquidate.Fun", "detail": str(detail)})
         for r in models.get("rows", []):
             model = r.get("model")
             for p in r.get("positions") or []:
-                entry_ms = int(p.get("entry_ms") or 0)
+                e_ms, age = _openpos_entry(p.get("entry_ms"), now)
                 rows.append({
                     "source": f"LF-{model}",
                     "symbol": p.get("symbol"),
@@ -2449,16 +2475,15 @@ def build_open_positions_payload(now_ms: Optional[int] = None,
                     "entry": p.get("entry"),
                     "unreal_usd": p.get("unreal_usd"),
                     "mark_fresh": p.get("mark_fresh"),
-                    "entry_ms": entry_ms or None,
-                    "age_ms": max(0, now - entry_ms) if entry_ms else None,
+                    "entry_ms": e_ms,
+                    "age_ms": age,
                 })
-    except Exception:  # noqa: BLE001 — engine rows still render without LF
-        pass
+    except Exception as exc:  # noqa: BLE001 — other sources still render
+        errors.append({"source": "Liquidate.Fun", "detail": str(exc)})
+
+    # ── old engine (in-process positions passed by the caller) ──
     for p in engine_positions or []:
-        try:
-            entry_ms = int(p.get("entry_time") or 0)
-        except (TypeError, ValueError):
-            entry_ms = 0
+        e_ms, age = _openpos_entry(p.get("entry_time"), now)
         rows.append({
             "source": str(p.get("strategy") or "motor"),
             "symbol": p.get("symbol"),
@@ -2467,11 +2492,135 @@ def build_open_positions_payload(now_ms: Optional[int] = None,
             "entry": p.get("entry_price"),
             "unreal_usd": p.get("unrealized_pnl"),
             "mark_fresh": True,
-            "entry_ms": entry_ms or None,
-            "age_ms": max(0, now - entry_ms) if entry_ms else None,
+            "entry_ms": e_ms,
+            "age_ms": age,
         })
+
+    # ── shadow ledgers — each one probed so a missing/corrupt db names
+    # itself instead of silently reading as flat ──
+    def _probe(label: str, db_name: str, table: str,
+               extract) -> None:
+        db_path = _RESEARCH / db_name
+        if not db_path.exists():
+            errors.append({"source": label, "detail": "ledger ausente"})
+            return
+        try:
+            probe = _ro(db_path, timeout=2.0)
+            if probe is None:
+                errors.append({"source": label, "detail": "ledger ilegível"})
+                return
+            try:
+                has_table = probe.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table'"
+                    " AND name=?", (table,)).fetchone()
+                if not has_table:
+                    errors.append({"source": label,
+                                   "detail": f"tabela {table} em falta"})
+                    return
+            finally:
+                probe.close()
+            extract()
+        except Exception as exc:  # noqa: BLE001 — one source never kills the rest
+            errors.append({"source": label, "detail": str(exc)})
+
+    def _carry() -> None:
+        for o in _carry_detail(now)["open"]:
+            e_ms, age = _openpos_entry(o.get("entry_ms"), now)
+            rows.append({
+                "source": "CarryA1",
+                "symbol": o.get("symbol"),
+                "side": o.get("side"),
+                "qty": o.get("size"),
+                "entry": o.get("entry"),
+                "unreal_usd": o.get("unreal_usd"),
+                "mark_fresh": True,
+                "entry_ms": e_ms,
+                "age_ms": age,
+            })
+
+    def _unlock() -> None:
+        for o in _unlock_detail(now)["open"]:
+            e_ms, age = _openpos_entry(o.get("entry_ms"), now)
+            rows.append({
+                "source": "UnlockShort",
+                "symbol": o.get("symbol"),
+                "side": o.get("side"),
+                "qty": o.get("size"),
+                "entry": o.get("entry"),
+                # no mark-to-market in the ledger — honest null renders «—»
+                "unreal_usd": o.get("unreal_usd"),
+                "mark_fresh": True,
+                "entry_ms": e_ms,
+                "age_ms": age,
+            })
+
+    def _boros() -> None:
+        for o in _boros_detail(now)["open"]:
+            e_ms, age = _openpos_entry(o.get("entry_ms"), now)
+            rows.append({
+                "source": "Boros",
+                "symbol": o.get("symbol"),
+                "side": o.get("side"),
+                "qty": o.get("size"),
+                # entry terms are a fixed rate, not a price — «entrada»
+                # stays honestly empty rather than dressed as a dollar price
+                "entry": None,
+                "unreal_usd": o.get("unreal_usd"),
+                "mark_fresh": True,
+                "entry_ms": e_ms,
+                "age_ms": age,
+            })
+
+    def _resmom() -> None:
+        d = _resmom_detail(now)
+        legs: List[Dict[str, Any]] = []
+        reg_ms: List[int] = []
+        for o in d["open"]:
+            arm = str(o.get("arm") or "?")
+            e_ms, age = _openpos_entry(o.get("entry_ms"), now)
+            legs.append({
+                "arm": arm,
+                "arm_label": _resmom_arm_label(arm),
+                "symbol": o.get("symbol"),
+                "side": o.get("side"),
+                "qty": o.get("size"),
+                "entry": o.get("entry"),
+                "unreal_usd": o.get("unreal_usd"),
+                "entry_ms": e_ms,
+                "age_ms": age,
+            })
+            if arm == _RESMOM_REG_ARM and e_ms:
+                reg_ms.append(e_ms)
+        reg_legs = [l for l in legs if l["arm"] == _RESMOM_REG_ARM]
+        if reg_legs:
+            oldest = min(reg_ms) if reg_ms else None
+            rows.append({
+                "source": _resmom_arm_label(_RESMOM_REG_ARM),
+                "symbol": f"{len(reg_legs)} moedas",
+                "side": None,
+                "qty": None,
+                "entry": None,
+                # no marks in the ledger — honest null renders «—»
+                "unreal_usd": None,
+                "mark_fresh": True,
+                "entry_ms": oldest,
+                "age_ms": max(0, now - oldest) if oldest else None,
+                "aggregate": True,
+                "legs": legs,
+            })
+
+    _probe("CarryA1", "carry_shadow.db", "episodes", _carry)
+    _probe("UnlockShort", "unlock_shadow.db", "unlock_sims", _unlock)
+    _probe("Boros", "boros_shadow.db", "boros_trades", _boros)
+    _probe("ResMom", "resmom_shadow.db", "resmom_positions", _resmom)
+
     rows.sort(key=lambda r: r.get("entry_ms") or 0, reverse=True)
-    return {"rows": rows, "generated_ms": now}
+    return {
+        "rows": rows,
+        "errors": errors,
+        "all_sources_read": not errors,
+        "generated_ms": now,
+    }
 
 
 def build_liquidatefun_models_payload(now_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -2615,12 +2764,14 @@ _LF_COIN_ORDER = ("BTC", "ETH", "SOL")
 # falsifiable hypotheses live in the prereg; these are the plain-language
 # summaries of what each model does, per prereg §2 and the M6 spec §1).
 _LF_MODEL_DESC = {
-    "M1": "segue o forced flow de stops/TP reais pendentes na HL (banda ±1%)",
-    "M2": "segue a continuação das liquidações multi-venue da última hora",
-    "M3": "convergência do prémio de funding HL face a outras venues",
-    "M4": "agente LLM fixo que decide long/short/wait de 15 em 15 min",
-    "M5": "agente autónomo que reescreve a sua spec com investigação web",
-    "M6": "agente de eventos: vigia cada minuto, chama o LLM quando o detector dispara",
+    # exact owner-specified sentences (audit 2026-12-23 item 5) — plain
+    # Portuguese, one line each, no jargon
+    "M1": "Segue os stops e targets à espera perto do preço.",
+    "M2": "Segue o movimento depois de grandes liquidações.",
+    "M3": "Aproveita diferenças no funding entre bolsas.",
+    "M4": "IA que decide de 15 em 15 minutos.",
+    "M5": "IA que cria e testa as próprias estratégias.",
+    "M6": "IA que vigia o mercado ao minuto e decide de 5 em 5 minutos.",
 }
 _LF_ENDPOINT_TABLES = {
     "snapshot": "snapshot_cycles",

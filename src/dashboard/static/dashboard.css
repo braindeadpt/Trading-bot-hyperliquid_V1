@@ -896,36 +896,60 @@ body { padding: 8px 14px 12px; font-size: 12.5px; line-height: 1.35; }
 
 /* ── mobile 375px — sem scroll horizontal, tabelas em linhas compactas ── */
 @media (max-width: 600px) {
-    /* tabelas passam a cartões-linha: cabeçalho some, cada célula ganha
-       o seu rótulo via data-label */
+    /* trades e posições em 2 linhas (owner audit 2026-12-23 item 7):
+       linha 1 — estratégia · moeda · lado · PnL; linha 2 — hora · razão
+       (posições: «há»). O resto abre ao tocar (tr.m-open). */
     .feed-table thead, .pos-table thead { display: none; }
     .feed-table tr, .pos-table tr {
         display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-columns: auto auto auto 1fr;
         gap: 2px 10px;
         padding: 7px 10px;
         border-bottom: 1px solid var(--border);
+        cursor: pointer;
     }
     .feed-table td, .pos-table td {
-        display: flex; justify-content: space-between; gap: 8px;
+        display: block;
         border-bottom: none; padding: 1px 0; white-space: normal;
-        text-align: right;
+        text-align: left;
     }
-    .feed-table td::before, .pos-table td::before {
+    /* ── linha 1 ── */
+    .feed-table td.fd-strat, .pos-table td[data-label="estratégia"] { grid-column: 1; grid-row: 1; }
+    .feed-table td.fd-sym, .pos-table td[data-label="moeda"] { grid-column: 2; grid-row: 1; font-weight: 600; }
+    .feed-table td[data-label="lado"], .pos-table td[data-label="lado"] { grid-column: 3; grid-row: 1; }
+    .feed-table td[data-label="PnL"], .pos-table td[data-label="PnL aberto"] {
+        grid-column: 4; grid-row: 1; justify-self: end; text-align: right;
+    }
+    /* ── linha 2 ── */
+    .feed-table td.fd-time { grid-column: 1 / 3; grid-row: 2; color: var(--dim); }
+    .feed-table td.fd-reason { grid-column: 3 / 5; grid-row: 2; color: var(--dim); }
+    .pos-table td[data-label="há"] { grid-column: 1 / 3; grid-row: 2; color: var(--dim); }
+    /* ── escondidas até ao toque ── */
+    .feed-table td[data-label="size"], .feed-table td[data-label="entrada"],
+    .feed-table td[data-label="saída"], .feed-table td[data-label="funding"],
+    .pos-table td[data-label="entrada"] {
+        display: none;
+    }
+    .feed-table tr.m-open td[data-label="size"], .feed-table tr.m-open td[data-label="entrada"],
+    .feed-table tr.m-open td[data-label="saída"], .feed-table tr.m-open td[data-label="funding"],
+    .pos-table tr.m-open td[data-label="entrada"] {
+        display: flex; justify-content: space-between; gap: 8px;
+        grid-column: 1 / -1; grid-row: auto;
+    }
+    .feed-table tr.m-open td::before, .pos-table tr.m-open td[data-label="entrada"]::before {
         content: attr(data-label);
         color: var(--dim); font-size: 12px; text-align: left;
         text-transform: uppercase; letter-spacing: 0.04em;
     }
+    /* linhas sem células de dados (empty/error) fluem normalmente */
     .feed-table td[colspan], .pos-table td[colspan] {
-        grid-column: 1 / -1; justify-content: center;
+        grid-column: 1 / -1; text-align: center;
     }
-    .feed-table td[colspan]::before, .pos-table td[colspan]::before { content: none; }
-    /* razão ocupa a linha toda — é o texto comprido */
-    .feed-table td.fd-reason { grid-column: 1 / -1; }
-    /* batch rows: não têm data-labels completos — ficam em fluxo simples */
-    .feed-table tr.feed-batch, .feed-table tr.feed-leg { display: table-row; }
+    /* batch rows e legs: fluxo próprio, sem o esquema de 2 linhas */
+    .feed-table tr.feed-batch, .feed-table tr.feed-leg { display: table-row; cursor: pointer; }
     .feed-table tr.feed-batch td, .feed-table tr.feed-leg td { display: table-cell; }
-    .feed-table tr.feed-batch td::before, .feed-table tr.feed-leg td::before { content: none; }
+    /* pernas do agregado ResMom indentam um pouco */
+    .pos-table tr.openpos-leg td.openpos-leg-indent { padding-left: 12px; }
 }
 
 @media (max-width: 720px) {
@@ -955,3 +979,9 @@ body { padding: 8px 14px 12px; font-size: 12.5px; line-height: 1.35; }
     flex-wrap: wrap; row-gap: 2px; column-gap: 8px;
     padding-top: 4px; padding-bottom: 4px;
 }
+
+/* aggregate positions row — tappable disclosure */
+.pos-table tr.openpos-agg { cursor: pointer; }
+.pos-table tr.openpos-agg:hover td { background: rgba(255,255,255,0.02); }
+.pos-table tr.openpos-leg td { background: rgba(88,166,255,0.03); }
+.openpos-error { color: var(--warn); padding: 8px 10px; }
