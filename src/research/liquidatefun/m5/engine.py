@@ -61,7 +61,8 @@ class M5TradingEngine:
         # infrastructure reuse: the daemon's generic read/scan/funding
         # machinery is model-agnostic — M5 gets the same §3 treatment
         self.infra = PaperDaemon(ledger, recorder_db=recorder_db,
-                                 bot_db=bot_db, models=(), now_ms=now_ms)
+                                 bot_db=bot_db, start_path=start_path,
+                                 models=(), now_ms=now_ms)
         self.features = SqlFeatureSource(recorder_db, bot_db)
 
     def close(self) -> None:

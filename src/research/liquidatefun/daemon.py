@@ -60,6 +60,7 @@ from .paper import (
     MINUTE_MS,
     MIN_N_INDEP_CONCLUSIVE,
     PaperLedger,
+    canonical_candle_rows,
     exit_fill_price,
     first_scan_minute,
     funding_boundaries,
@@ -216,6 +217,9 @@ class PaperDaemon:
             return None
 
     def key_expired(self, t_ms: int) -> bool:
+        end_ms = experiment_window_end_ms(self.start_path)
+        if end_ms is not None and int(t_ms) >= end_ms:
+            return False
         raw = self.latest_access_until()
         if not raw:
             return False  # unknown is not expired — absence of evidence
@@ -257,8 +261,7 @@ class PaperDaemon:
                 "SELECT timestamp_ms, high, low, close FROM candles_1m"
                 " WHERE symbol=? AND timestamp_ms>=? AND timestamp_ms<?"
                 " ORDER BY timestamp_ms", (symbol, from_ms, to_ms)).fetchall()
-            return [(int(r["timestamp_ms"]), float(r["high"]), float(r["low"]),
-                     float(r["close"])) for r in rows]
+            return canonical_candle_rows(rows)
         except sqlite3.Error as exc:
             logger.warning("candles read failed for %s: %s", symbol, type(exc).__name__)
             return []
@@ -300,7 +303,7 @@ class PaperDaemon:
         first_minute = first_scan_minute(int(pos["entry_ts_ms"]))
         candles = self.candles_1m(pos["symbol"], first_minute, t_ms + MINUTE_MS)
         event, missing, max_gap = scan_exit(pos, candles, t_ms)
-        right_ts = event.ts_ms if event else t_ms
+        right_ts = event.ts_ms + MINUTE_MS if event else t_ms
         funding, events = self.accrue_funding(pos, right_ts)
         # the scan re-walks the whole window from entry every cycle — the
         # totals it returns ARE the lifetime values (no accumulation, or the

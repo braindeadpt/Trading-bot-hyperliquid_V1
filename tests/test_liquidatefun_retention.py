@@ -344,3 +344,36 @@ def test_storage_blocked_fail_closed_on_path_error(tmp_path):
     assert state["block_research"] is True
     assert state["cause"] == "storage_path_error"
     store.close()
+
+
+def test_startup_done_survives_step_retention(world):
+    """startup_done is harvested into permanent meta before lf_m5_steps older
+    than 14 days are deleted; cleanup must never re-open the startup session."""
+    from src.research.liquidatefun.m5.research import ResearchLoop
+
+    store = world["store"]
+    old = T0 - 20 * DAY_MS
+    store.insert_session("startup-old", "startup", old)
+    step = 1
+    for doc in ("strategy_audit", "research_backlog", "agents_md", "prereg"):
+        store.insert_step(
+            "startup-old", step, old + step * 1000, "tool", tool_name="read_doc",
+            tool_args_json=json.dumps({"name": doc}),
+            tool_result_excerpt='{"ok": true}')
+        step += 1
+    for tag in ("pitfalls", "checklist"):
+        store.insert_step(
+            "startup-old", step, old + step * 1000, "tool", tool_name="web_fetch",
+            tool_args_json=json.dumps({
+                "url": f"https://raw.githubusercontent.com/RitOnchain/awesome-claude-trading/main/backtesting/{tag}.md"}),
+            tool_result_excerpt='{"ok": true}')
+        step += 1
+    loop = ResearchLoop.__new__(ResearchLoop)
+    loop.store = store
+    assert loop.startup_done() is True
+
+    rep = run_retention(world["rec_path"], world["m5_path"], world["lf_dir"], T0)
+
+    assert rep["deleted"]["lf_m5_steps"] == 6
+    assert store.connect().execute("SELECT COUNT(*) FROM lf_m5_steps").fetchone()[0] == 0
+    assert loop.startup_done() is True

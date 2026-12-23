@@ -241,6 +241,23 @@ class ExitEvent:
         return f"ExitEvent({self.reason}@{self.price} ts={self.ts_ms})"
 
 
+def canonical_candle_rows(rows: Iterable[Tuple[Any, ...]]) -> List[Tuple[Any, ...]]:
+    """Canonicalize candle timestamps to minute starts.
+
+    Live ``candles_1m`` rows use the candle builder's close_time (minute end
+    minus 1 ms), while older backfilled rows may already be minute-aligned.
+    Flooring both forms to the minute gives the Liquidate.Fun scan/cadence
+    arithmetic one canonical clock. When both forms exist for one minute the
+    later raw row wins, which prefers the live close_time row over the older
+    backfill duplicate.
+    """
+    by_minute: Dict[int, Tuple[Any, ...]] = {}
+    for row in rows:
+        minute = (int(row[0]) // MINUTE_MS) * MINUTE_MS
+        by_minute[minute] = (minute, *row[1:])
+    return [by_minute[minute] for minute in sorted(by_minute)]
+
+
 def first_scan_minute(entry_ts_ms: int) -> int:
     """First 1m candle lying entirely at/after the entry. An entry inside a
     minute skips that candle: its high/low include prices from before the
@@ -478,11 +495,12 @@ class PaperLedger:
                        funding_usd: float, funding_events: List[Dict[str, Any]],
                        missing_candles: int, dry: bool = False,
                        data_gap_min: int = 0,
-                       detail: Optional[Dict[str, Any]] = None) -> int:
-        """Close into lf_trades with full cost accounting. Returns trade id.
-        ``data_gap_min`` is the longest contiguous candle hole (missing 1m
-        minutes) the position crossed; strictly more than
-        DATA_GAP_FLAG_MINUTES flags the trade — the fill rule never changes."""
+                       detail: Optional[Dict[str, Any]] = None) -> Optional[int]:
+        """Close into lf_trades with full cost accounting. Returns trade id,
+        or None when the position was already closed. ``data_gap_min`` is the
+        longest contiguous candle hole (missing 1m minutes) the position
+        crossed; strictly more than DATA_GAP_FLAG_MINUTES flags the trade —
+        the fill rule never changes."""
         side = position["side"]
         qty = float(position["qty"])
         pnl_gross = gross_pnl(side, qty, float(position["entry_price"]), exit_price)
@@ -494,6 +512,14 @@ class PaperLedger:
         con = self.connect()
         con.execute("BEGIN IMMEDIATE")
         try:
+            transitioned = con.execute(
+                "UPDATE lf_positions SET status='closed' WHERE id=? AND status='open'",
+                (position["id"],)).rowcount
+            if transitioned != 1:
+                con.execute("ROLLBACK")
+                logger.warning("close_position refused: position %s is not open",
+                               position["id"])
+                return None
             cur = con.execute(
                 "INSERT INTO lf_trades (position_id, model, symbol, side, qty,"
                 " notional_usd, entry_ts_ms, entry_mid, entry_price, sl_price,"
@@ -512,8 +538,6 @@ class PaperLedger:
                  1 if data_gap_min > DATA_GAP_FLAG_MINUTES else 0, int(data_gap_min),
                  1 if dry else 0, position.get("agent_version"),
                  json.dumps(detail or {}, default=str)))
-            con.execute("UPDATE lf_positions SET status='closed' WHERE id=?",
-                        (position["id"],))
             con.execute("COMMIT")
             return int(cur.lastrowid)
         except Exception:

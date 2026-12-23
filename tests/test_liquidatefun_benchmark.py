@@ -437,3 +437,77 @@ def test_daemon_records_b1_b2_evidence_once_after_window_end(tmp_path):
     assert "benchmark" not in second["models"]["M1"]
     assert len(rows) == 2  # once per model — deterministic evidence, no re-rolls
     ledger.close()
+
+
+# ---------------------------------------------------------------------------
+# Owner audit fixes 2026-12-23 — F-08
+# ---------------------------------------------------------------------------
+
+def test_b2_missing_entry_candle_never_falls_back_to_real_trade_price(tmp_path, monkeypatch):
+    """F-08 red: a random B2 entry without a valid entry-minute close is
+    excluded as no_entry_price; the original trade's mid is not a substitute."""
+    import random
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    monkeypatch.setattr(random.Random, "choice", lambda self, seq: tuple(seq)[-1])
+    bot = make_bot_db(tmp_path / "bot.db")
+    bot.close()  # deliberately no candles at the randomly chosen instant
+    ledger = PaperLedger(db_path=tmp_path / "paper.db")
+    write_one_real_trade(
+        ledger, "M1", side="long", duration_ms=30 * MINUTE_MS, hold_hours=1.0)
+
+    out = RandomBenchmark(
+        ledger, tmp_path / "bot.db",
+        window_start_ms=T0, window_end_ms=T0 + 2 * HOUR_MS,
+    ).run("M1", n_replicas=2)
+
+    assert out["b2"]["n_entry_price_fallback"] == 0
+    assert out["b2"]["exit_reasons"]["no_entry_price"] == 2
+    assert out["b2"]["n_replicas"] == 0
+    ledger.close()
+
+
+def test_benchmark_normalizes_close_time_candles(tmp_path):
+    """B1/B2 replay must see canonical minute starts even though production
+    candle rows are stored at close_time."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    bot_path = tmp_path / "bot.db"
+    bot = make_bot_db(bot_path)
+    raw_close_ts = T0 + MINUTE_MS - 1
+    bot.execute(
+        "INSERT INTO candles_1m (symbol, timestamp_ms, open, high, low, close, volume)"
+        " VALUES (?,?,?,?,?,?,?)",
+        ("BTC", raw_close_ts, 100.0, 101.0, 99.0, 100.5, 10.0))
+    bot.commit()
+    bot.close()
+    ledger = PaperLedger(db_path=tmp_path / "paper.db")
+
+    bench = RandomBenchmark(ledger, bot_path)
+    series = bench._candles_index(["BTC"], T0, T0 + 2 * MINUTE_MS)
+
+    assert series["BTC"][0] == [T0]
+    assert series["BTC"][3] == [100.5]
+    ledger.close()
+
+
+def test_b2_window_starts_at_the_models_first_valid_trade(tmp_path):
+    """F-08 red: experiment_start's calendar date is not the random-entry
+    window start when the model's first valid trade happens later."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    bot = make_bot_db(tmp_path / "bot.db")
+    bot.close()
+    ledger = PaperLedger(db_path=tmp_path / "paper.db")
+    first_entry = T0 + 2 * HOUR_MS
+    write_one_real_trade(
+        ledger, "M2", side="long", entry=first_entry,
+        duration_ms=30 * MINUTE_MS, hold_hours=1.0)
+
+    out = RandomBenchmark(
+        ledger, tmp_path / "bot.db",
+        window_start_ms=T0, window_end_ms=T0 + 6 * HOUR_MS,
+    ).run("M2", n_replicas=1)
+
+    assert out["b2"]["window_start_ms"] == first_entry
+    ledger.close()

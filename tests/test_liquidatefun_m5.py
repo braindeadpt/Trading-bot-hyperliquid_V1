@@ -1420,7 +1420,7 @@ class TestEmptyResponseRetry:
         err = [st for st in steps if st["kind"] == "error"]
         assert len(err) == 1
         detail = json.loads(err[0]["detail_json"])
-        assert detail["attempt"] == 1 and detail["retry"] == "immediate"
+        assert detail["attempt"] == 1 and detail["retry"] == "immediate_reasoning_off"
         assert detail["finish_reason"] == "length"
         assert detail["reasoning_tokens"] == 7900
         assert detail["completion_tokens"] == 8000
@@ -1866,3 +1866,210 @@ def test_m5_loop_runs_once_per_slot_at_b45(harness):
     engine.run_forever(stop_flag=lambda: len(seen) >= 3, sleep_s=sleep_s)
     first = ms("2026-12-18T11:05:45Z")
     assert seen == [first + i * 5 * MINUTE_MS for i in range(3)]
+
+
+def test_empty_response_retry_turns_reasoning_off_for_that_call_only(research_harness):
+    """2026-12-22 19:00: 64 000 tokens of reasoning, zero answer, twice. The
+    retry must differ from the failed call, and later steps must reason again."""
+    from src.research.liquidatefun.marin_client import MarinEmptyResponseError
+
+    class RunawayOnce(FakeMarin):
+        def chat_completion(self, messages, **kwargs):
+            if self.calls == 0:
+                self.calls += 1
+                self.requests.append({"messages": list(messages), "kwargs": kwargs})
+                raise MarinEmptyResponseError(
+                    "Marin assistant message has no string content",
+                    finish_reason="length",
+                    usage={"prompt_tokens": 30_680, "completion_tokens": 64_000})
+            return super().chat_completion(messages, **kwargs)
+
+    marin = RunawayOnce([
+        _marin_response(tool_calls=[{"id": "c1", "type": "function", "function": {
+            "name": "read_spec", "arguments": "{}"}}]),
+        _marin_response(content="done"),
+    ])
+    session = research_harness["make_session"](marin, kind="scheduled")
+    result = session.run()
+    assert result["outcome"] == "no_change" and marin.calls == 3
+    failed, retry, following = [r["kwargs"] for r in marin.requests]
+    assert "extra_body" not in failed and "extra_body" not in following
+    assert retry["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    details = [json.loads(s["detail_json"]) for s in
+               research_harness["store"].session_steps(session.uuid)
+               if s["kind"] == "message"]
+    assert [d["reasoning"] for d in details] == ["off", "on"]
+
+
+# ---------------------------------------------------------------------------
+# Owner audit fixes 2026-12-23 — F-02/F-05/F-07/startup retention
+# ---------------------------------------------------------------------------
+
+def test_backtest_does_not_scan_the_candle_before_entry():
+    """F-02 red: the minute ending exactly at the decision instant is a
+    pre-entry candle; its high/low must never stop the new position out."""
+    from src.research.liquidatefun.m5.backtest import run_backtest
+    from src.research.liquidatefun.m5.features import MemoryFeatureSource
+
+    source = MemoryFeatureSource()
+    rows = []
+    px = 100.0
+    start = T0 - 30 * MINUTE_MS
+    for i in range(200):
+        px *= 1.001
+        ts = start + i * MINUTE_MS
+        rows.append((ts, px * 0.999, px * 1.001, px * 0.998, px, 10.0))
+    pre_idx = next(i for i, row in enumerate(rows) if row[0] == T0 - MINUTE_MS)
+    ts, open_, high, _low, close, volume = rows[pre_idx]
+    rows[pre_idx] = (ts, open_, high, 0.01, close, volume)
+    for i, (ts, _o, _h, _l, candle_close, volume) in enumerate(rows):
+        if ts >= T0:
+            rows[i] = (ts, close, close * 1.002, close * 0.9995, close, volume)
+    source.load_candles("BTC", rows)
+
+    end_ms = T0 + 90 * MINUTE_MS
+    out = run_backtest(source, valid_spec(make_spec(cadence=60)), T0, end_ms)
+
+    assert out["trades"]
+    assert out["trades"][0]["entry_ts_ms"] == T0
+    assert out["trades"][0]["exit_reason"] == "end_of_window"
+    assert out["trades"][0]["exit_ts_ms"] == end_ms
+
+
+def test_backtest_scans_final_candles_until_window_end():
+    """F-02 red: a SL in the trailing candles before end_ms is not hidden by
+    the end-of-window flatten — the scan runs all the way to the window end."""
+    from src.research.liquidatefun.m5.backtest import run_backtest
+    from src.research.liquidatefun.m5.features import MemoryFeatureSource
+
+    source = MemoryFeatureSource()
+    rows = []
+    px = 100.0
+    start = T0 - 30 * MINUTE_MS
+    for i in range(200):
+        px *= 1.001
+        ts = start + i * MINUTE_MS
+        rows.append((ts, px * 0.999, px * 1.001, px * 0.998, px, 10.0))
+    hit_idx = next(i for i, row in enumerate(rows) if row[0] == T0 + 10 * MINUTE_MS)
+    ts, open_, _high, _low, close, volume = rows[hit_idx]
+    rows[hit_idx] = (ts, open_, close * 1.001, 0.01, close, volume)
+    source.load_candles("BTC", rows)
+
+    out = run_backtest(source, valid_spec(make_spec(cadence=60)), T0, T0 + 30 * MINUTE_MS)
+
+    assert out["trades"]
+    assert out["trades"][0]["exit_reason"] == "sl"
+    assert out["trades"][0]["exit_ts_ms"] == T0 + 11 * MINUTE_MS
+
+
+def test_load_memory_source_normalizes_close_time_candles(tmp_path):
+    """The M5 backtest loader must convert production close_time timestamps
+    to canonical minute starts before the cadence/scan arithmetic sees them."""
+    from src.research.liquidatefun.m5.features import load_memory_source
+
+    bot_path = tmp_path / "bot.db"
+    bot = make_bot_db(bot_path)
+    raw_close_ts = T0 + MINUTE_MS - 1
+    bot.execute(
+        "INSERT INTO candles_1m (symbol, timestamp_ms, open, high, low, close, volume)"
+        " VALUES (?,?,?,?,?,?,?)",
+        ("BTC", raw_close_ts, 100.0, 101.0, 99.0, 100.5, 10.0))
+    bot.commit()
+    bot.close()
+
+    source = load_memory_source(
+        tmp_path / "missing-recorder.db", bot_path, ("BTC",), T0, T0 + 2 * MINUTE_MS)
+
+    rows = source.candle_rows["BTC"]
+    assert len(rows) == 1
+    assert rows[0][0] == T0
+    assert rows[0][4] == 100.5
+
+
+def test_m5_key_expiry_after_window_end_does_not_force_inconclusive(harness):
+    """F-05 red: once window_end has passed, a later access_until expiry is
+    outside the experiment window and must not overwrite the B1/B2 path."""
+    (harness["tmp"] / "experiment_start.json").write_text(json.dumps({
+        "start_date": "2026-12-18", "amendment_commit": "abc",
+        "window_end": "2026-12-18T11:00:00Z"}), encoding="utf-8")
+    harness["rec"].execute(
+        "INSERT INTO health_cycles (ts_fetch_ms, coin, as_of, age_s, ok, cause,"
+        " alerts_json, n_feeds, n_late, worst_feed, worst_lag_s, feeds_json,"
+        " quota_used_today, quota_per_day, access_until)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (T0, "", None, None, 1, None, "[]", 1, 0, None, None, "{}", 7,
+         1000, "2026-12-19"))
+    harness["rec"].commit()
+    eval_t = ms("2026-12-19T00:30:00Z")
+    harness["clock"]["t"] = eval_t
+
+    harness["engine"].run_cycle(eval_t)
+
+    st = harness["ledger"].get_state("M5")
+    assert st["state"] != "inconclusive"
+    assert "key_expired" not in (st["cause"] or "")
+    assert st.get("verdict") != "INCONCLUSIVO"
+
+
+def test_propose_spec_can_restage_an_old_superseded_spec(harness):
+    """F-07 red: re-proposing the exact content of an old spec must really
+    stage it pending again — INSERT OR IGNORE must not turn the ok into a lie."""
+    tools = harness["tools"]
+    bot = harness["bot"]
+    start = T0 - 3 * 24 * HOUR_MS
+    insert_candles(bot, "BTC", start - 25 * HOUR_MS, 3 * 24 * 60 + 25 * 60)
+    spec = valid_spec(make_spec(name="rollback-candidate"))
+    bt = tools.backtest(spec, start, T0 - 1)
+    assert bt["ok"] is True, bt
+    pitfalls = {k: "written answer long enough" for k in
+                ("look_ahead", "survivorship", "costs", "multiple_testing", "overfitting")}
+    first = tools.propose_spec(spec, "initial validation of the rollback candidate",
+                               ["backtest", "prereg"], bt["backtest_id"], pitfalls)
+    assert first["ok"] is True, first
+    sha = first["spec_sha256"]
+    harness["store"].set_spec_status(sha, "superseded", cause="replaced")
+
+    second = tools.propose_spec(spec, "returning to the older spec after the newer evidence",
+                                ["backtest", "prereg"], bt["backtest_id"], pitfalls)
+
+    assert second["ok"] is True, second
+    row = harness["store"].spec_row(sha)
+    assert row is not None and row["status"] == "pending"
+
+
+def test_propose_spec_already_active_is_not_reported_as_staged(harness):
+    """F-07 red companion: when nothing will activate because the exact spec
+    is already active, the tool must say so instead of returning a staged ok."""
+    tools = harness["tools"]
+    bot = harness["bot"]
+    start = T0 - 3 * 24 * HOUR_MS
+    insert_candles(bot, "BTC", start - 25 * HOUR_MS, 3 * 24 * 60 + 25 * 60)
+    spec = valid_spec(make_spec(name="already-active"))
+    bt = tools.backtest(spec, start, T0 - 1)
+    assert bt["ok"] is True, bt
+    pitfalls = {k: "written answer long enough" for k in
+                ("look_ahead", "survivorship", "costs", "multiple_testing", "overfitting")}
+    first = tools.propose_spec(spec, "initial validation of the active candidate",
+                               ["backtest", "prereg"], bt["backtest_id"], pitfalls)
+    sha = first["spec_sha256"]
+    harness["store"].set_spec_status(sha, "active", effective_ts_ms=harness["clock"]["t"])
+
+    out = tools.propose_spec(spec, "trying to stage the exact active spec again",
+                             ["backtest", "prereg"], bt["backtest_id"], pitfalls)
+
+    assert out["ok"] is False
+    assert out["cause"] == "spec_already_active"
+
+
+def test_startup_reading_completion_is_persisted_before_steps_expire(research_harness):
+    """startup_done red: completion is permanent meta written when the reading
+    finishes, not a derivation depending on lf_m5_steps living forever."""
+    session = research_harness["make_session"](FakeMarin([]), kind="startup")
+    for doc in ("strategy_audit", "research_backlog", "agents_md", "prereg"):
+        session._track_reading("read_doc", {"name": doc}, {"ok": True})
+    for tag in ("pitfalls", "checklist"):
+        session._track_reading(
+            "web_fetch",
+            {"url": f"https://raw.githubusercontent.com/RitOnchain/awesome-claude-trading/main/backtesting/{tag}.md"},
+            {"ok": True})
+    assert research_harness["store"].meta_get("startup_reading_completed") is not None
