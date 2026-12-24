@@ -99,6 +99,11 @@ def evaluate(markets: List[BorosMarket],
     for m in _dedupe(markets):
         if m.state != "Normal":
             continue
+        if m.best_bid is None or m.best_ask is None:
+            # unquotable row (post-migration: matured markets keep
+            # status GOOD but drop the two-sided quote) — never priced,
+            # never a candidate; a missing price is never invented
+            continue
         if m.is_spread:
             spread[(m.asset, m.venue_b, m.maturity_ms)] = m
         elif m.venue == "hyperliquid":
@@ -210,11 +215,14 @@ def needed_books(markets: List[BorosMarket], now_ms: int
     with the daemon so the book set matches the eval exactly."""
     hl_yu = {(m.asset, m.maturity_ms) for m in markets
              if m.venue == "hyperliquid" and not m.is_spread
-             and m.state == "Normal"}
+             and m.state == "Normal"
+             and m.best_bid is not None and m.best_ask is not None}
     out = set()
     for m in markets:
         if m.state != "Normal":
             continue
+        if m.best_bid is None or m.best_ask is None:
+            continue                    # unquotable — see evaluate()
         # off-gate assets are descriptive — still priced, so still need books
         ttm_d = (m.maturity_ms - now_ms) / spec.MS_D
         if not (spec.MIN_MATURITY_D <= ttm_d <= spec.MAX_MATURITY_D):

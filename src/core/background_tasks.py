@@ -230,6 +230,7 @@ class BackgroundTasks:
                             )
                 engine._persist_funding_oi_snapshot()
                 engine._refresh_market_data_health()
+                engine.evaluate_service_freshness()
                 await engine._check_market_data_alerts()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("FundingAggregator poll failed: %s", exc)

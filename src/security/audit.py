@@ -167,6 +167,28 @@ ACCEPTED_HIGH_BASELINE: FrozenSet[Tuple[str, str]] = frozenset({
     # module constants in spec.py; urlopen targets are never
     # caller-controlled.
     ("AUDIT-003", "resmom_shadow/prices.py"),
+    # research/liquidatefun/client.py + marin_client.py — the frozen
+    # Liquidate.Fun prereg's two declared hosts (mcp.liquidate.fun,
+    # fabric.marin.io; notes/liquidatefun-experiment-prereg-2026-11-27.md
+    # §2/§7.7). urlopen targets are built from module constants, never
+    # caller-controlled; keys arrive via env/vault, never settings.yaml.
+    ("AUDIT-003", "research/liquidatefun/client.py"),
+    ("AUDIT-003", "research/liquidatefun/marin_client.py"),
+    # research/liquidatefun/hl_mids.py — the public Hyperliquid allMids
+    # endpoint (frozen prereg §2: mid HL source for paper entries). The
+    # host api.hyperliquid.xyz is itself allowlisted; the Request is built
+    # from module constants only.
+    ("AUDIT-003", "research/liquidatefun/hl_mids.py"),
+    # research/liquidatefun/m5/tools.py — the M5 research web_fetch tool.
+    # Unlike the entries above the URL is caller-controlled (the research
+    # LLM picks it), so the acceptance rests on the fail-closed gauntlet
+    # in host_allowed(): https-only, no userinfo, no IP literals, exact-or-
+    # subdomain match against the frozen owner-directive allowlist
+    # (arxiv.org, github.com, raw.githubusercontent.com, ssrn.com,
+    # hyperliquid.gitbook.io, docs.liquidate.fun), validation strictly
+    # before any traffic, 200 KB cap, content wrapped as untrusted data.
+    # Pinned by tests/test_liquidatefun_m5.py::TestTools.
+    ("AUDIT-003", "research/liquidatefun/m5/tools.py"),
 })
 
 
@@ -211,9 +233,33 @@ _ALLOWED_DOMAINS: Tuple[str, ...] = (
     # declared public market-data endpoints (docs/ops/PREREGISTER_BOROS_SPREAD.md
     # Phase-1.1/1.2). Public read-only GETs, no keys.
     "api.boros.finance",
+    # api-boros.pendle.finance — Pendle's replacement Boros API host.
+    # The legacy host above was retired by Pendle ~2026-12-03; migration
+    # ratified by the forward amendment of 2026-12-19 at the end of
+    # docs/ops/PREREGISTER_BOROS_SPREAD.md. Same public read-only GETs,
+    # no keys.
+    "api-boros.pendle.finance",
     "api.gateio.ws",
     "api-futures.kucoin.com",
     "mainnet.zklighter.elliot.ai",
+    # mcp.liquidate.fun + fabric.marin.io — the Liquidate.Fun paper
+    # experiment's two declared hosts (frozen prereg
+    # notes/liquidatefun-experiment-prereg-2026-11-27.md §2/§7.7):
+    # GET-only market data API and the OpenAI-compatible Marin LLM
+    # endpoint. Keys arrive via vault/LIQUIDATEFUN_API_KEY/MARIN_API_KEY
+    # env, never settings.yaml; EXPERIMENT class, paper-only.
+    "mcp.liquidate.fun",
+    "fabric.marin.io",
+    # the M5 research agent's web_fetch allowlist — owner directive
+    # 2026-12-19 item 3, exactly these six domains, GET-only, 200 KB/page,
+    # no search engine; content re-enters the Marin conversation wrapped
+    # as UNTRUSTED DATA (src/research/liquidatefun/m5/tools.py).
+    "arxiv.org",
+    "github.com",
+    "raw.githubusercontent.com",
+    "ssrn.com",
+    "hyperliquid.gitbook.io",
+    "docs.liquidate.fun",
     "127.0.0.1",
     "localhost",
 )

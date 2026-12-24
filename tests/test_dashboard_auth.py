@@ -386,9 +386,56 @@ class TestDashboardRateLimit:
     def test_default_limit_applied_when_unconfigured(self):
         app, _, _ = self._web.create_app({"mode": "paper"})
         client = app.test_client()
-        for _ in range(100):
+        for _ in range(600):
             assert client.get("/api/status").status_code == 200
         assert client.get("/api/status").status_code == 429
+
+    def test_default_global_limit_accommodates_single_tab_polling(self):
+        """Regression for the tailscale-serve lockout: one degraded tab
+        polls ~95 REST req/min (fallback endpoints while the socket is
+        down). The default cap must never false-positive on that."""
+        app, _, _ = self._web.create_app({"mode": "paper"})
+        client = app.test_client()
+        endpoints = [
+            "/api/status", "/api/portfolio", "/api/topbar",
+            "/api/paper_trades_feed", "/api/trades", "/api/positions",
+            "/api/decision_feed",
+        ]
+        # one minute of a socket-disconnected tab: 7 endpoints x 12 polls
+        for _ in range(12):
+            for ep in endpoints:
+                assert client.get(ep).status_code != 429, ep
+
+    def test_auth_check_endpoint_has_stricter_default_budget(self):
+        """Token-guessing surface stays tight even with the raised global
+        cap: 20/min default, and regular endpoints are unaffected."""
+        app, _, _ = self._web.create_app({"mode": "paper"})
+        client = app.test_client()
+        for _ in range(20):
+            assert client.post("/api/auth/check", json={"token": "x"}).status_code != 429
+        assert client.post("/api/auth/check", json={"token": "x"}).status_code == 429
+        # the global budget is independent — normal REST still works
+        assert client.get("/api/status").status_code == 200
+
+    def test_auth_check_budget_configurable(self):
+        app, _, _ = self._web.create_app(
+            {"mode": "paper", "dashboard": {"auth_rate_limit_per_min": 3,
+                                            "rate_limit_per_min": 600}}
+        )
+        client = app.test_client()
+        for _ in range(3):
+            client.post("/api/auth/check", json={"token": "x"})
+        assert client.post("/api/auth/check", json={"token": "x"}).status_code == 429
+        assert client.get("/api/status").status_code == 200
+
+    def test_auth_check_counts_against_both_budgets(self):
+        """With a tight global cap, auth-check requests still consume the
+        global budget — the strict endpoint budget is additive, not a
+        bypass."""
+        for _ in range(5):
+            self.client.post("/api/auth/check", json={"token": "x"})
+        # global cap of 5 is exhausted by auth-check traffic alone
+        assert self.client.get("/api/status").status_code == 429
 
 
 class TestDashboardSocketIOIntegration:

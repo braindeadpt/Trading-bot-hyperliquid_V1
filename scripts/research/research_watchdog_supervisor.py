@@ -240,6 +240,7 @@ def fresh_state() -> Dict[str, Dict[str, Any]]:
             "triggered": False,
             "runs": [],
             "alerted_since_ms": None,
+            "fail_alerted_since_ms": None,
         },
         "bot_alive": {
             "triggered": False,
@@ -261,6 +262,8 @@ def _normalize_sub(raw: Any) -> Dict[str, Any]:
         out["open_gap_start_ms"] = sub.get("open_gap_start_ms")
     if "alerted_since_ms" in sub:
         out["alerted_since_ms"] = sub.get("alerted_since_ms")
+    if "fail_alerted_since_ms" in sub:
+        out["fail_alerted_since_ms"] = sub.get("fail_alerted_since_ms")
     return out
 
 
@@ -881,6 +884,19 @@ def check_nightly_keepalive(
 # bumped by any rsync/regen/touch and would mask a missed night.
 # Missing/unreadable status counts as stale.
 # Edge-triggered both ways: alert on ok->stale, recovery note on stale->ok.
+#
+# Session-failure check (2026-12-19, bots-01 finding): a nightly session
+# that RUNS but exits rc!=0 refreshes ``generated_ms`` every night, so the
+# staleness path stays green forever when no rc==0 session ever wrote
+# ``last_ok_ms`` — the iv_thresholds mount failure ran undetected for ~8
+# weeks that way. When the status file is fresh, ``last_session`` is
+# authoritative: returncode != 0 (or timed_out) is a FAILED night, not a
+# silent one — it pages once per failure episode with its own state key
+# (``fail_alerted_since_ms``) and sends a recovery note when a session
+# completes rc==0. A missing ``last_session`` (nothing-READY night) is not
+# a failure and closes an open episode silently. The failure path is only
+# evaluated while the file itself is fresh — an old failed session in a
+# stale file belongs to the staleness episode, not to a new failure.
 
 OVERNIGHT_STALE_MS = 26 * 3_600_000
 
@@ -896,23 +912,97 @@ def check_overnight_stale(
     age_ms: Optional[int] = None
     src = "none"
     last_reason = ""
+    last_session: Any = None
+    gen_age_ms: Optional[int] = None
+    state_token = ""
     try:
         if NIGHTLY_STATUS_PATH.exists():
             payload = json.loads(NIGHTLY_STATUS_PATH.read_text(encoding="utf-8"))
             last_reason = str(payload.get("reason") or "")
+            last_session = payload.get("last_session")
+            state_token = str(payload.get("state") or "")
+            gen = payload.get("generated_ms")
+            if isinstance(gen, (int, float)):
+                gen_age_ms = now_ms - int(gen)
             ok_ms = payload.get("last_ok_ms")
             if isinstance(ok_ms, (int, float)):
                 age_ms = now_ms - int(ok_ms)
                 src = "last_ok_ms"
-            else:
-                gen = payload.get("generated_ms")
-                if isinstance(gen, (int, float)):
-                    age_ms = now_ms - int(gen)
-                    src = "generated_ms(fallback)"
+            elif gen_age_ms is not None:
+                age_ms = gen_age_ms
+                src = "generated_ms(fallback)"
     except Exception as exc:
         log(f"overnight_stale: status unreadable: {exc}")
 
+    # ── session failure: ran but exited rc!=0 (or timed out) ───────────
+    file_fresh = gen_age_ms is not None and gen_age_ms <= OVERNIGHT_STALE_MS
+    session_failed = False
+    session_ok = False
+    sess_rc: Any = None
+    if file_fresh and isinstance(last_session, dict):
+        sess_rc = last_session.get("returncode")
+        timed_out = bool(last_session.get("timed_out"))
+        session_failed = sess_rc not in (0, None) or timed_out
+        session_ok = sess_rc == 0 and not timed_out
+    fail_alerted = sub.get("fail_alerted_since_ms")
+    if session_failed and file_fresh:
+        if fail_alerted is None or force:
+            sub["fail_alerted_since_ms"] = now_ms
+            family = str(last_session.get("family") or "?")
+            duration = last_session.get("duration_s")
+            sub["runs"].append({
+                "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "kind": "session_failed",
+                "family": family,
+                "returncode": sess_rc,
+                "timed_out": bool(last_session.get("timed_out")),
+                "reason": last_reason or None,
+            })
+            save_shared_state(shared)
+            notifier = build_alert_notifier()
+            if notifier is not None:
+                try:
+                    asyncio.run(asyncio.wait_for(notifier.send(
+                        "⚠️ <b>OVERNIGHT FALHOU</b>\n"
+                        f"A corrida das 05:00 executou mas saiu com "
+                        f"<b>exit {sess_rc}</b> — família "
+                        f"<code>{family}</code>"
+                        + (f", {duration}s" if duration is not None else "")
+                        + ". Não é silêncio: a sessão correu e falhou. "
+                        f"Estado: <code>{last_reason or 'n/d'}</code>. "
+                        "Verificar mounts/DB do container overnight.",
+                        "warning"), timeout=15))
+                except Exception as exc:  # noqa: BLE001
+                    log(f"overnight_stale: failure notify failed (best-effort): {exc}")
+            log(f"overnight_stale: ALERT — sessão falhou rc={sess_rc} "
+                f"family={family!r} reason={last_reason!r}")
+            return True
+        log("overnight_stale: episódio de falha em curso — já alertado")
+        return False
+    if fail_alerted is not None and not session_failed:
+        sub["fail_alerted_since_ms"] = None
+        save_shared_state(shared)
+        if session_ok:
+            notifier = build_alert_notifier()
+            if notifier is not None:
+                try:
+                    asyncio.run(asyncio.wait_for(notifier.send(
+                        "✅ <b>OVERNIGHT RECUPEROU</b>\n"
+                        "Sessão completou rc==0 — o episódio de falha do "
+                        "overnight fechou.", "info"), timeout=15))
+                except Exception as exc:  # noqa: BLE001
+                    log(f"overnight_stale: fail-recovery notify failed: {exc}")
+            log("overnight_stale: sessão rc==0 — episódio de falha fechado, re-armado")
+        else:
+            log("overnight_stale: sem sessão falhada no último estado — "
+                "episódio de falha fechado em silêncio")
+
     stale = age_ms is None or age_ms > OVERNIGHT_STALE_MS
+    if state_token == "idle" and file_fresh:
+        # Owner 2026-12-19: zero READY entries means rc=0 + idle IS the
+        # correct nightly outcome — never a missed night, however ancient
+        # the carried-forward last_ok_ms is. Silence (stale file) still alerts.
+        stale = False
     alerted = sub.get("alerted_since_ms")
     if stale:
         if alerted is None or force:

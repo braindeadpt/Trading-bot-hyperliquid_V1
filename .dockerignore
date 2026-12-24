@@ -17,9 +17,12 @@ __pycache__/
 venv/
 node_modules/
 tests/tmp/
-docs/
 *.md
 !README.md
+# M5 mandatory reading inside the container (frozen prereg): AGENTS.md and
+# docs/ops/{STRATEGY_AUDIT,RESEARCH_BACKLOG}.md must reach the image —
+# docs/ was dropped from the exclusions above for the same reason (~1 MB text)
+!AGENTS.md
 .bundle/
 bundle*
 deploy/macos/

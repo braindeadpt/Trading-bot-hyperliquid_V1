@@ -11,6 +11,9 @@
 *.sh text eol=lf
 *.bat text eol=crlf
 
+# Frozen research artifact — the recorded sha256 must verify on any OS.
+data/backtests/fundcarry/DECISIONS_FROZEN.txt text eol=lf
+
 *.db binary
 *.sqlite binary
 *.png binary
@@ -19,3 +22,7 @@
 *.gif binary
 *.webp binary
 *.lz4 binary
+
+# Frozen LLM prompts: sha256 is part of agent_version — pin LF so the hash is
+# identical on Windows and Linux checkouts.
+prompts/*.md text eol=lf

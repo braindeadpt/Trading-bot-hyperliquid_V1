@@ -668,7 +668,12 @@ class TestFillResilienceAndAmendment2:
         assert card["equity"][-1][1] == 10_050.0
         assert card["descriptive_bin"]["n_open"] == 10
         assert card["descriptive_bin"]["net_pct"] == 3.0
-        assert len(detail["open"]) == 2
+        # Detail lists every arm with labels — the post-cutover feed
+        # consumes detail["closed"] per arm, so A-only filtering would
+        # drop the descriptive arms from the trades feed entirely.
+        # The BIN separation contract lives in the descriptive_bin block.
+        assert len(detail["open"]) == 12  # 2×A + 10×BIN, each row arm-tagged
+        assert {o["arm"] for o in detail["open"]} == {"A", "BIN"}
         assert len(detail["descriptive_bin"]["open"]) == 10
 
     def test_amendment2_backfill_dry_run_diff_apply_and_idempotence(

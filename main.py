@@ -48,6 +48,19 @@ import time
 from datetime import datetime
 from typing import Any, Dict, Optional
 
+
+# asyncio keeps only weak references to tasks (see the stdlib note on
+# create_task): bridge/forwarder tasks started without a strong reference
+# can be garbage-collected mid-flight and the feed they carry dies silently.
+_BACKGROUND_TASKS: set = set()
+
+
+def _start_background(coro, *, name: str = ""):
+    task = asyncio.create_task(coro, name=name or None)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
 # ---------------------------------------------------------------------------
 # Imports
 # ---------------------------------------------------------------------------
@@ -686,7 +699,7 @@ async def main() -> None:
         logger.info("Binance WebSocket task started")
         from exchanges.binance_price_bridge import forward_binance_prices
 
-        asyncio.create_task(
+        _start_background(
             forward_binance_prices(
                 binance_ws,
                 data_bus,
@@ -733,7 +746,7 @@ async def main() -> None:
     if bool(lead_lag_cfg.get("enabled", False)) or bool(lead_lag_cfg.get("auto_enable", False)):
         from exchanges.binance_perp_price_bridge import forward_binance_perp_prices
 
-        asyncio.create_task(
+        _start_background(
             forward_binance_perp_prices(
                 data_bus,
                 symbols,

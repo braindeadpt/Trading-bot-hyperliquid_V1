@@ -10,7 +10,7 @@ window + paired delta rejecting the window sign-flip null at one-sided
 alpha=0.10 — an exact paired per-window randomization test), and writes:
 
   * per-experiment JSON artifacts -> data/research/overnight_experiments/ (gitignored)
-  * the append-only ledger        -> docs/ops/OVERNIGHT_RESEARCH_LOG.md (morning report on top)
+  * the append-only ledger        -> data/research/OVERNIGHT_RESEARCH_LOG.md (mounted; report on top)
 
 Design constraints (research_program.md, hard rules):
   * sweep knobs are CLI/config-dict ONLY — no strategy-code edits, no
@@ -68,7 +68,12 @@ sys.path.insert(0, str(ROOT))
 # the verdict/report unit tests never pull the backtest engine stack.
 
 ARTIFACT_DIR = ROOT / "data" / "research" / "overnight_experiments"
-LEDGER_PATH = ROOT / "docs" / "ops" / "OVERNIGHT_RESEARCH_LOG.md"
+# Owner 2026-12-19: the ledger writes to the MOUNTED data/research/ dir -
+# docs/ops is the container image layer on bots-01 and every verdict block
+# died on recreate. The repo copy stays frozen as pre-migration history; the
+# first write to the new location seeds its blocks from it (see write_ledger).
+LEDGER_PATH = ROOT / "data" / "research" / "OVERNIGHT_RESEARCH_LOG.md"
+LEGACY_LEDGER_PATH = ROOT / "docs" / "ops" / "OVERNIGHT_RESEARCH_LOG.md"
 LEDGER_HEADER = """# Overnight research ledger — append-only
 
 One block per experiment: hypothesis, window set, baseline vs variant per
@@ -97,6 +102,8 @@ One entry per experiment, ordered by night. States:
 - **BLOCKED** — a measured gate is not met; the entry names the reopen gate
   so future sessions check a number instead of re-arguing an idea.
 - **NEEDS-CODE** — strategy-code change required; human decision only.
+- **PARKED** — deliberately shelved by the owner with the reason attached;
+  not READY, does not run, reopen is a human edit.
 - **CLOSED** — definitive verdict on file; do not re-litigate.
 
 Required fields per entry: **hypothesis** (one falsifiable sentence, fixed
@@ -2012,7 +2019,7 @@ def sma_rebalance_family() -> Tuple[List[str], Callable, Dict[str, Any]]:
         s_ms, e_ms = _window_ms(start, end)
         try:
             from src.data.database import Database
-            db = Database(Path(live_path))
+            db = Database(Path(live_path), read_only=True)
             trades_all: List[Dict[str, Any]] = []
             per_symbol: Dict[str, Dict[str, Any]] = {}
             for sym in symbols:
@@ -2364,7 +2371,7 @@ def cvd_vwap_family() -> Tuple[List[str], Callable, Dict[str, Any]]:
         s_ms, e_ms = _window_ms(start, end)
         try:
             from src.data.database import Database
-            db = Database(Path(live_path))
+            db = Database(Path(live_path), read_only=True)
             trades_all: List[Dict[str, Any]] = []
             per_symbol: Dict[str, Dict[str, Any]] = {}
             for sym in symbols:
@@ -2725,8 +2732,15 @@ def write_ledger(session: Dict[str, Any], artifact: Path) -> str:
 
     body = "\n".join(experiment_block(r, session) for r in session["results"])
 
-    if LEDGER_PATH.exists():
+    if not LEDGER_PATH.exists() and LEGACY_LEDGER_PATH.exists():
+        # First write at the mounted location: carry the frozen repo ledger
+        # blocks forward so the append-only chain never breaks (2026-12-19).
+        old = LEGACY_LEDGER_PATH.read_text(encoding="utf-8")
+    elif LEDGER_PATH.exists():
         old = LEDGER_PATH.read_text(encoding="utf-8")
+    else:
+        old = ""
+    if old:
         # Strip a previous morning report (everything before the first real
         # '###' block) so the newest session lands on top and the history
         # stays blocks-only. Hunt AFTER the header's terminating '---': the
@@ -2738,6 +2752,7 @@ def write_ledger(session: Dict[str, Any], artifact: Path) -> str:
         history = searchable[idx:] if idx != -1 else ""
     else:
         history = ""
+    LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
     LEDGER_PATH.write_text(
         LEDGER_HEADER + "\n".join(report) + "\n---\n" + body + history,
         encoding="utf-8",

@@ -147,3 +147,43 @@ def test_missing_live_db_fails_closed(tmp_path):
     res = _run(env)
     assert res.returncode != 0
     assert "missing expected source" in res.stderr
+
+
+def test_liquidatefun_dbs_and_state_jsons_staged_when_present(tmp_path):
+    """The LF experiment DBs (recorder/paper/m5) stage + integrity-check,
+    and the state JSONs snapshot alongside with the lf- prefix."""
+    env, data = _env(tmp_path)
+    _mk_daily_dbs(data)
+    env["BACKUP_RESEARCH_WEEKDAY"] = str((datetime.now().isoweekday() % 7) + 1)
+    lf = data / "liquidatefun"
+    _mk_db(lf / "recorder.db")
+    _mk_db(lf / "paper.db")
+    _mk_db(lf / "m5" / "m5.db")
+    for name in ("api_budget.json", "thetas.json", "experiment_start.json"):
+        (lf / name).parent.mkdir(parents=True, exist_ok=True)
+        (lf / name).write_text('{"test": true}')
+
+    res = _run(env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    snap = Path(env["SNAP_DIR"])
+    for name in ("recorder.db", "paper.db", "m5.db"):
+        assert (snap / name).exists(), f"LF DB {name} was not staged"
+        con = sqlite3.connect(str(snap / name))
+        assert con.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 3
+        con.close()
+    for name in ("api_budget.json", "thetas.json", "experiment_start.json"):
+        assert (snap / f"lf-{name}").exists(), f"state json lf-{name} missing"
+
+
+def test_liquidatefun_absent_is_skip_not_failure(tmp_path):
+    """The LF experiment is time-boxed: when its DBs are gone the daily
+    run must still succeed (unlike the mandatory shadow ledgers)."""
+    env, data = _env(tmp_path)
+    _mk_daily_dbs(data)
+    env["BACKUP_RESEARCH_WEEKDAY"] = str((datetime.now().isoweekday() % 7) + 1)
+    # no liquidatefun directory at all
+    res = _run(env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    snap = Path(env["SNAP_DIR"])
+    assert (snap / "bot.db").exists()
+    assert not (snap / "recorder.db").exists()

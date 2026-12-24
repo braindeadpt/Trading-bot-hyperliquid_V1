@@ -11,7 +11,7 @@
     --border: #30363d;
     --text: #c9d1d9;
     --muted: #8b949e;
-    --dim: #6e7681;
+    --dim: #818c99;
     --up: #3fb950;
     --down: #f85149;
     --accent: #58a6ff;
@@ -349,6 +349,18 @@ details.fold .panel { max-height: none; }
 .sc-row { display: flex; gap: 8px; align-items: baseline; font-size: 11px; }
 .sc-row .num { font-variant-numeric: tabular-nums; font-family: "SF Mono", Consolas, monospace; }
 .sc-row .dim { min-width: 34px; }
+.closed-list { display: flex; flex-direction: column; gap: 2px; }
+.closed-row {
+    display: grid; grid-template-columns: 1.3fr 2.2fr 0.9fr 0.8fr 0.6fr 74px;
+    gap: 8px; align-items: center; font-size: 11px; cursor: pointer;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 3px 10px; opacity: 0.85;
+}
+.closed-row:hover { border-color: var(--accent2); opacity: 1; }
+.closed-row .cr-name { font-weight: 700; }
+.closed-row .num { font-variant-numeric: tabular-nums; font-family: "SF Mono", Consolas, monospace; }
+.closed-row .cr-spark { display: flex; justify-content: flex-end; }
+@media (max-width: 900px) { .closed-row { grid-template-columns: 1fr 1fr; } }
 .sc-foot { font-size: 9px; border-top: 1px solid var(--border); padding-top: 4px; }
 .modal-close {
     background: none; border: none; color: var(--muted);
@@ -369,3 +381,607 @@ details.fold .panel { max-height: none; }
     .tb-cell:last-child { border-bottom: none; }
     .view-tabs .vtab { padding: 3px 7px; font-size: 9px; }
 }
+
+/* Liquidate.Fun · recolha — Phase 2 collection observability */
+#lf-panel .panel-body { display: flex; flex-direction: column; gap: 4px; }
+.lf-row { display: flex; gap: 14px; flex-wrap: wrap; align-items: baseline; }
+.lf-cell { display: flex; gap: 6px; align-items: baseline; font-size: 11px; min-width: 150px; }
+.lf-cell .dim { min-width: 34px; }
+.lf-cell .num { font-variant-numeric: tabular-nums; font-family: "SF Mono", Consolas, monospace; }
+.lf-cell .num.warn { color: var(--yellow); }
+.lf-bar { display: inline-block; width: 60px; height: 5px; background: var(--dim); border-radius: 2px; overflow: hidden; vertical-align: middle; }
+.lf-bar-fill { display: block; height: 100%; background: var(--accent); }
+.lf-coins { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 2px; }
+.lf-coin { border: 1px solid var(--dim); border-radius: 4px; padding: 4px 8px; min-width: 210px; }
+.lf-coin .sc-row { font-size: 10px; gap: 6px; }
+.lf-coin-head { margin-bottom: 2px; }
+.lf-spark { display: inline-flex; align-items: center; margin-left: auto; }
+
+/* Liquidate.Fun · modelos — Phase 4 paper experiment rows */
+#lfm-panel .panel-body { display: flex; flex-direction: column; gap: 6px; }
+.lfm-error { display: flex; gap: 8px; align-items: center; font-size: 11px; }
+.lfm-sub { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; font-size: 10px; }
+.lfm-sub > .dim { min-width: 58px; }
+.lfm-theta, .lfm-cause, .lfm-pos {
+    border: 1px solid var(--dim); border-radius: 3px; padding: 1px 4px;
+    font-variant-numeric: tabular-nums;
+}
+.lfm-theta b { font-weight: 500; }
+.lfm-bench-grid { display: flex; gap: 6px; flex-wrap: wrap; }
+.lfm-bench {
+    border: 1px solid var(--dim); border-radius: 3px; padding: 1px 5px;
+    font-variant-numeric: tabular-nums;
+}
+.lfm-changes { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+.lfm-change { border-left: 2px solid var(--dim); padding-left: 6px; }
+.lfm-change .tiny { word-break: break-word; }
+.lfm-link { color: var(--accent); text-decoration: none; font-size: 10px; }
+.lfm-link:hover { text-decoration: underline; }
+
+/* ── Liquidate.Fun · modelos — card-grid redesign (v17) ────────────────
+   Hierarchy: glance (state, net, positions) → scan (progress, metrics)
+   → dig (details disclosure). The experiment strip carries the calendar
+   window once instead of per-card. */
+.lfm-strip {
+    display: flex; gap: 28px; flex-wrap: wrap; align-items: center;
+    border: 1px solid var(--dim); border-radius: 5px;
+    padding: 7px 12px; margin-bottom: 8px;
+    background: rgba(255, 255, 255, 0.015);
+}
+.lfm-strip-cell { display: flex; gap: 8px; align-items: baseline; }
+.lfm-strip-days { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.lfm-strip-net { font-size: 13px; font-weight: 600; }
+.lfm-micro {
+    font-size: 8px; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--dim); font-weight: 500;
+}
+.lfm-window-bar {
+    display: inline-block; width: 130px; height: 4px;
+    background: var(--dim); border-radius: 2px; overflow: hidden;
+    position: relative; top: -1px;
+}
+.lfm-window-bar i { display: block; height: 100%; background: var(--accent); }
+
+.lfm-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 8px;
+}
+.lfm-card {
+    border: 1px solid var(--dim); border-radius: 6px;
+    padding: 9px 11px; display: flex; flex-direction: column; gap: 7px;
+    background: rgba(255, 255, 255, 0.012);
+    min-width: 0;
+}
+.lfm-card-head {
+    display: flex; align-items: center; justify-content: space-between;
+    cursor: pointer;
+}
+.lfm-card-head:hover .lfm-name { color: var(--accent); }
+.lfm-name { font-size: 12px; font-weight: 650; letter-spacing: 0.02em; }
+.lfm-pill {
+    font-size: 8px; font-weight: 650; letter-spacing: 0.06em;
+    padding: 2px 7px; border-radius: 3px; text-transform: uppercase;
+}
+.lfm-pill.badge-green { color: var(--up); background: rgba(0, 200, 120, 0.13); border: 1px solid rgba(0, 200, 120, 0.35); }
+.lfm-pill.badge-yellow { color: var(--warn); background: rgba(230, 180, 0, 0.10); border: 1px solid rgba(230, 180, 0, 0.30); }
+.lfm-pill.badge-red { color: var(--down); background: rgba(230, 60, 60, 0.10); border: 1px solid rgba(230, 60, 60, 0.30); }
+.lfm-pill.badge-dim { color: var(--dim); background: rgba(128, 128, 128, 0.10); border: 1px solid var(--dim); }
+.lfm-pill.badge-purple { color: #b48ce8; background: rgba(160, 110, 230, 0.12); border: 1px solid rgba(160, 110, 230, 0.35); }
+
+.lfm-statusline { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; font-size: 10px; color: var(--muted); min-height: 12px; }
+.lfm-statusline > .tiny { margin-left: auto; text-align: right; }
+
+.lfm-hero {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; cursor: pointer;
+}
+.lfm-net-block { display: flex; flex-direction: column; gap: 1px; }
+.lfm-net {
+    font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums;
+    font-family: "SF Mono", Consolas, monospace; line-height: 1.15;
+}
+.lfm-spark2 { opacity: 0.85; }
+
+.lfm-prog-head {
+    display: flex; justify-content: space-between; align-items: baseline;
+    font-size: 9px; margin-bottom: 2px;
+}
+.lfm-prog-bar {
+    position: relative; height: 4px; background: var(--dim);
+    border-radius: 2px; overflow: visible;
+}
+.lfm-prog-bar i {
+    display: block; height: 100%; background: var(--accent);
+    border-radius: 2px; transition: width 300ms ease;
+}
+.lfm-prog-bar em {
+    position: absolute; top: -2px; width: 1px; height: 8px;
+    background: var(--warn); opacity: 0.8;
+}
+
+.lfm-posrow {
+    display: flex; gap: 7px; align-items: baseline;
+    font-size: 10px; padding: 3px 6px;
+    border: 1px solid var(--dim); border-radius: 4px;
+    background: rgba(255, 255, 255, 0.02);
+}
+.lfm-pos-sym { font-weight: 650; }
+.lfm-pos-side { font-size: 8px; text-transform: uppercase; letter-spacing: 0.05em; }
+.lfm-pos-u { margin-left: auto; font-weight: 600; }
+.lfm-flat { font-size: 9px; padding: 2px 0; }
+
+.lfm-warnrow { display: flex; gap: 5px; flex-wrap: wrap; }
+.lfm-warn {
+    font-size: 8px; padding: 1px 5px; border-radius: 3px;
+    color: var(--warn); border: 1px solid rgba(230, 180, 0, 0.35);
+    background: rgba(230, 180, 0, 0.08); text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.lfm-metrics2 {
+    display: flex; gap: 14px; font-size: 10px;
+    border-top: 1px solid rgba(128, 128, 128, 0.12); padding-top: 6px;
+}
+
+.lfm-details { font-size: 10px; }
+.lfm-details summary {
+    cursor: pointer; font-size: 8px; text-transform: uppercase;
+    letter-spacing: 0.08em; color: var(--dim); list-style: none;
+    user-select: none;
+}
+.lfm-details summary::before { content: "▸ "; }
+.lfm-details[open] summary::before { content: "▾ "; }
+.lfm-details summary:hover { color: var(--accent); }
+.lfm-details-body {
+    display: flex; flex-direction: column; gap: 4px;
+    padding-top: 6px;
+}
+.lfm-reasons { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
+.lfm-reason { font-size: 9px; color: var(--muted); line-height: 1.4; }
+
+@media (max-width: 700px) {
+    .lfm-cards { grid-template-columns: 1fr; }
+}
+.lfm-net.lfm-zero, .lfm-strip-net.lfm-zero { color: var(--muted); }
+
+/* Trades feed — LF experiment visibility */
+.feed-toggle {
+    cursor: pointer; font-size: 8px; text-transform: uppercase;
+    letter-spacing: 0.06em; padding: 2px 7px; border-radius: 3px;
+    border: 1px solid var(--dim); color: var(--dim); user-select: none;
+    margin-left: auto;
+}
+.feed-toggle:hover { border-color: var(--accent); color: var(--accent); }
+.feed-toggle.on { color: var(--accent); border-color: var(--accent); background: rgba(90, 140, 255, 0.08); }
+#feed-tbody tr.lf-trade td:first-child { border-left: 2px solid var(--accent); }
+.panel.lf-only #feed-tbody tr:not(.lf-trade) { display: none; }
+
+/* Rebalance batch groups — expandable spam control */
+#feed-tbody tr.feed-group td:first-child { border-left: 2px solid var(--muted); }
+#feed-tbody tr.feed-group:hover td { background: rgba(255,255,255,0.02); }
+#feed-tbody tr.feed-leg td { font-size: 0.92em; opacity: 0.75; padding-top: 1px; padding-bottom: 1px; }
+#feed-tbody tr.feed-leg td:nth-child(3) { padding-left: 14px; }
+
+/* strategy card detail: clamp jargon walls to two lines, full text in tooltip */
+.sc-detail { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   V2 DESIGN SYSTEM — visual redesign (2026-12)
+   Princípios: hierarquia por tamanho · normal sossegado / anormal ruidoso ·
+   menos cromo de caixas · numerais tabulares · densidade com ar.
+   As regras antigas ficam acima — estas vencem por ordem de cascata.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+:root {
+    --bg: #0b0e13;
+    --panel: #11161e;
+    --panel-hover: #161c25;
+    --border: #212a35;
+    --text: #d3dae3;
+    --text-strong: #e8edf3;
+    --muted: #8b949e;
+    --dim: #818c99;
+    --mono: 'SF Mono', 'Cascadia Mono', 'Consolas', monospace;
+}
+
+body { padding: 8px 14px 12px; font-size: 12.5px; line-height: 1.35; }
+
+/* ── utilitários ── */
+.tabular, .hero-value, .tk-val, .sc-net, .sc-stat-v, .feed-table td.num,
+.lfm-hero-val { font-variant-numeric: tabular-nums; font-feature-settings: "tnum"; }
+
+/* ── Header — fino e sossegado ── */
+.header { height: 30px; margin-bottom: 4px; }
+.badges .badge { opacity: 0.85; }
+
+/* ── Hero strip — os números que importam ── */
+.hero {
+    display: flex;
+    align-items: flex-end;
+    gap: clamp(20px, 3.5vw, 52px);
+    padding: 12px 4px 10px;
+    flex-wrap: wrap;
+}
+.hero-block { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.hero-label {
+    font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--dim); font-weight: 600;
+}
+.hero-value {
+    font-family: var(--mono);
+    font-size: 26px; font-weight: 700; letter-spacing: -0.01em;
+    line-height: 1.04; color: var(--text-strong);
+}
+.hero-value.up { color: var(--up); }
+.hero-value.down { color: var(--down); }
+.hero-value-mid { font-size: 19px; font-weight: 600; }
+.hero-sub {
+    font-size: 11px; color: var(--muted);
+    font-variant-numeric: tabular-nums; font-feature-settings: "tnum";
+}
+.hero-sub .up, .hero-sub .down { font-weight: 600; }
+
+/* ── Ticker — preços + saúde numa linha fina ── */
+.ticker {
+    display: flex; align-items: center; gap: 18px;
+    padding: 5px 4px; margin-bottom: 10px;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto; scrollbar-width: none;
+}
+.ticker::-webkit-scrollbar { display: none; }
+.tk-item { display: inline-flex; gap: 5px; align-items: baseline; white-space: nowrap; }
+.tk-sym, .tk-label {
+    color: var(--dim); font-size: 9.5px; font-weight: 600;
+    letter-spacing: 0.07em; text-transform: uppercase;
+}
+.tk-val { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+.tk-sep { flex: 0 0 1px; height: 11px; background: var(--border); }
+
+/* ── Alert banner — uma linha, acento lateral, sem caixa pesada ── */
+.alert-banner {
+    border: none; border-left: 3px solid var(--down);
+    background: rgba(248, 81, 73, 0.07);
+    border-radius: 3px;
+    padding: 5px 10px; margin-bottom: 8px;
+}
+.alert-banner.warn-only {
+    border-left-color: var(--yellow);
+    background: rgba(251, 191, 36, 0.06);
+}
+
+/* ── Section labels — mais ar, menos cromo ── */
+.section-label { margin: 18px 0 8px; }
+.section-label .text {
+    font-size: 10.5px; letter-spacing: 0.12em; font-weight: 700;
+    color: var(--muted);
+}
+
+/* ── Strategy cards — interior com hierarquia real ── */
+.strat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+    gap: 10px;
+}
+.strat-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px 10px;
+    cursor: pointer;
+    display: flex; flex-direction: column; gap: 7px;
+    transition: border-color 0.12s ease, background 0.12s ease;
+}
+.strat-card:hover { border-color: #2e3947; background: var(--panel-hover); }
+.sc-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.sc-name { font-size: 13px; font-weight: 600; color: var(--text-strong); letter-spacing: 0.01em; }
+.sc-state { font-size: 10px; color: var(--dim); letter-spacing: 0.05em; text-transform: uppercase; white-space: nowrap; }
+.sc-state.problem { color: var(--down); font-weight: 700; }
+.sc-state.waiting { color: var(--muted); }
+.sc-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; min-height: 44px; }
+.sc-net-wrap { display: flex; flex-direction: column; gap: 1px; }
+.sc-net {
+    font-family: var(--mono); font-size: 21px; font-weight: 700;
+    letter-spacing: -0.01em; line-height: 1.1; color: var(--text-strong);
+}
+.sc-net.up { color: var(--up); }
+.sc-net.down { color: var(--down); }
+.sc-net.flat { color: var(--dim); }
+.sc-net-sub { font-size: 10.5px; color: var(--muted); }
+.sc-spark { flex: 0 1 130px; opacity: 0.9; }
+.sc-stats {
+    display: flex; gap: 14px; align-items: baseline;
+    font-size: 11px; color: var(--muted); flex-wrap: wrap;
+}
+.sc-stats b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.sc-detail {
+    font-size: 11px; color: var(--dim); line-height: 1.35;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+.sc-footnote { font-size: 10px; color: var(--dim); opacity: 0.8; }
+
+/* ── Encerradas — linhas compactas ── */
+.closed-row {
+    display: grid;
+    grid-template-columns: minmax(150px, 1.2fr) minmax(140px, 1.4fr) auto minmax(90px, 0.6fr) auto;
+    gap: 12px; align-items: baseline;
+    padding: 6px 10px; border-radius: 5px; cursor: pointer;
+    font-size: 11.5px;
+}
+.closed-row:hover { background: var(--panel-hover); }
+.closed-row .cr-name { font-weight: 600; color: var(--text); }
+.closed-row .cr-net { font-family: var(--mono); font-weight: 600; text-align: right; }
+
+/* ── Feed de trades — scanability real ── */
+.feed-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.feed-table th {
+    font-size: 9.5px; letter-spacing: 0.09em; text-transform: uppercase;
+    color: var(--dim); font-weight: 600; text-align: left;
+    padding: 4px 8px; border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; background: var(--panel);
+}
+.feed-table th.r, .feed-table td.num { text-align: right; }
+.feed-table td {
+    padding: 3.5px 8px; border-bottom: 1px solid rgba(33, 42, 53, 0.5);
+    font-variant-numeric: tabular-nums; font-feature-settings: "tnum";
+    white-space: nowrap;
+}
+.feed-table td.num { font-family: var(--mono); font-size: 11px; }
+.feed-table tr.feed-batch > td { background: rgba(88, 166, 255, 0.03); }
+.feed-table tr.feed-batch > td:first-child { border-left: 2px solid rgba(88, 166, 255, 0.35); }
+.feed-table tr:hover td { background: rgba(255, 255, 255, 0.02); }
+.feed-table td.fd-time { color: var(--dim); font-size: 10.5px; }
+.feed-table td.fd-sym { font-weight: 600; color: var(--text); }
+.feed-table .fd-strat { color: var(--muted); }
+
+/* ── Painéis — mais planos, menos cromo ── */
+.panel {
+    border-radius: 8px;
+    border-color: var(--border);
+}
+.panel-header {
+    font-size: 10.5px; letter-spacing: 0.1em; padding: 8px 12px 6px;
+}
+
+/* ── modal tweaks ── */
+.modal-overlay .modal-box { border-radius: 10px; }
+
+
+
+/* ═══ v2.1 — layout: distribuição e alinhamento ═══ */
+
+/* cards medem-se ao conteúdo — nada de caixas esticadas com espaço morto */
+.strat-grid { align-items: start; }
+
+/* hero: distribuir pela largura com o cluster de saúde à direita */
+.hero { justify-content: flex-start; }
+.hero-block-engine { margin-left: auto; text-align: right; align-items: flex-end; }
+
+/* encerradas: colunas com distribuição estável */
+.closed-row {
+    grid-template-columns: minmax(140px, 1.4fr) minmax(150px, 1.6fr) minmax(70px, auto) minmax(90px, 0.7fr) 64px;
+    width: 100%;
+}
+
+/* alinhamento transversal: todas as secções partilham a mesma margem esquerda */
+.section-label { padding-left: 2px; }
+
+/* ── a11y: keyboard focus + reduced motion ── */
+:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+.strat-card:focus-visible, .closed-row:focus-visible, .lfm-card-head:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+    }
+}
+
+/* ── responsivo — LAST so the mobile adaptations win the cascade over the
+   v2.x layout rules above (same specificity, media blocks do not add any) ── */
+@media (max-width: 720px) {
+    body { padding: 6px 8px 10px; }
+    .hero { gap: 18px; padding: 8px 2px; }
+    .hero-value { font-size: 21px; }
+    .hero-value-mid { font-size: 16px; }
+    .strat-grid { grid-template-columns: 1fr; }
+    .closed-row { grid-template-columns: 1fr auto; row-gap: 2px; }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   REORG 2026-12-23 — vista Principal (owner spec): resumo LF no topo,
+   posições unificadas, cartões 3x2, NAV largura total, texto mínimo 12px,
+   mobile 375px sem scroll horizontal. Regras scoped a #view-main sempre
+   que possível — a vista Avançado fica intocada.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ── Resumo LF — os quatro números do experimento ── */
+.resumo-grid {
+    display: flex; gap: clamp(18px, 4vw, 48px); flex-wrap: wrap;
+    align-items: flex-end; padding: 4px 2px;
+}
+.resumo-cell { display: flex; flex-direction: column; gap: 2px; }
+.resumo-label {
+    font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--dim); font-weight: 600;
+}
+.resumo-value {
+    font-family: var(--mono); font-size: 24px; font-weight: 700;
+    letter-spacing: -0.01em; line-height: 1.05; color: var(--text-strong);
+    font-variant-numeric: tabular-nums;
+}
+.resumo-value.up { color: var(--up); }
+.resumo-value.down { color: var(--down); }
+.resumo-day { font-size: 18px; font-weight: 600; }
+
+/* ── bloco secundário (motor antigo) — visualmente subordinado ── */
+.panel-secondary { opacity: 0.92; }
+.panel-secondary .panel-header { color: var(--dim); }
+.panel-secondary .hero { padding: 6px 4px 4px; gap: clamp(16px, 3vw, 36px); }
+.panel-secondary .hero-value { font-size: 20px; }
+.panel-secondary .hero-value-mid { font-size: 16px; }
+
+/* ── cartões LF — grelha exacta 3×2 no desktop, 1 coluna no telemóvel ── */
+.lfm-cards { grid-template-columns: repeat(3, 1fr); }
+@media (max-width: 1100px) { .lfm-cards { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 720px) { .lfm-cards { grid-template-columns: 1fr; } }
+.lfm-desc {
+    font-size: 12px; color: var(--dim); line-height: 1.3; margin-top: -3px;
+}
+
+/* ── posições abertas — tabela unificada ── */
+.pos-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.pos-table th {
+    font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--dim); font-weight: 600; text-align: left;
+    padding: 6px 10px; border-bottom: 1px solid var(--border);
+}
+.pos-table th.r, .pos-table td.num { text-align: right; }
+.pos-table td {
+    padding: 6px 10px; border-bottom: 1px solid rgba(33, 42, 53, 0.5);
+    font-variant-numeric: tabular-nums;
+}
+.pos-table td.num { font-family: var(--mono); }
+.openpos-empty { text-align: center; padding: 14px 10px !important; }
+
+/* ── feed de trades — filtro + ver mais ── */
+.feed-filter {
+    margin-left: auto; background: var(--panel); color: var(--text);
+    border: 1px solid var(--border); border-radius: 4px;
+    font-size: 12px; padding: 2px 6px; font-family: inherit;
+}
+.feed-more-btn {
+    background: none; border: 1px solid var(--border); border-radius: 5px;
+    color: var(--accent); font-size: 12px; padding: 5px 18px;
+    cursor: pointer; font-family: inherit;
+}
+.feed-more-btn:hover { border-color: var(--accent); background: rgba(90, 140, 255, 0.06); }
+
+/* ── texto mínimo 12px na vista Principal (owner spec item 7) ──
+   Todos os tamanhos abaixo de 12px sobem a 12px; os números grandes
+   (hero/net) não constam desta lista e ficam como estão. */
+#view-main .tiny, #view-main .lfm-micro, #view-main .lfm-pill,
+#view-main .lfm-warn, #view-main .lfm-details summary,
+#view-main .lfm-flat, #view-main .lfm-prog-head, #view-main .lfm-reason,
+#view-main .lfm-posrow, #view-main .lfm-pos-side, #view-main .lfm-statusline,
+#view-main .lfm-sub, #view-main .lfm-metrics2, #view-main .lfm-details,
+#view-main .lfm-link, #view-main .lf-cell, #view-main .lf-coin .sc-row,
+#view-main .feed-table, #view-main .feed-table th, #view-main .feed-table td,
+#view-main .feed-table td.fd-time, #view-main .feed-table td.num,
+#view-main .feed-toggle, #view-main .panel-header, #view-main .panel-header .dim,
+#view-main .badge, #view-main .closed-row, #view-main .sc-state,
+#view-main .sc-net-sub, #view-main .sc-stats, #view-main .sc-detail,
+#view-main .sc-footnote, #view-main .section-label .text,
+#view-main .hero-label, #view-main .hero-sub, #view-main .fold summary,
+#view-main table, #view-main th, #view-main .mini-label, #view-main .mini-row,
+#view-main .muted, #view-main .gchip {
+    font-size: 12px;
+}
+/* cabeçalho + ticker — parte da apresentação Principal */
+.header .badge, .ticker .tk-sym, .ticker .tk-label, .ticker .tk-val,
+.alert-banner .alert-item, .view-tabs .vtab {
+    font-size: 12px;
+}
+/* pills uppercase com 12px precisam de menos tracking para não gritar */
+#view-main .lfm-pill, #view-main .badge, .header .badge { letter-spacing: 0.03em; }
+
+/* ── mobile 375px — sem scroll horizontal, tabelas em linhas compactas ── */
+@media (max-width: 600px) {
+    /* trades e posições em 2 linhas (owner audit 2026-12-23 item 7):
+       linha 1 — estratégia · moeda · lado · PnL; linha 2 — hora · razão
+       (posições: «há»). O resto abre ao tocar (tr.m-open). */
+    .feed-table thead, .pos-table thead { display: none; }
+    .feed-table tr, .pos-table tr {
+        display: grid;
+        grid-template-columns: auto auto auto 1fr;
+        gap: 2px 10px;
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--border);
+        cursor: pointer;
+    }
+    .feed-table td, .pos-table td {
+        display: block;
+        border-bottom: none; padding: 1px 0; white-space: normal;
+        text-align: left;
+    }
+    /* ── linha 1 ── */
+    .feed-table td.fd-strat, .pos-table td[data-label="estratégia"] { grid-column: 1; grid-row: 1; }
+    .feed-table td.fd-sym, .pos-table td[data-label="moeda"] { grid-column: 2; grid-row: 1; font-weight: 600; }
+    .feed-table td[data-label="lado"], .pos-table td[data-label="lado"] { grid-column: 3; grid-row: 1; }
+    .feed-table td[data-label="PnL"], .pos-table td[data-label="PnL aberto"] {
+        grid-column: 4; grid-row: 1; justify-self: end; text-align: right;
+    }
+    /* ── linha 2 ── */
+    .feed-table td.fd-time { grid-column: 1 / 3; grid-row: 2; color: var(--dim); }
+    .feed-table td.fd-reason { grid-column: 3 / 5; grid-row: 2; color: var(--dim); }
+    .pos-table td[data-label="há"] { grid-column: 1 / 3; grid-row: 2; color: var(--dim); }
+    /* ── escondidas até ao toque ── */
+    .feed-table td[data-label="size"], .feed-table td[data-label="entrada"],
+    .feed-table td[data-label="saída"], .feed-table td[data-label="funding"],
+    .pos-table td[data-label="entrada"] {
+        display: none;
+    }
+    .feed-table tr.m-open td[data-label="size"], .feed-table tr.m-open td[data-label="entrada"],
+    .feed-table tr.m-open td[data-label="saída"], .feed-table tr.m-open td[data-label="funding"],
+    .pos-table tr.m-open td[data-label="entrada"] {
+        display: flex; justify-content: space-between; gap: 8px;
+        grid-column: 1 / -1; grid-row: auto;
+    }
+    .feed-table tr.m-open td::before, .pos-table tr.m-open td[data-label="entrada"]::before {
+        content: attr(data-label);
+        color: var(--dim); font-size: 12px; text-align: left;
+        text-transform: uppercase; letter-spacing: 0.04em;
+    }
+    /* linhas sem células de dados (empty/error) fluem normalmente */
+    .feed-table td[colspan], .pos-table td[colspan] {
+        grid-column: 1 / -1; text-align: center;
+    }
+    /* batch rows e legs: fluxo próprio, sem o esquema de 2 linhas */
+    .feed-table tr.feed-batch, .feed-table tr.feed-leg { display: table-row; cursor: pointer; }
+    .feed-table tr.feed-batch td, .feed-table tr.feed-leg td { display: table-cell; }
+    /* pernas do agregado ResMom indentam um pouco */
+    .pos-table tr.openpos-leg td.openpos-leg-indent { padding-left: 12px; }
+}
+
+@media (max-width: 720px) {
+    /* ticker quebra em vez de fazer scroll horizontal na página */
+    .ticker { flex-wrap: wrap; overflow-x: visible; gap: 8px 14px; }
+    /* hero do motor antigo distribui em duas colunas */
+    .hero { gap: 14px 18px; }
+    .hero-block { min-width: 40%; }
+    .hero-block-engine { margin-left: 0; text-align: left; align-items: flex-start; }
+    /* resumo em grelha 2×2 */
+    .resumo-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+    .resumo-value { font-size: 20px; }
+    /* header não corta: badges fazem wrap */
+    .header { height: auto; flex-wrap: wrap; row-gap: 4px; }
+    .badges { flex-wrap: wrap; }
+    /* folds e painéis nunca excedem a viewport */
+    .panel, .fold, details.fold { max-width: 100%; overflow-x: hidden; }
+    .lfm-hero { flex-wrap: wrap; }
+    .strat-grid { grid-template-columns: 1fr; }
+}
+
+/* reorg fix — panel headers must wrap instead of clipping on narrow
+   screens (mobile 375px): long titles + badges + dim notes overlap
+   otherwise because the base rule fixes height:24px no-wrap */
+#view-main .panel-header {
+    height: auto; min-height: 24px;
+    flex-wrap: wrap; row-gap: 2px; column-gap: 8px;
+    padding-top: 4px; padding-bottom: 4px;
+}
+
+/* aggregate positions row — tappable disclosure */
+.pos-table tr.openpos-agg { cursor: pointer; }
+.pos-table tr.openpos-agg:hover td { background: rgba(255,255,255,0.02); }
+.pos-table tr.openpos-leg td { background: rgba(88,166,255,0.03); }
+.openpos-error { color: var(--warn); padding: 8px 10px; }

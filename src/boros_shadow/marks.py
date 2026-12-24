@@ -100,21 +100,40 @@ def _exec_px(mid: Optional[float], side: str,
 
 
 def _mark_yu_leg(yl: Dict[str, Any], row: Optional[BorosMarket],
-                 prev: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
+                 prev: Dict[str, Any], now_ms: int,
+                 maturity_ms: Optional[int] = None) -> Dict[str, Any]:
     out = {"market_id": yl["market_id"], "side": yl["side"],
            "entry_rate": yl["entry_rate"], "underlying": yl["underlying"]}
     alive = row is not None and row.state == "Normal"
-    if alive:
+    # priced requires a real two-sided quote — post-migration a matured
+    # market keeps status GOOD but drops bestBid/bestAsk, and a missing
+    # price is never invented (amendment 2026-12-19 item 4)
+    priced = (alive and row.best_bid is not None
+              and row.best_ask is not None)
+    if priced:
         out.update(mid_rate=(row.best_bid + row.best_ask) / 2.0,
                    floating_apr=row.floating_apr, stale=0,
-                   stale_since=None)
+                   stale_since=None, last_fresh_ms=now_ms)
     else:
         out.update(mid_rate=prev.get("mid_rate"),
                    floating_apr=prev.get("floating_apr"), stale=1,
-                   stale_since=prev.get("stale_since") or now_ms)
+                   stale_since=prev.get("stale_since") or now_ms,
+                   last_fresh_ms=prev.get("last_fresh_ms"))
     stale_h = ((now_ms - out["stale_since"]) / spec.MS_H
                if out["stale_since"] else 0.0)
     out["data_gap"] = int(stale_h > spec.STALE_MAX_H)
+    if maturity_ms is not None and now_ms >= maturity_ms:
+        # amendment 2026-12-19 item 4: at/after maturity the only valid
+        # mark is a real observation made BEFORE maturity within its
+        # final hour — the pass cadence is hourly, so the final-hour
+        # window is exactly "the last pass before maturity, at most 1
+        # pass back". Anything older (or observed only post-maturity)
+        # leaves the leg UNMARKED — declared in the readout, never a
+        # carried or invented price.
+        lf = out.get("last_fresh_ms")
+        if (lf is None or lf >= maturity_ms
+                or lf < maturity_ms - spec.MS_H):
+            out["mid_rate"] = None
     out["alive"] = int(alive)
     return out
 
@@ -189,14 +208,27 @@ def mark_trade(ledger, trade: Dict[str, Any],
                 interval_cash[key] += cash
 
     # ── Boros legs: mid rate + floating integration + proxies ──
+    # Amendment 2026-12-19 item 5: floating is only MEASURABLE inside
+    # the pass cadence — each interval is integrated at the floatingApr
+    # sampled at its end, which is a measurement of THAT pass's slice.
+    # An interval longer than the spec's own data-gap threshold
+    # (STALE_MAX_H) means passes were missed and the slice was never
+    # observed (the 2026-12-03 07:05 -> migration-restart hole): the
+    # floating is then unmeasurable and — symmetric application of the
+    # 2026-10-15 amendment — the interval contributes ZERO mismatch;
+    # floating is proxied to the measured funding (venue_proxy_gap)
+    # instead of inventing days of carry at the restart day's rate.
+    measurable = (now_ms - prev_ts) <= spec.STALE_MAX_H * spec.MS_H
     yu_out: List[Dict[str, Any]] = []
     floating_delta = 0.0
     for yl in legs["yu"]:
         prev_leg = prev_yu.get(yl["market_id"]) or {}
         row = markets_by_id.get(yl["market_id"])
-        m = _mark_yu_leg(yl, row, prev_leg, now_ms)
+        m = _mark_yu_leg(yl, row, prev_leg, now_ms,
+                         int(trade["maturity_ms"]))
         underlying = yl["underlying"]
-        if m["alive"] and row.floating_apr is not None:
+        floating_available = m["alive"] and row.floating_apr is not None
+        if floating_available and measurable:
             fl = _floating_cash(yl["side"], row.floating_apr, dt_years)
             m["floating_source"] = "boros_floating_apr"
             floating_delta += fl
@@ -219,7 +251,9 @@ def mark_trade(ledger, trade: Dict[str, Any],
         else:
             # no floating measurement -> floating = -underlying funding
             # (venue_proxy); a failed leg contributes 0 on both sides
-            m["floating_source"] = "venue_proxy"
+            m["floating_source"] = ("venue_proxy_gap"
+                                    if floating_available
+                                    else "venue_proxy")
             for k in underlying:
                 if funding_ok[k]:
                     floating_delta += -interval_cash[k]

@@ -1,115 +1,145 @@
-# Hyperliquid Trading Bot
+<div align="center">
 
-A research trading bot for Hyperliquid perpetual futures, built to run
-preregistered experiments under a strict evidence protocol. It currently
-runs **paper-only**; mainnet execution is blocked pending out-of-sample
-validation and market-data readiness. It is not a product, a service, or
-an investment vehicle — it is the runtime for a personal research
-programme.
+# Hyperliquid Research Bot
 
-## Current state
+**A paper-trading research platform for Hyperliquid perpetuals.**
+Every idea is written down before the data arrives, tested live with realistic costs, and closed if it fails.
 
-The roster below is read from `config/settings.yaml`
-(`strategy.phase08.*`) and the compose services; it is kept honest by the
-config-hash check in CI.
+[![CI](https://github.com/braindeadpt/Trading-bot-hyperliquid_V1/actions/workflows/ci.yml/badge.svg?branch=feat/post-cutover)](https://github.com/braindeadpt/Trading-bot-hyperliquid_V1/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
+![Mode](https://img.shields.io/badge/mode-paper%20only-2f81f7)
+![Docker](https://img.shields.io/badge/deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white)
 
-**Execution (paper, EXPERIMENT promotion — zero evidence claimed):**
+[Experiment](#the-current-experiment) · [How it works](#how-it-works) · [Method](#method) · [Results so far](#what-has-been-tested-and-closed) · [Quick start](#quick-start) · [Docs](docs/README.md)
 
-| Strategy | Status | Preregistration | Read |
-|---|---|---|---|
-| JevJudge | paper, owner-declared EXPERIMENT | [PREREGISTER_JEV_OOS_KILL_2026-10-08](docs/ops/PREREGISTER_JEV_OOS_KILL_2026-10-08.md) | at `indep_n ≥ 100`; net PF ≤ 1.0 → off, no retune |
+</div>
 
-**Active shadow evaluations (signal-tracked, never executed):**
+![Six paper models running side by side, with their equity curves](docs/assets/dashboard-models.png)
 
-| Name | Preregistration | Read |
+<p align="center"><sub>Live dashboard, 24 December 2026, day 4 of 49. Simulated money. The badge reads "experiment, no evidence", and that is the honest status.</sub></p>
+
+> [!IMPORTANT]
+> This project trades **simulated money only**. No strategy here has proven an edge, and mainnet execution is blocked. It is a personal research project, not a product or financial advice.
+
+## What it does
+
+- **Streams live market data** from Hyperliquid and other venues into one asynchronous event bus.
+- **Runs several strategies side by side** in paper mode, each with its own ledger, fees, slippage and funding.
+- **Compares fixed rules with AI agents** on the same market, at the same time, under the same costs.
+- **Shows everything on one dashboard**: open positions, trades, equity curves, costs and service health.
+- **Runs unattended** as 17 Docker services on a small Linux server, with daily backups and health alerts.
+
+## The current experiment
+
+Six models trade BTC, ETH and SOL on paper. Each has a simulated 10,000 USD and a fixed 1,000 USD per trade.
+
+| Model | Type | Idea |
 |---|---|---|
-| CarryA1 (spot–perp carry) | [PREREGISTER_CARRY_SHADOW](docs/ops/PREREGISTER_CARRY_SHADOW.md) | ≥10 closed clusters or 2027-12-26 |
-| UnlockShort | [PREREGISTER_UNLOCK_SHADOW](docs/ops/PREREGISTER_UNLOCK_SHADOW.md) | n ≥ 15 eligible events or 2027-10-14 |
-| Boros spread | [PREREGISTER_BOROS_SPREAD](docs/ops/PREREGISTER_BOROS_SPREAD.md) | n ≥ 10 clusters or 2027-06-30 |
-| Jev v2 (shadow feed) | same Jev prereg above | counts feed the final read |
-| VWAPDeviation iv_gate | [PREREGISTER_VWAP_IV_GATE_2026-10-08](docs/ops/PREREGISTER_VWAP_IV_GATE_2026-10-08.md) | sealed board; read on expiry/60 |
+| **M1** | Fixed rule | Follows clusters of resting stop and take-profit orders near the price |
+| **M2** | Fixed rule | Follows the move after large liquidations across venues |
+| **M3** | Fixed rule | Uses funding-rate differences between venues |
+| **M4** | AI agent | Decides every 15 minutes from a fixed data package |
+| **M5** | AI agent | Writes, tests and revises its own strategy within hard limits |
+| **M6** | AI agent | Watches the market every minute and reacts to events (dry run, opens no positions yet) |
 
-**Pending deploy (code and prereg committed; not running anywhere yet):**
+The window closes on **7 February 2027** (provisional). A model becomes a *candidate* only if it meets all four conditions:
 
-| Name | Preregistration | Read |
-|---|---|---|
-| ResMom forward | [resmom-forward-prereg-2026-10-28](notes/resmom-forward-prereg-2026-10-28.md) | 26 rebalances from 2026-11-02 → ~2027-05-03 |
-| Latency probe (measurement, not a strategy) | [latency-measure-prereg-2026-10-28](notes/latency-measure-prereg-2026-10-28.md) | ≥10 sessions + ≥100 events, ≤4 weeks |
+1. At least 30 independent trades.
+2. Net profit factor above 1, after all costs.
+3. Better than 99% of 1,000 simulations with random direction.
+4. Better than 95% of 1,000 simulations with random timing.
 
-The engine's `shadow_strategies` list (VolatilityBreakout,
-FundingMomentum, SpotPerpCarry, LeadLag, LiquidationCatcher, and
-VWAPDeviation for the sealed iv_gate sample only) is signal-tracked
-telemetry, not an evaluation roster.
+A candidate is not a winner. It only earns a second test, on new data, with the same rules. The full protocol, including every dated amendment, is in the [preregistration](notes/liquidatefun-experiment-prereg-2026-11-27.md) (Portuguese); M6 has its own [specification](notes/liquidatefun-m6-spec-2026-12-23.md).
 
-## Methodology
+## How it works
 
-- **Preregistration before data.** Every evaluation starts from a frozen
-  document committed before any forward data is seen
-  (`docs/PREREGISTER_*.md`, `notes/*-prereg-*.md`).
-- **Amendments are forward-only.** A rule change applies to data not yet
-  collected; nothing is retrofitted.
-- **Costs are stated, not assumed away.** Paper and backtest use HL
-  tier-0 fees — taker 4.5 bps / maker 1.5 bps per side — plus slippage
-  and funding where applicable.
-- **A single final read.** Verdicts happen once, at the preregistered
-  sample size or expiry. No interim peeking to decide stopping.
-- **PASS means consistency, not proof.** Samples this small carry little
-  statistical power; a PASS promotes at most to the next stage.
-
-## Closed strategies
-
-| Strategy / family | Verdict | Reference |
-|---|---|---|
-| VWAPDeviation reversion | KILL — −221 USD / 44 live trades | [STRATEGY_AUDIT §0](docs/ops/STRATEGY_AUDIT.md) |
-| ChecklistMeta | KILL — −905 USD / 184 live trades | [STRATEGY_AUDIT §0](docs/ops/STRATEGY_AUDIT.md) |
-| VolatilityBreakout | demoted — −454 USD / 26 trades | [STRATEGY_AUDIT §0](docs/ops/STRATEGY_AUDIT.md) |
-| OrderBookScalper | KILL — net PF 0.21 over 25k evals | [STRATEGY_AUDIT §0](docs/ops/STRATEGY_AUDIT.md) |
-| TopTraderFlow | closed — net PF 0.31 over 3.8k evals | [STRATEGY_AUDIT §0](docs/ops/STRATEGY_AUDIT.md) |
-| TrendFollow / SmartMoneyFlow | KILL | [STRATEGY_AUDIT](docs/ops/STRATEGY_AUDIT.md) |
-| MeanReversion, DonchianBreakout, RangeGrid, TrendPyramid, SFPReversion, VARejection | KILL / closed | [STRATEGY_AUDIT](docs/ops/STRATEGY_AUDIT.md) |
-| FundingArbitrage | KILL — not a real arb | [STRATEGY_AUDIT](docs/ops/STRATEGY_AUDIT.md) |
-| CVDOrderFlow (+P90) | closed | [STRATEGY_AUDIT](docs/ops/STRATEGY_AUDIT.md) |
-| XS momentum, market-making, funding-extreme, S/R, pivots, Pairs 4H, DipGrid, Kronos | research closed — code archived in `archive/research_closed/` | [dep-report-tape-wallet-2026-10-28](notes/dep-report-tape-wallet-2026-10-28.md) |
-
-## Deployment
-
-The production target is a small Linux host running Docker Compose —
-see [docs/ops/LINUX_DEPLOY.md](docs/ops/LINUX_DEPLOY.md). One image, one
-container per process, systemd timers for daily Restic backups to OCI
-Object Storage and weekly prune, healthchecks.io pings on every
-scheduled job. The dashboard is reachable only over the tailnet and
-requires `BOT_DASHBOARD_TOKEN` (header `X-Dashboard-Token` or `?token=`).
-
-### Legacy local runs (Windows / macOS)
-
-```bash
-pip install -r requirements.txt
-python main.py --mode paper        # paper trading, dashboard :5000
-python main.py --mode testnet      # testnet, fake funds
-python main.py --audit             # static security audit
+```mermaid
+flowchart LR
+    A[Hyperliquid and other<br/>market feeds] --> B[Async event bus]
+    B --> C[Candles and<br/>order-book metrics]
+    C --> D[Strategies]
+    D --> E[Risk checks]
+    E --> F[Paper execution<br/>fees, slippage, funding]
+    G[Liquidation and<br/>order data] --> H[Models M1–M6]
+    H --> F
+    F --> I[(SQLite ledgers)]
+    I --> J[Read-only dashboard]
 ```
 
-Windows launchers (`start.bat`, `quickstart.bat`, `service.bat`) and the
-macOS PM2 scripts (`deploy/macos/`) still work but are not the supported
-path.
+Research services cannot reach the order path, and the dashboard never writes to a trading ledger. Details are in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+![Summary and open positions across all running paper strategies](docs/assets/dashboard-overview.png)
+
+## Method
+
+- **Rules before data.** Each test starts from a committed document that fixes the rules, the sample size and the pass criteria.
+- **Changes only look forward.** An amendment is dated and applies to data not yet collected.
+- **Costs are included.** Taker 0.045% per side, plus slippage and funding.
+- **One final reading.** Interim results are visible, but they never end a test early or change its rules.
+- **Failures stay public.** Closed strategies and their numbers remain in the repository.
+
+### Other paper tests in progress
+
+| Test | Protocol |
+|---|---|
+| Spot–perp carry (CarryA1) | [Preregistration](docs/ops/PREREGISTER_CARRY_SHADOW.md) |
+| Token-unlock short (UnlockShort) | [Preregistration](docs/ops/PREREGISTER_UNLOCK_SHADOW.md) |
+| Boros locked spread | [Preregistration](docs/ops/PREREGISTER_BOROS_SPREAD.md) |
+| Residual momentum (ResMom) | [Preregistration](notes/resmom-forward-prereg-2026-10-28.md) |
+| VWAP deviation with volatility gate (sealed) | [Preregistration](docs/ops/PREREGISTER_VWAP_IV_GATE_2026-10-08.md) |
+
+The main engine currently executes no strategy. It only tracks signals from its shadow list.
+
+## What has been tested and closed
+
+Most ideas failed. That is the point of testing them before risking money.
+
+| Strategy | Outcome | Evidence |
+|---|---|---|
+| JevJudge (AI judge) | Closed: −679 USD, 325 paper trades, profit factor 0.84 | [Final readout](docs/ops/PREREGISTER_JEV_OOS_KILL_2026-10-08.md) |
+| ChecklistMeta | Closed: −905 USD, 184 paper trades | [Audit](docs/ops/STRATEGY_AUDIT.md) |
+| VolatilityBreakout | Demoted to signal tracking: −454 USD, 26 paper trades | [Audit](docs/ops/STRATEGY_AUDIT.md) |
+| VWAP deviation (ungated) | Closed: −221 USD, 44 paper trades | [Audit](docs/ops/STRATEGY_AUDIT.md) |
+| OrderBookScalper | Closed: profit factor 0.21 over 25,000 signals | [Audit](docs/ops/STRATEGY_AUDIT.md) |
+| TopTraderFlow | Closed: profit factor 0.31 over 3,800 signals | [Audit](docs/ops/STRATEGY_AUDIT.md) |
+| Trend following, mean reversion, breakouts, grids, funding arbitrage, order flow | Closed | [Audit](docs/ops/STRATEGY_AUDIT.md) |
+
+## Quick start
+
+Requires Python 3.11 or newer. No API keys are needed to look around in paper mode.
+
+```bash
+git clone https://github.com/braindeadpt/Trading-bot-hyperliquid_V1.git
+cd Trading-bot-hyperliquid_V1
+pip install -r requirements.txt
+python main.py --mode paper
+```
+
+The dashboard opens at `http://localhost:5000`. If it asks for a token, set `BOT_DASHBOARD_TOKEN` before starting. The model experiment (M1–M6) runs as separate services and needs its own data and AI keys.
+
+For a server, use Docker Compose: see the [Linux deployment guide](docs/ops/LINUX_DEPLOY.md).
 
 ## Development
 
 ```bash
-python scripts/ops/run_ci_tests.py            # unit + integration_offline
-python scripts/ops/run_ci_tests.py --network  # + network suite (opt-in)
-python -m pytest -m unit                      # unit only
+python scripts/ops/run_ci_tests.py        # full offline test suite
+python main.py --audit                    # security audit
+python scripts/ops/install_git_hooks.py   # checks before each commit and push
 ```
 
-- Pre-push gate: CI must be green; the security audit
-  (`python main.py --audit`) must stay clean.
-- `config/settings.yaml` is hashed into a config manifest; CI fails if
-  the hash drifts from the registered value. Re-register deliberate
-  config changes with the ops scripts, don't edit the hash.
-- Project rules for agents: [AGENTS.md](AGENTS.md).
+About 2,900 automated tests run on every pull request, together with a security audit and a check for look-ahead bias.
+
+| Folder | Contents |
+|---|---|
+| `src/` | Engine, strategies, exchanges, risk, dashboard |
+| `config/` | Settings, hashed so that silent changes fail CI |
+| `scripts/` | Operations and research tools |
+| `deploy/` | Docker Compose, backups, health checks |
+| `docs/`, `notes/` | Protocols, audits and research records |
+| `archive/` | Closed strategies, kept for reference |
+
+More: [architecture](ARCHITECTURE.md) · [security model](docs/ops/SECURITY.md) · [documentation index](docs/README.md) · [rules for coding agents](AGENTS.md)
 
 ## Disclaimer
 
-This repository is a personal research tool. Nothing here is financial
-advice, a solicitation, or a promise of performance. Paper results do
-not transfer to live markets.
+This is a personal research tool. Nothing here is financial advice or a promise of performance, and paper results do not transfer to live markets.

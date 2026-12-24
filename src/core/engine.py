@@ -947,6 +947,46 @@ class TradingEngine:
             # only worth a debug line.
             logger.debug("jev_verdicts beat skipped: %s", exc)
 
+    def evaluate_service_freshness(self) -> None:
+        """Page the notifier when a research daemon stops writing DATA.
+
+        Structural gap closed after the Boros incident (2026-12-03 →
+        detected 2026-12-18): shadow daemons run in separate processes and
+        write their own SQLite ledgers, invisible to the DataBus-oriented
+        FeedSilenceMonitor. The monitor probes each ledger's freshest data
+        write (never the loop heartbeat); alerting is fire-once per
+        episode with a 6h repeat cadence and a recovery page — see
+        src/research/service_freshness.py. Best-effort: a probe failure
+        must never disturb the trading loop.
+        """
+        try:
+            monitor = getattr(self, "_service_freshness_monitor", None)
+            if monitor is None:
+                from src.research.service_freshness import (
+                    ServiceFreshnessMonitor)
+
+                db_path = Path(str(self._config.get(
+                    "database.path", "data/live/bot.db")))
+                monitor = ServiceFreshnessMonitor(
+                    db_path.parent / "service_freshness_state.json")
+                self._service_freshness_monitor = monitor
+            for alert in monitor.evaluate():
+                log = (logger.error if alert.level == "error"
+                       else logger.warning)
+                log("%s", alert.message)
+                self._notify(
+                    lambda m=alert.message, lv=alert.level:
+                        self._notifier.send_alert(m, lv)
+                )
+        except Exception as exc:  # noqa: BLE001
+            # the watchdog must never fail in silence — but a persistent
+            # probe failure must not spam either: warn at most 1x/hour
+            now = time.time()
+            if now - getattr(self, "_sf_warn_ts", 0.0) >= 3600.0:
+                self._sf_warn_ts = now
+                logger.warning(
+                    "service freshness evaluation failed: %s", exc)
+
     def _notify(self, coro_factory: Callable[[], "asyncio.Future[Any]"]) -> None:
         """Schedule a notifier coroutine fire-and-forget.
 
@@ -2024,7 +2064,27 @@ class TradingEngine:
                         self._vol_circuit.update(symbol, atr_proxy, ts_ms)
                 except Exception:
                     logger.exception("vol_circuit update failed for %s", symbol)
+                self._deliver_1h_candle(symbol, candle)
         return _on_candle
+
+    def _deliver_1h_candle(self, symbol: str, candle: Candle) -> None:
+        """Hand a closed 1h candle to the strategies that opted in.
+
+        Opt-in on purpose: VWAPDeviation also defines ``on_candle`` but must
+        not be fed from here — it is inside the sealed confirmation sample of
+        docs/ops/PREREGISTER_VWAP_IV_GATE_2026-10-08.md (it reads live 1h
+        candles through ``on_data``).
+        """
+        for strategy in [*self._iter_all_strategies(), *self._shadow_strategies]:
+            if not getattr(strategy, "CONSUMES_LIVE_1H_CANDLES", False):
+                continue
+            try:
+                strategy.on_candle(candle, symbol)
+            except Exception:
+                logger.exception(
+                    "1h candle delivery failed for %s strategy=%s",
+                    symbol, getattr(strategy, "name", type(strategy).__name__),
+                )
 
     def _make_liquidation_callback(self, symbol: str):
         """Factory: multi-venue liquidation events on ``liquidation:{symbol}``."""
@@ -4751,13 +4811,23 @@ class TradingEngine:
                                     for c in candles
                                     if c.timestamp_ms + tf_s * 1000 <= boot_ms
                                 ]
-                                if closed:
-                                    self._inject_candles(
-                                        symbol,
-                                        tf_s,
-                                        closed,
-                                        self._shadow_strategies,
+                                # Live-fed strategies read timestamp_ms as the
+                                # close time: the bar that closed just before boot
+                                # is never re-emitted live, so restore it here.
+                                closed_at_boot = [
+                                    c for c in candles if c.timestamp_ms <= boot_ms
+                                ]
+                                for s in self._shadow_strategies:
+                                    rows_for_s = (
+                                        closed_at_boot
+                                        if tf_s == 3600
+                                        and getattr(s, "CONSUMES_LIVE_1H_CANDLES", False)
+                                        else closed
                                     )
+                                    if rows_for_s:
+                                        self._inject_candles(
+                                            symbol, tf_s, rows_for_s, [s]
+                                        )
                             logger.info(
                                 "Restored %d %s candles for %s from DB",
                                 len(candles), tf_name, symbol,

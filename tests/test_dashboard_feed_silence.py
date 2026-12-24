@@ -45,6 +45,36 @@ class _EngineStub:
         self._market_data_health = health or {}
 
 
+@pytest.mark.unit
+def test_feed_silence_db_helpers_close_research_db(monkeypatch):
+    """The sparkline/daily/creep helpers close every research handle they open."""
+    import src.dashboard.web as web
+
+    class ClosingRdb:
+        def __init__(self):
+            self.close_calls = 0
+
+        def load_feed_age_samples(self, *_args):
+            return []
+
+        def load_feed_age_history(self, *_args):
+            return []
+
+        def close(self):
+            self.close_calls += 1
+
+    rdb = ClosingRdb()
+    monkeypatch.setattr(web, "_open_research_db", lambda: rdb)
+    web._ttl_clear()
+    feed = {"funding_hl": {"max_silence_sec": 3600.0}}
+
+    web._feed_silence_sparklines(feed)
+    web._feed_silence_daily(feed)
+    web._feed_silence_creep(feed)
+
+    assert rdb.close_calls == 3
+
+
 class TestFeedSilencePayload:
     pytestmark = pytest.mark.integration_offline
 

@@ -216,3 +216,77 @@ Medição fixada ex ante; a produção tinha 0 entradas quando escrito.
   estrutura. (c) O status expoe contagens por estrutura (oportunidades,
   quase-entradas, entradas); zero PnL antes do read gate. Nenhuma regra
   de entrada, janela, capital ou gate foi alterada.
+
+- **Emenda forward 2026-12-19 — migração da fonte de dados Boros
+  (api.boros.finance → api-boros.pendle.finance).** A Pendle desligou a
+  API legacy `api.boros.finance/open-api/*` por volta de **2026-12-03
+  07:05 UTC** (shutdown anunciado com prazo original 2026-06-20; o host
+  passou a responder 404 em todos os endpoints). O daemon
+  `hl-boros-shadow` manteve-se vivo mas sem escrever dados de mercado
+  desde esse instante — falha silenciosa detetada apenas a 2026-12-18.
+  **Buraco 2026-12-03 07:05 UTC → 2026-12-19 01:37 UTC (primeiro passe com escrita real, mark id 1942; buraco de 15 d 18 h 32 min) sem
+  marcação, irrecuperável** (snapshots Boros são stream-only) e
+  declarado como tal no readout. O trade 4 (HYPE, short HL / long
+  Bybit, maturidade 2026-12-25) fecha pela regra de maturidade com o
+  mark disponível nessa data. Regras de sinal, entrada, saída,
+  constantes e limiares **inalterados** — a migração é de transporte e
+  de mapeamento de campos, adjudicada pelo dono em 4 itens:
+
+  1. `metadata.platformName` → `platform.name` (nível da linha);
+     `metadata.assetSymbol` → `metadata.underlyingSymbol`. Valores
+     verificados idênticos no universo ao vivo (incl. `'HL-GATE'` nos
+     spread markets).
+  2. Paginação `skip`/`total` → cursor `resumeToken` (base64
+     `{"lastMarketId": N}`) — só transporte; o envelope perdeu
+     `skip`/`total` e ganhou `syncStatus`. A listagem default inclui
+     mercados maturados (verificado ao vivo 2026-12-19).
+  3. `state=="Normal"` ⇔ `config.status==2` (GOOD — enum numérico
+     documentado na spec OpenAPI: 0=PAUSED, 1=CLOSE_ONLY, 2=GOOD,
+     3=ALO). Qualquer outro valor é "não Normal", exatamente como o
+     legacy tratava qualquer `state != "Normal"` — sem regras novas:
+     inelegível para entrada, dispara o mesmo fecho de anomalia
+     pré-maturidade. Status em falta/desconhecido → fail-closed
+     ("UNKNOWN" ≠ "Normal").
+  4. Fecho por maturidade — marcação: mercados maturados **mantêm**
+     `config.status=2` mas **perdem** `data.bestBid/bestAsk` na API
+     nova. Um quote ausente é `None` em todo o pipeline, nunca 0.0 —
+     não se inventa preço. O mark de uma perna YU em/depois da
+     maturidade é o **último mid (bid+ask)/2 válido observado ANTES da
+     maturidade, no máximo 1 passe antes**; operacionalização: como os
+     passes são horários, a janela válida é a hora final antes da
+     maturidade (`last_fresh_ms ∈ (maturity − 1h, maturity)`), que
+     contém exatamente o último passe pré-maturidade. Se não existir
+     observação nessa janela, a posição fica **"sem marcação"**
+     (`mid_rate=None`) e é declarada no readout. A contabilidade do
+     fecho não muda: o YU expira sem custo e os perps fecham a
+     taker+VWAP real — o mid rege apenas marcação, display e os
+     chequeos de liquidação hipotética (que já ignoram pernas sem
+     mid). Mercados sem quote bid/ask nunca entram na avaliação de
+     candidatos (não são precificáveis).
+
+  Evidência de conformidade: fixture real capturada em
+  `tests/fixtures/boros_shadow/markets_newapi_2026-12-18.json` (6
+  linhas representativas: HL YU ativo, as duas pernas do trade 4,
+  spread, maturado sem quote, CLOSE_ONLY) pinada em
+  `tests/test_boros_newapi_conformance.py`. Em 2026-12-19 as duas
+  pernas do trade 4 (marketIds 245/246) estavam `config.status==2`
+  com quote válido — verificado antes da implementação, nenhum
+  fecho de anomalia é disparado pela regra 3 no restart.
+
+  5. **Intervalos não-mensuráveis de floating (decisão do dono
+     2026-12-19, aplicação simétrica da emenda de 2026-10-15).** O
+     floating de uma perna YU só é mensurável dentro da cadência de
+     passes — cada intervalo é integrado à `floatingApr` amostrada no
+     fim desse intervalo. Um intervalo mais longo que o próprio limiar
+     de data-gap da spec (`STALE_MAX_H` = 6h) significa passes perdidos
+     e um slice nunca observado — é o caso do buraco 2026-12-03 07:05 →
+     restart. Nesses intervalos o floating é **não-mensurável** e o
+     intervalo contribui mismatch ZERO por construção: o floating é
+     proxied ao funding medido (exato, histórico público das venues) —
+     `floating_source='venue_proxy_gap'` — em vez de integrar dias de
+     carry à taxa do dia do restart. Funding e floating continuam a
+     cancelar-se exatamente nesses intervalos; o componente fixed e o
+     basis não são afetados. Pinado em
+     `tests/test_boros_newapi_conformance.py::TestGapIntervalProxy`
+     (mark antigo + mark pós-restart: o buraco contribui zero; com
+     funding medido no buraco, o floating cancela-o ao cêntimo).

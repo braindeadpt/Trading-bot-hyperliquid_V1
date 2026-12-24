@@ -17,10 +17,17 @@ COPY main.py ./
 COPY src/ ./src/
 COPY scripts/ ./scripts/
 COPY config/ ./config/
+COPY prompts/ ./prompts/
 COPY audit_all.py ./
 # dashboard serves socket.io.min.js locally — 404 without this
 COPY socket.io.min.js ./
 COPY deploy/linux/ ./deploy/linux/
+# M5 mandatory reading (frozen prereg): the research agent reads these exact
+# documents inside the container — without them every startup session fails
+# mandatory_reading_incomplete (production incident 2026-12-19)
+COPY AGENTS.md ./
+COPY docs/ ./docs/
+COPY notes/ ./notes/
 
 RUN mkdir -p /data /logs /opt/hyperliquid/docs/archive /opt/hyperliquid/docs/ops /opt/hyperliquid/data/backtests && chown -R bot:bot /data /logs /opt/hyperliquid
 USER bot

@@ -16,11 +16,33 @@ x-logging: &default-logging
     max-size: "20m"
     max-file: "5"
 
+# Resource caps are LEAK GUARDS, not sizing targets — set generously above
+# typical usage so only a runaway process ever hits them (a capped service
+# is throttled/OOM-restarted instead of starving the host's other 15
+# containers). docker compose v2 non-swarm honours mem_limit/cpus.
+#   heavy: the main bot (feeds+engine+dashboard) and the overnight runner
+#     (walk-forward backtests hold full candle frames in memory)
+#   medium: stateful daemons with their own ledger/event loops
+#   light: thin cron loops that spend their life asleep
+x-limits-heavy: &limits-heavy
+  mem_limit: 2048m
+  cpus: 2.0
+x-limits-medium: &limits-medium
+  mem_limit: 512m
+  cpus: 1.0
+x-limits-light: &limits-light
+  mem_limit: 256m
+  cpus: 0.5
+
 x-base: &base
   image: hyperliquid-bot:local
   build:
     context: ../..
     dockerfile: Dockerfile
+  # init: a proper PID 1 (tini) inside every container — the sh -c wrapper
+  # commands otherwise leave zombie grandchildren behind every exec/fork,
+  # and a full PID table is a silent death spiral on a 16-service box.
+  init: true
   user: "1000:1000"
   env_file:
     - path: /srv/hl/secrets/bot-data.env
@@ -38,6 +60,10 @@ x-base: &base
     # (hyperliquid.db) and small state files resolve repo-relative under
     # data/research/ — persist them on the host dir too.
     - /srv/hl/data/research:/opt/hyperliquid/data/research
+    # Liquidate.Fun Phase 2: recorder.db + api_budget.json + probes.
+    # rw like the other data mounts — SQLite WAL readers may need to write
+    # the -shm file; the read-only guarantee lives in the mode=ro connects.
+    - /srv/hl/data/liquidatefun:/opt/hyperliquid/data/liquidatefun
     - /srv/hl/logs:/opt/hyperliquid/logs
     - /home/admin/.aws:/home/bot/.aws:ro   # profile `reservoir`, read-only
     # Preregister manifests MUST come from the repo (read-only) — these
@@ -46,21 +72,41 @@ x-base: &base
     # what persist_* sees, never a fresh mint on the data volume.
     - ../../data/research/phase08_preregister.json:/opt/hyperliquid/data/research/phase08_preregister.json:ro
     - ../../data/research/phase10:/opt/hyperliquid/data/research/phase10:ro
+    # FundCarry Phase-1 result artifact — versioned in the repo, read by
+    # the dashboard card; data/ is dockerignored so it needs a ro bind.
+    - ../../data/backtests/fundcarry:/opt/hyperliquid/data/backtests/fundcarry:ro
 
 services:
   hyperliquid:
-    <<: *base
+    <<: [*base, *limits-heavy]
     container_name: hl-paper
     ports:
       - "127.0.0.1:8091:8091"   # dashboard via loopback relay; tailscale /hl -> :8091
+    # dashboard_proxy supervision: the proxy is the ONLY public path to the
+    # dashboard. It used to be a fire-and-forget background child — if it
+    # died, the main process stayed green while the dashboard silently
+    # dropped off the network. The wrapping loop restarts it forever; the
+    # healthcheck below probes the actual TCP path so `docker ps` shows the
+    # container unhealthy when the relay is not answering.
     command: >
-      sh -c 'python -u /opt/hyperliquid/deploy/linux/dashboard_proxy.py 8091 5000 &
+      sh -c 'while :; do
+               python -u /opt/hyperliquid/deploy/linux/dashboard_proxy.py 8091 5000;
+               echo "dashboard_proxy exited rc=$? — restarting in 2s" >&2;
+               sleep 2;
+             done &
              exec python -u -X utf8 main.py --config config/settings.yaml --mode paper' 
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import socket; s = socket.create_connection(('127.0.0.1', 8091), 5); s.close()"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
   # KILLED 2026-11-11 at final preregistered readout (indep_n=325, net PF=0.8373 <= 1.0).
   # Gated under profile 'killed' so `docker compose up -d` never restarts it.
   jev-judge:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-jev-judge
     profiles: ["killed"]
     command: >
@@ -70,12 +116,12 @@ services:
       done'
 
   carry-shadow:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-carry-shadow
     command: python -u -X utf8 scripts/research/run_carry_shadow.py
 
   outcome-eval:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-outcome-eval
     command: >
       sh -c 'while :; do
@@ -86,13 +132,13 @@ services:
   # DEPLOY GATED (same as on the Mac): start explicitly with
   #   docker compose -f deploy/linux/compose.yaml --profile gated up -d
   unlock-shadow:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-unlock-shadow
     profiles: ["gated"]
     command: python -u -X utf8 scripts/research/run_unlock_shadow.py
 
   boros-shadow:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-boros-shadow
     profiles: ["gated"]
     command: python -u -X utf8 scripts/research/run_boros_shadow.py
@@ -101,7 +147,7 @@ services:
   # shadow — paper-only, weekly Mon 00:05 UTC rebalance, own ledger at
   # /data/research/resmom_shadow.db. Places zero orders.
   resmom-shadow:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-resmom-shadow
     command: python -u -X utf8 scripts/research/run_resmom_shadow.py
 
@@ -109,14 +155,121 @@ services:
   # trade.xyz vs Binance during US-close windows. Collector only — no
   # orders, no paper trades. Events at /data/research/latency_probe.db.
   latency-probe:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-latency-probe
     command: python -u -X utf8 scripts/research/run_latency_probe.py
+
+  # Liquidate.Fun experiment Phase 2 (frozen prereg 2026-11-27): continuous
+  # collection only — snapshot 10m / hl_orders 15m / carry 1h / health 1h,
+  # 816 projected calls/day against the 850/day collect sub-cap. Zero
+  # orders, zero paper trades. Writes data/liquidatefun/recorder.db (WAL)
+  # on the shared mount; the dashboard reads it mode=ro for the
+  # "Liquidate.Fun · recolha" card. LIQUIDATEFUN_API_KEY comes from
+  # /etc/hyperliquid/bot.env via the base env_file.
+  #
+  # DEPLOY PREPARED, NOT YET EXECUTED — first boot after merge:
+  #   sudo mkdir -p /srv/hl/data/liquidatefun
+  #   sudo chown 101000:101000 /srv/hl/data/liquidatefun   # userns-remap uid 1000
+  #   cd /srv/hl/app/repo && git pull  (ou o fetch+checkout habitual)
+  #   docker compose -f deploy/linux/compose.yaml build lf-recorder
+  #   docker compose -f deploy/linux/compose.yaml up -d lf-recorder
+  #   docker compose -f deploy/linux/compose.yaml up -d hyperliquid   # recria c/ o mount novo
+  lf-recorder:
+    <<: [*base, *limits-light]
+    container_name: hl-lf-recorder
+    command: python -u -X utf8 scripts/research/liquidatefun_recorder.py
+
+  # Liquidate.Fun experiment Phase 3 (frozen prereg 2026-11-27 §3/§4): paper
+  # models M1–M3. Reads recorder.db + bot.db in mode=ro (both already on the
+  # base mounts), writes ONLY data/liquidatefun/paper.db. Zero orders, zero
+  # exchange keys needed — decisions come exclusively from recorded data.
+  # Runs dry (decisions recorded, no positions) until the owner writes
+  # data/liquidatefun/experiment_start.json AND thetas.json — see prereg §4
+  # calendar: no first trade without the annual key active.
+  #
+  # DEPLOY PREPARED, NOT EXECUTED — after the lf-recorder deploy:
+  #   docker compose -f deploy/linux/compose.yaml build lf-paper
+  #   docker compose -f deploy/linux/compose.yaml run --rm lf-paper \
+  #     python -u -X utf8 scripts/research/liquidatefun_paper.py --once   # smoke
+  #   docker compose -f deploy/linux/compose.yaml up -d lf-paper
+  lf-paper:
+    <<: [*base, *limits-medium]
+    container_name: hl-lf-paper
+    command: python -u -X utf8 scripts/research/liquidatefun_paper.py
+
+  # Liquidate.Fun experiment Phase 5 (frozen prereg 2026-11-27 §M4/§7.7):
+  # fixed Marin LLM judge M4. One 15-minute decision row for BTC/ETH/SOL from
+  # recorder.db (never the Liquidate.Fun API), then paper execution through
+  # the same ledger/kill/maturity/exit machinery as M1–M3. MARIN_API_KEY and
+  # LF_MARIN_INITIAL_CREDIT_USD come from /etc/hyperliquid/bot.env via the
+  # base env_file. Writes only lf_agent_decisions/M4 rows in the shared
+  # paper.db; zero orders and no order-client import.
+  #
+  # DEPLOY PREPARED, NOT EXECUTED — after lf-recorder/lf-paper are healthy:
+  #   /etc/hyperliquid/bot.env must contain MARIN_API_KEY and
+  #   LF_MARIN_INITIAL_CREDIT_USD=30 (shared Marin credit expires 2027-01-14).
+  #   docker compose -f deploy/linux/compose.yaml build lf-agent
+  #   docker compose -f deploy/linux/compose.yaml run --rm lf-agent \
+  #     python -u -X utf8 scripts/research/run_liquidatefun_agent.py --once  # smoke (1 chamada Marin)
+  #   # Emenda 1 (2026-12-19): M4 accepts carry up to 70 min old, so any
+  #   # 15-minute slot can smoke successfully while the hourly recorder is
+  #   # healthy. If this returns not_decided/stale_carry, inspect the recorder;
+  #   # do not retry until the missing/stale carry row is explained.
+  #   docker compose -f deploy/linux/compose.yaml up -d lf-agent
+  lf-agent:
+    <<: [*base, *limits-medium]
+    container_name: hl-lf-agent
+    command: python -u -X utf8 scripts/research/run_liquidatefun_agent.py
+
+  # Liquidate.Fun experiment Phase 6 (frozen prereg §M5 + Emenda 2): the
+  # autonomous learning agent. TWO LOOPS in one process: (1) deterministic
+  # trading — the active spec applied to recorded data through paper.py
+  # model='M5' every 5-min cycle, same frozen §3 costs and the
+  # experiment_start.json gate, dry without it; (2) research — Marin
+  # deepseek-v4.1-flash-1214 tool-calling sessions at fixed UTC hours
+  # 00:30/07:30/13:00/19:00 (owner directive 2026-12-22), max 60
+  # steps, 0.50 USD/day ceiling enforced in code. Writes ONLY
+  # data/liquidatefun/m5/ (lf_m5_*/lf_agent_changes) plus the shared
+  # paper.db ledger rows with model='M5' through paper.py itself. Zero
+  # orders, no order-client import; the Liquidate.Fun client runs with
+  # consumer='m5' (150/day sub-cap inside the client). MARIN_API_KEY and
+  # LIQUIDATEFUN_API_KEY come from /etc/hyperliquid/bot.env via the base
+  # env_file.
+  #
+  # DEPLOY PREPARED, NOT EXECUTED — after lf-recorder/lf-paper are healthy:
+  #   docker compose -f deploy/linux/compose.yaml build lf-m5
+  #   docker compose -f deploy/linux/compose.yaml run --rm lf-m5 \
+  #     python -u -X utf8 scripts/research/run_liquidatefun_m5.py --once  # smoke, zero Marin calls
+  #   docker compose -f deploy/linux/compose.yaml up -d lf-m5
+  # The first research session (mandatory reading + first spec) fires at
+  # boot; until a valid spec activates, M5 records not_decided/no_spec and
+  # stays flat.
+  lf-m5:
+    <<: [*base, *limits-medium]
+    container_name: hl-lf-m5
+    command: python -u -X utf8 scripts/research/run_liquidatefun_m5.py
+
+  # Liquidate.Fun M6 (Emenda 5, 2026-12-23): event-driven agent. TWO loops in
+  # one process: (1) minute vigil — compact public-HL metrics, deterministic
+  # SL/TP/hold through paper.py, percentile detector; never calls Marin;
+  # (2) decisions — regular 5-minute slots plus queued events, one Marin call
+  # at a time. Zero Liquidate.Fun API calls (public HL REST only), zero real
+  # orders. Writes only m6/m6.db plus shared paper-ledger rows model='M6'.
+  # Dry forever without the owner-written data/liquidatefun/m6_start.json.
+  #
+  # DEPLOY PREPARED, NOT EXECUTED — after lf-paper/lf-agent/lf-m5 are healthy:
+  #   docker compose -f deploy/linux/compose.yaml build lf-m6
+  #   docker compose -f deploy/linux/compose.yaml run --rm lf-m6   #     python -u -X utf8 scripts/research/run_liquidatefun_m6.py --once  # smoke, zero Marin
+  #   docker compose -f deploy/linux/compose.yaml up -d lf-m6
+  lf-m6:
+    <<: [*base, *limits-medium]
+    container_name: hl-lf-m6
+    command: python -u -X utf8 scripts/research/run_liquidatefun_m6.py
 
   # pm2 cron jobs -> aligned sleep loops via src.utils.cron_loop
   # watchdogs = 45 */6 * * * | overnight = 0 5 * * * | backup-monthly ~30d (restic e o backup real)
   watchdogs:
-    <<: *base
+    <<: [*base, *limits-medium]
     container_name: hl-watchdogs
     command: >
       sh -c 'while :; do
@@ -125,15 +278,30 @@ services:
       done'
 
   overnight:
-    <<: *base
+    <<: [*base, *limits-heavy]
     container_name: hl-overnight
     volumes:
+      # Child volumes REPLACE the base list under YAML merge keys — /data
+      # must be repeated here or the runner opens an empty container-layer
+      # research DB (the 2026-12-19 bots-01 finding: every nightly session
+      # died on "dvol_daily has no closes" since host provision).
+      - /srv/hl/data:/data
+      # Live DB at the repo-relative path — ``database.path: data/live/bot.db``
+      # resolves against CWD (/opt/hyperliquid), NOT /data, so the /data
+      # mount alone leaves the backtest candle source invisible. Required
+      # for any session whose windows postdate the research-DB candle
+      # freeze (2026-10-08) — e.g. the iv_thresholds reopen reads the
+      # continuous live candle coverage (verified 2026-05-18 → present).
+      - /srv/hl/data/live:/opt/hyperliquid/data/live
       # research dir must be writable — NIGHTLY_STATUS.json/.nightly.lock
       # are written as siblings of QUEUE.md (container layer parents are
       # root-owned, so a bare file mount alone cannot work).
       - /srv/hl/data/research:/opt/hyperliquid/data/research
       # research queue — tracked in the repo checkout (image omits data/)
       - ../../data/research/overnight_experiments/QUEUE.md:/opt/hyperliquid/data/research/overnight_experiments/QUEUE.md:ro
+      # session logs persist on the host — the container layer is dropped
+      # on every recreate, taking the post-mortem with it (2026-12-19)
+      - /srv/hl/logs:/opt/hyperliquid/logs
     command: >
       sh -c 'while :; do
         python -u -X utf8 scripts/research/overnight_nightly.py;
@@ -141,7 +309,7 @@ services:
       done'
 
   backup-monthly:
-    <<: *base
+    <<: [*base, *limits-light]
     container_name: hl-backup-monthly
     command: >
       sh -c 'while :; do
@@ -150,7 +318,7 @@ services:
       done'
 
   disk-guard:
-    <<: *base
+    <<: [*base, *limits-light]
     container_name: hl-disk-guard
     restart: unless-stopped
     volumes:

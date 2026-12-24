@@ -80,6 +80,7 @@ pycparser==3.0            # Required by cffi
 # ═════════════════════════════════════════════════════════════════════════════
 pytest==9.1.1             # Unit test framework — CVE sweep: tmpdir handling fixed in 9.0.3
 pytest-asyncio==1.4.0    # Async test support (pytest<10,>=8.4)
+pytest-timeout==2.4.0    # Per-test wall-clock limit (60s default, pytest.ini) — a wedged test must never hold the gate open (13h stuck run, 2025-12-22)
 
 # ═════════════════════════════════════════════════════════════════════════════
 # Optional: node_trades S3 rebuild (GoldRush parity fallback)

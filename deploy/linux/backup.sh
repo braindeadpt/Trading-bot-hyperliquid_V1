@@ -34,6 +34,16 @@ TODAY=$(date -u +%u)
 # Daily mandatory SQLite sources: operational bot.db + all 5 standalone shadow ledgers
 SHADOW_DBS="$HL_DATA/research/unlock_shadow.db $HL_DATA/research/carry_shadow.db $HL_DATA/research/boros_shadow.db $HL_DATA/research/resmom_shadow.db $HL_DATA/research/latency_probe.db"
 DBS="$LIVE_DB $SHADOW_DBS"
+
+# Liquidate.Fun experiment DBs — optional: backed up when present. The
+# experiment is time-boxed, so unlike the shadow ledgers a missing LF DB
+# is a skip, never a failure. m5 lives in its own subdirectory.
+for lfdb in "$HL_DATA/liquidatefun/recorder.db" "$HL_DATA/liquidatefun/paper.db" "$HL_DATA/liquidatefun/m5/m5.db" "$HL_DATA/liquidatefun/m6/m6.db"; do
+    if [ -f "$lfdb" ]; then
+        DBS="$DBS $lfdb"
+    fi
+done
+
 if [ "$TODAY" = "$RESEARCH_WEEKDAY" ]; then
     DBS="$HL_DATA/research/hyperliquid.db $DBS"
     echo "$LOG_TAG: weekly run — research DB + live + 5 shadow DBs included (weekday $RESEARCH_WEEKDAY)"
@@ -53,7 +63,7 @@ if [ "$free_kb" -lt "${db_kb:-0}" ]; then
     hc "${HL_BACKUP_HC_URL:-}/fail"; exit 1
 fi
 
-trap 'rm -f "$STAGING"/*.db "$STAGING"/*.db-*' EXIT
+trap 'rm -f "$STAGING"/*.db "$STAGING"/*.db-* "$STAGING"/lf-*.json' EXIT
 
 # Expected sources are mandatory: a missing DB is a failure, not a skip —
 # a silent continue would produce a green snapshot missing a DB.
@@ -71,6 +81,14 @@ for db in $DBS; do
     if ! sqlite3 -readonly "$STAGING/$name" "PRAGMA busy_timeout=30000; PRAGMA integrity_check;" | grep -qx "ok"; then
         echo "$LOG_TAG: integrity_check FAILED on $name — aborting" >&2
         hc "${HL_BACKUP_HC_URL:-}/fail"; exit 1
+    fi
+done
+
+# Liquidate.Fun experiment state snapshots (small JSONs the daemon and
+# models need to reconstruct their exact operating point after a restore)
+for j in api_budget.json thetas.json experiment_start.json m6_start.json; do
+    if [ -f "$HL_DATA/liquidatefun/$j" ]; then
+        cp -p "$HL_DATA/liquidatefun/$j" "$STAGING/lf-$j"
     fi
 done
 

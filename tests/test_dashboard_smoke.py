@@ -21,6 +21,7 @@ import time
 import urllib.request
 
 import pytest
+from werkzeug.serving import make_server
 
 pytestmark = pytest.mark.integration_offline
 
@@ -59,22 +60,23 @@ def dash_server():
     app, socketio, _emit = create_app({"cors_allowed_origins": ["*"]})
     port = _free_port()
 
+    server = make_server("127.0.0.1", port, app, threaded=True)
+
     def _serve():
-        socketio.run(
-            app,
-            host="127.0.0.1",
-            port=port,
-            use_reloader=False,
-            log_output=False,
-            allow_unsafe_werkzeug=True,
-        )
+        server.serve_forever()
 
     t = threading.Thread(target=_serve, daemon=True)
     t.start()
     base = f"http://127.0.0.1:{port}"
     if not _wait_http(base + "/health"):
+        server.server_close()
         pytest.skip("dashboard server did not come up in time")
-    yield base
+    try:
+        yield base
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=5)
 
 
 @pytest.fixture(scope="module")

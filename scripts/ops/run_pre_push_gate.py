@@ -41,11 +41,16 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+
+# scripts/ops must be importable both when this file runs as a script (its
+# directory is sys.path[0]) and when tests load it via importlib (it is not).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gate_run  # noqa: E402
 
 # Compare the effective config hash against the Fase 10 frozen manifest,
 # mirroring src/research/phase10_preregister.assert_config_matches_preregister
@@ -70,12 +75,24 @@ _HASH_CHECK_SNIPPET = (
 )
 
 
-def _run(cmd: list, label: str) -> int:
-    print(f"\n{'=' * 70}\n>>> {label}\n{'=' * 70}")
-    result = subprocess.run(cmd, cwd=str(ROOT), check=False)
-    if result.returncode != 0:
-        print(f"\n[FAIL] {label} FAILED (exit {result.returncode})")
-        return result.returncode
+def _run(cmd: list, label: str, timeout_s: float, log_handle=None) -> int:
+    print(f"\n{'=' * 70}\n>>> {label} (timeout {int(timeout_s // 60)} min)\n{'=' * 70}")
+    stage_start = datetime.now(timezone.utc)
+    rc, timed_out, duration = gate_run.run_with_timeout(
+        cmd, timeout_s=timeout_s, cwd=str(ROOT), env=gate_run.env_without_git_local_vars(),
+    )
+    if log_handle is not None:
+        gate_run.log_stage(log_handle, label, stage_start, duration, rc, timed_out)
+    if timed_out:
+        print(
+            f"\n[FAIL] {label} TIMEOUT - exceeded its {int(timeout_s // 60)} min "
+            "budget; the whole process tree was killed. Investigate the wedged "
+            "stage before pushing (run log in ~/.hyperliquid/gate-logs/)."
+        )
+        return 1
+    if rc != 0:
+        print(f"\n[FAIL] {label} FAILED (exit {rc})")
+        return rc
     print(f"\n[PASS] {label} PASSED")
     return 0
 
@@ -118,6 +135,11 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    log_path, log_handle = gate_run.open_run_log("run_pre_push_gate")
+    gate_run.log_event(log_handle, event="run_start", script="run_pre_push_gate")
+    if log_path is not None:
+        print(f"[gate] run log: {log_path}")
+
     # Stage 0 (optional): preflight feed check against the deployment state.
     # Deployment concern, not code — a stale contracted feed here should stop
     # the gate before the CI battery spends minutes on code that is fine. Same
@@ -129,10 +151,19 @@ def main() -> int:
             str(ROOT / "scripts" / "ops" / "preflight_feed_check.py"),
         ]
         print(f"\n{'=' * 70}\n>>> Preflight feed check (deployment feeds + candles)\n{'=' * 70}")
-        preflight_result = subprocess.run(
-            preflight_cmd, cwd=str(ROOT), check=False,
+        pf_start = datetime.now(timezone.utc)
+        pf_rc, pf_timed_out, pf_duration = gate_run.run_with_timeout(
+            preflight_cmd, timeout_s=gate_run.PREFLIGHT_TIMEOUT_S, cwd=str(ROOT),
+            env=gate_run.env_without_git_local_vars(),
         )
-        if preflight_result.returncode == 1:
+        gate_run.log_stage(log_handle, "preflight", pf_start, pf_duration, pf_rc, pf_timed_out)
+        if pf_timed_out:
+            print(
+                "\n[FAIL] Preflight feed check TIMEOUT - GATE BLOCKED: exceeded "
+                "its 5 min budget; process tree killed."
+            )
+            return 1
+        if pf_rc == 1:
             print(
                 "\n[FAIL] Preflight feed check FAILED - GATE BLOCKED: a "
                 "contracted feed or candle is stale/missing. Fix the "
@@ -140,7 +171,7 @@ def main() -> int:
                 "code-only gate)."
             )
             return 1
-        if preflight_result.returncode == 2:
+        if pf_rc == 2:
             print(
                 "\n[WARN] Preflight feed check WARN - a feed is past the warn "
                 "fraction of its silence threshold but still delivering; "
@@ -160,7 +191,16 @@ def main() -> int:
         ci_cmd.append("--network")
     if args.testnet_live:
         ci_cmd.append("--testnet-live")
-    ci_rc = _run(ci_cmd, "CI battery (pytest)")
+    # The outer budget wraps run_ci_tests.py's own per-stage budgets — it must
+    # exceed the inner pytest worst case plus startup/teardown slack, or the
+    # gate would kill the runner before the runner's own (more informative)
+    # timeout fires.
+    ci_budget = (
+        gate_run.CI_BATTERY_TIMEOUT_LIVE_SUITES_S
+        if (args.network or args.testnet_live)
+        else gate_run.CI_BATTERY_TIMEOUT_S
+    )
+    ci_rc = _run(ci_cmd, "CI battery (pytest)", timeout_s=ci_budget, log_handle=log_handle)
     if ci_rc != 0:
         print("\n[BLOCKED] GATE BLOCKED: CI failures. Fix before commit/push.")
         return ci_rc
@@ -170,7 +210,7 @@ def main() -> int:
     if not args.skip_audit:
         sep = os.pathsep
         audit_env = {
-            **os.environ,
+            **gate_run.env_without_git_local_vars(),
             "PYTHONPATH": f"{ROOT}{sep}{ROOT / 'src'}",
         }
         audit_cmd = [
@@ -188,12 +228,17 @@ def main() -> int:
         audit_cmd.append("--enforce-baseline")
         audit_cmd.append("-v")
         print(f"\n{'=' * 70}\n>>> Security audit (security.audit)\n{'=' * 70}")
-        audit_result = subprocess.run(
-            audit_cmd, cwd=str(ROOT), env=audit_env, check=False,
+        audit_start = datetime.now(timezone.utc)
+        audit_rc, audit_timed_out, audit_duration = gate_run.run_with_timeout(
+            audit_cmd, timeout_s=gate_run.AUDIT_TIMEOUT_S, cwd=str(ROOT), env=audit_env,
         )
-        if audit_result.returncode != 0:
+        gate_run.log_stage(log_handle, "audit", audit_start, audit_duration, audit_rc, audit_timed_out)
+        if audit_timed_out:
+            print("\n[FAIL] Security audit TIMEOUT - GATE BLOCKED: exceeded its 5 min budget; process tree killed.")
+            return 1
+        if audit_rc != 0:
             print("\n[FAIL] Security audit FAILED - GATE BLOCKED: review findings before commit/push.")
-            return audit_result.returncode
+            return audit_rc
         print("\n[PASS] Security audit PASSED")
 
     # Stage 3: config_hash vs Fase 10 frozen manifest. Replicates the startup
@@ -202,25 +247,31 @@ def main() -> int:
     if not args.skip_hash:
         sep = os.pathsep
         hash_env = {
-            **os.environ,
+            **gate_run.env_without_git_local_vars(),
             "PYTHONPATH": f"{ROOT}{sep}{ROOT / 'src'}",
         }
         hash_cmd = [
             sys.executable, "-c", _HASH_CHECK_SNIPPET,
         ]
         print(f"\n{'=' * 70}\n>>> config_hash vs Fase 10 frozen manifest\n{'=' * 70}")
-        hash_result = subprocess.run(
-            hash_cmd, cwd=str(ROOT), env=hash_env, check=False,
+        hash_start = datetime.now(timezone.utc)
+        hash_rc, hash_timed_out, hash_duration = gate_run.run_with_timeout(
+            hash_cmd, timeout_s=gate_run.HASH_CHECK_TIMEOUT_S, cwd=str(ROOT), env=hash_env,
         )
-        if hash_result.returncode != 0:
+        gate_run.log_stage(log_handle, "config_hash", hash_start, hash_duration, hash_rc, hash_timed_out)
+        if hash_timed_out:
+            print("\n[FAIL] config_hash check TIMEOUT - GATE BLOCKED: exceeded its 2 min budget; process tree killed.")
+            return 1
+        if hash_rc != 0:
             print(
                 "\n[FAIL] config_hash check FAILED - GATE BLOCKED: settings.yaml "
                 "drifted from the Fase 10 frozen window. Restore it or re-freeze "
                 "before commit/push."
             )
-            return hash_result.returncode
+            return hash_rc
         print("\n[PASS] config_hash matches the frozen Fase 10 manifest")
 
+    gate_run.log_event(log_handle, event="run_end", script="run_pre_push_gate", result="PASS")
     print("\n[PASS] PRE-PUSH GATE PASSED - safe to commit/push.")
     return 0
 

@@ -65,7 +65,7 @@ class Ledger:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._con = sqlite3.connect(str(self.path))
+        self._con = sqlite3.connect(str(self.path), timeout=30.0)
         self._con.executescript(_SCHEMA)
         self._migrate()
         self._con.commit()

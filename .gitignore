@@ -29,6 +29,15 @@ data/research/phase10/*
 !data/research/overnight_experiments/
 data/research/overnight_experiments/*
 !data/research/overnight_experiments/QUEUE.md
+# Liquidate.Fun experiment — probe outputs, budget state and the future
+# recorder DB stay local; the public OpenAPI reference copy is kept tracked
+# (it is the schema reference the prereg version-pins, not market data).
+data/liquidatefun/*
+!data/liquidatefun/openapi-*.json
+# thetas.json is VERSIONED on purpose (prereg §1/§7.3): it is the frozen
+# calibration output + owner amendment, not market data. experiment_start.json
+# stays ignored — it is written by the owner on the server, never committed.
+!data/liquidatefun/thetas.json
 data/backtests/
 data/backups/
 # scratch config overrides for parity runs
@@ -119,3 +128,4 @@ _regtask.ps1
 .ref/
 docs/media/
 docs/superpowers/
+/.tmp_*
