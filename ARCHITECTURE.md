@@ -19,7 +19,7 @@ blocked pending out-of-sample validation and data-readiness gates.
 
 ## Runtime shape (production: bots-01, Linux)
 
-Sixteen Docker services defined in `deploy/linux/compose.yaml`, sharing a
+Seventeen Docker services defined in `deploy/linux/compose.yaml`, sharing a
 single image and host-mounted data volumes under `/srv/hl/data`:
 
 - **hyperliquid** — the main bot: exchange WebSocket feeds → async
@@ -30,9 +30,9 @@ single image and host-mounted data volumes under `/srv/hl/data`:
   evidence-collection processes, each with its own SQLite ledger,
   heartbeat, and healthchecks.io ping.
 - **Liquidate.Fun experiment** (`lf-recorder`, `lf-paper`, `lf-agent`,
-  `lf-m5`) — the M1–M5 paper-trading experiment fleet: data recorder,
-  paper execution daemons for the preregistered model specs, the M4
-  decision agent, and the M5 research loop.
+  `lf-m5`, `lf-m6`) — the M1–M6 paper-trading experiment fleet: data
+  recorder, paper execution daemons for the preregistered model specs, the
+  M4 decision agent, the M5 research loop, and the M6 event agent.
 - **ops services** — overnight research runner, healthcheck pingers,
   backup.
 
@@ -73,13 +73,13 @@ Key properties:
 ## Strategy system
 
 - **Execution roster** (`strategy.phase08.execution_strategies`):
-  currently **JevJudge only**, an owner-declared EXPERIMENT promotion —
-  paper-only, enforced fail-closed three ways (see `AGENTS.md` §1).
+  currently **empty**. JevJudge, the last entry, was closed on 2026-11-11 at
+  its preregistered readout (net PF 0.84 over 325 trades).
 - **Shadow roster** — signal-tracked telemetry, never executed.
 - **Retired/closed families** live in `archive/strategies_closed/` and are
   never instantiated. Re-entry requires the baseline-signal gate
   (`AGENTS.md` §12).
-- Liquidate.Fun **M1–M5** are a separate preregistered experiment fleet
+- Liquidate.Fun **M1–M6** are a separate preregistered experiment fleet
   with its own ledger (`data/liquidatefun/paper.db`), not part of the
   engine roster.
 
