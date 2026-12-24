@@ -1292,6 +1292,13 @@ def _socket_connect_auth(auth, enabled: bool, token: Optional[str]) -> Optional[
     Returns ``False`` to reject the connection, ``None`` to accept.
     Module-level so tests can exercise the exact runtime path
     (flask-socketio's ``test_client`` cannot run against Flask 3.1).
+
+    NOTE: loopback is NOT a trust signal — the TCP relay
+    (deploy/linux/dashboard_proxy.py) reaches the backend from 127.0.0.1
+    for every client, so "local peer" cannot distinguish host-admin from
+    relayed traffic. When auth is enabled the token is required for
+    everyone; only ``/``, ``/health``, ``/api/auth/check`` and static/socket.io
+    transport paths stay exempt in ``_require_auth``.
     """
     if not enabled or not token:
         return None

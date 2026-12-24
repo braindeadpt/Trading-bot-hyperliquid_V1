@@ -234,6 +234,10 @@ class TestDashboardAuthEndpoints:
             "/socket.io", environ_overrides={"REMOTE_ADDR": "127.0.0.1"}
         ):
             assert _socket_connect_auth(None, True, self._token) is False
+            assert (
+                _socket_connect_auth({"token": self._token}, True, self._token)
+                is None
+            )
 
     def test_socketio_connect_proxied_still_rejected(self):
         from src.dashboard.web import _socket_connect_auth
