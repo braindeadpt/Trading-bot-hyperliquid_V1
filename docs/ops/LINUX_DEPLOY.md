@@ -81,7 +81,7 @@ never in repo/image/logs. Rotate with
 ## Sharing with Meridian
 
 - Ports: HL dashboard `127.0.0.1:8091` — tailnet HTTPS at
-  `https://bots-01.tail3cb15a.ts.net/` (root :443, tailnet-only; the app
+  `https://<host>.<tailnet>.ts.net/` (root :443, tailnet-only; the app
   binds loopback so `deploy/linux/dashboard_proxy.py` relays 0.0.0.0:8091).
   Dashboard auth is ON (`DASHBOARD_AUTH_ENABLED=true`): set a stable
   `BOT_DASHBOARD_TOKEN` in `/srv/hl/secrets/bot-data.env` (0600).

@@ -15,7 +15,7 @@ case "$name" in
     # dashboard answers on the serve target AND candles_1m wrote in the last 5 min.
     # candles_1m MAX(timestamp_ms) is the ground-truth feed-freshness signal —
     # a sampler writing staleness rows (feed_age_samples) does NOT count as up.
-    # public access: https://bots-01.tail3cb15a.ts.net/ (tailnet only, root :443) —
+    # public access: https://<host>.<tailnet>.ts.net/ (tailnet only, root :443) —
     # probing the ts.net name from the host itself hairpins (000), so probe local
     code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8091/ 2>/dev/null || echo 000)
     DB="${HL_LIVE_DB:-${HL_DATA:-/srv/hl/data}/live/bot.db}"
