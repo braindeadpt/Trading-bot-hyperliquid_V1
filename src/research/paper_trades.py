@@ -805,7 +805,7 @@ def _resmom_card(now_ms: int) -> Dict[str, Any]:
         bin_arm = arms.get("BIN") or {}
         bin_nav_last = bin_arm.get("nav")
         bin_pct = (
-            round((float(bin_nav_last) / 10_000.0 - 1.0) * 100.0, 3)
+            round((float(bin_nav_last) / _RESMOM_NOTIONAL - 1.0) * 100.0, 3)
             if bin_nav_last is not None else None
         )
         card["descriptive_bin"] = {
