@@ -16,7 +16,7 @@ Every idea is written down before the data arrives, tested live with realistic c
 
 ![Six paper models running side by side, with their equity curves](docs/assets/dashboard-models.png)
 
-<p align="center"><sub>Live dashboard, 24 December 2026, day 4 of 49. Simulated money. The badge reads "experiment, no evidence", and that is the honest status.</sub></p>
+<p align="center"><sub>Live dashboard, 24 December 2026, day 4 of 49. Simulated money. The badge reads "experiment, no evidence", and that is the honest status. M6 started trading a few hours after this screenshot.</sub></p>
 
 > [!IMPORTANT]
 > This project trades **simulated money only**. No strategy here has proven an edge, and mainnet execution is blocked. It is a personal research project, not a product or financial advice.
@@ -40,7 +40,7 @@ Six models trade BTC, ETH and SOL on paper. Each has a simulated 10,000 USD and 
 | **M3** | Fixed rule | Uses funding-rate differences between venues |
 | **M4** | AI agent | Decides every 15 minutes from a fixed data package |
 | **M5** | AI agent | Writes, tests and revises its own strategy within hard limits |
-| **M6** | AI agent | Watches the market every minute and reacts to events (dry run, opens no positions yet) |
+| **M6** | AI agent | Watches the market every minute and reacts to events (started 24 December 2026) |
 
 The window closes on **7 February 2027** (provisional). A model becomes a *candidate* only if it meets all four conditions:
 
