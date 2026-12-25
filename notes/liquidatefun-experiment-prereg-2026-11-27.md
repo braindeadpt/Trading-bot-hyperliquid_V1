@@ -925,3 +925,28 @@ M6, agente de eventos, aprovado pelo dono; arranque obrigatoriamente em dry
   para repetições contadas e arranques. Os dados recolhidos pelo `m6` servem
   o pacote do agente M6 — ver a Emenda 2 de
   `notes/liquidatefun-m6-spec-2026-12-23.md`.
+
+## Nota datada — 2026-12-24 (arranque do M6)
+
+O M6 saiu de dry e abre posições paper desde **2026-12-24T04:31:31Z**, por
+ordem do dono. Esta nota regista o arranque; não altera regras, limiares nem
+critérios.
+
+- **Versão instalada:** commit `256d3588dbed1d03b97a196106262ae933474e4d`,
+  `agent_version` `38e5b0c135…`, pacote `lf_m6_input_v3`, prompt
+  `prompts/lf_agent_m6_v2.md`. Emenda de referência em `m6_start.json`:
+  `34c82b11c13b74fa189ed9210ca22673af6d4245`.
+- **Dry da v2:** desde 2026-12-23T19:21:14Z, mais de 9 h (mínimo: 8 h). Até às
+  04:20 UTC: 109 decisões, todas `decided`; latência mediana 10,2 s e máxima
+  31,9 s; custo 0,076 USD; 21 entradas pedidas em 16 decisões (11 long,
+  10 short), nenhuma aberta.
+- **Eventos no dry (ETH):** a 2026-12-23T22:05:05Z chegaram `flow` e
+  `hl_stops`; a 2026-12-24T01:06:05Z falharam ambos por timeout de 4,5 s,
+  entraram como `missing` e a decisão seguiu. O dono aceitou o primeiro como
+  prova do circuito de eventos.
+- **Diferença entre a versão testada e a instalada (PR #67):** notícias
+  ordenadas por hora e resultado do evento fechado no fim do prazo. Na versão
+  instalada houve duas decisões completas em dry antes do arranque.
+- **Primeira decisão fora de dry:** 2026-12-24T04:35:45Z, `wait` nas três moedas.
+- Entradas pedidas em dry não contam para o veredicto. O fim da janela
+  mantém-se em 2027-02-07T00:00:00Z (provisório).
