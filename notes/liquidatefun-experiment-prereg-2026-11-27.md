@@ -971,3 +971,16 @@ em falta deixava `unresolved=1` em 60000 e um fecho do agente de 40 s deixava
   trade).
 - A evidência grava a contagem e a percentagem de réplicas sem resolução de
   B1 e de B2 (`n_unresolved_replays` e `unresolved_replay_pct`).
+
+## Nota datada — 2026-12-27 (instalação do PR #72)
+
+- **Hora:** 2026-12-27T04:31:18Z, commit
+  `ea70ccaabcea42cb5125ba0eb53e08a27fbc59b8`, nos serviços `lf-paper` (M1–M3),
+  `lf-agent` (M4), `lf-m5` e `lf-m6`. Posições abertas iguais antes e depois.
+- **O que muda no M6 a partir desta hora:** a execução é registada quando a
+  resposta de preços (`allMids`) chega, e é essa hora que conta para o limite de
+  90 s das entradas. As trades anteriores mantêm a hora medida antes do pedido
+  e não são recalculadas.
+- **O que não muda:** sinais, prompts, custos, limites e `agent_version` do M4
+  (`64f1693b…`) e do M6 (`38e5b0c1…`). M1 a M4 correm as mesmas regras.
+- O cálculo do veredicto com a tolerância de 5% fica activo na mesma versão.

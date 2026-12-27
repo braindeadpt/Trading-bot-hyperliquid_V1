@@ -1834,6 +1834,138 @@ def _lf_latest_benchmark(con: sqlite3.Connection, model: str) -> Optional[Dict[s
     return _json_safe_nonfinite(out)
 
 
+# A model is flagged when a coin's latest decision rounds ALL failed: at least
+# this many in a row AND at least this long. Isolated misses are normal (one
+# late candle); the 2026-12-26 outage left M4 undecided for 92 of 96 rounds
+# because the provider returned HTTP 200 with a required field missing.
+_LF_FAIL_MIN_ROUNDS = 3
+_LF_FAIL_MIN_MS = 30 * 60_000
+_LF_FAIL_LOOKBACK_MS = 2 * _MS_DAY
+
+
+def _lf_failing_streak(con: sqlite3.Connection, model: str,
+                       now_ms: int) -> Optional[Dict[str, Any]]:
+    """Current run of ``not_decided`` rounds, or None when healthy.
+
+    Tracked per coin, so one coin failing for hours is not hidden by the
+    others deciding. Read-only; never changes what a model does.
+    """
+    try:
+        rows = con.execute(
+            "SELECT ts_ms, symbol, decision, cause, detail_json FROM lf_decisions"
+            " WHERE model=? AND dry=0 AND ts_ms BETWEEN ? AND ?"
+            " ORDER BY ts_ms DESC, id DESC",
+            (model, now_ms - _LF_FAIL_LOOKBACK_MS, now_ms)).fetchall()
+    except sqlite3.Error:
+        return None
+    recovered: set = set()
+    streaks: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        coin = str(r["symbol"])
+        if coin in recovered:
+            continue
+        if r["decision"] != "not_decided":
+            recovered.add(coin)
+            continue
+        sk = streaks.get(coin)
+        if sk is None:
+            cause = str(r["cause"] or "")
+            try:
+                detail = json.loads(r["detail_json"] or "{}")
+                if isinstance(detail, dict) and detail.get("agent_cause"):
+                    cause = str(detail["agent_cause"])
+            except (json.JSONDecodeError, TypeError):
+                pass
+            sk = streaks[coin] = {"rounds": set(), "since_ms": 0, "cause": cause}
+        sk["rounds"].add(int(r["ts_ms"]))
+        sk["since_ms"] = int(r["ts_ms"])
+    failing = {c: sk for c, sk in streaks.items()
+               if len(sk["rounds"]) >= _LF_FAIL_MIN_ROUNDS
+               and now_ms - sk["since_ms"] >= _LF_FAIL_MIN_MS}
+    if not failing:
+        return None
+    worst = max(failing.values(), key=lambda sk: len(sk["rounds"]))
+    return {
+        "coins": sorted(failing),
+        "rounds": len(worst["rounds"]),
+        "since_ms": min(sk["since_ms"] for sk in failing.values()),
+        "cause": worst["cause"] or None,
+    }
+
+
+def _lf_costs(trades: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Net PnL of the closed trades split into market move and costs.
+
+    ``before_costs - slippage - fees + funding == net``. Slippage is recovered
+    from the ledger's own fill rule (paper.py entry/exit_fill_price).
+    """
+    if not trades:
+        return None
+    from src.research.liquidatefun.models import SLIPPAGE_PCT
+    slip = SLIPPAGE_PCT / 100.0
+    fees = slippage = funding_paid = net = 0.0
+    for t in trades:
+        qty = float(t["qty"])
+        exit_price = float(t["exit_price"])
+        exit_mid = exit_price / ((1.0 - slip) if t["side"] == "long" else (1.0 + slip))
+        slippage += qty * (abs(float(t["entry_price"]) - float(t["entry_mid"]))
+                           + abs(exit_price - exit_mid))
+        fees += float(t["entry_fee_usd"]) + float(t["exit_fee_usd"])
+        funding_paid += float(t["funding_usd"] or 0.0)  # ledger: positive = paid
+        net += float(t["pnl_net_usd"])
+    return {
+        "before_costs_usd": round(net + fees + slippage + funding_paid, 6),
+        "slippage_usd": round(slippage, 6),
+        "fees_usd": round(fees, 6),
+        "funding_usd": round(-funding_paid, 6),  # display: positive = received
+        "net_usd": round(net, 6),
+        "costs_usd": round(fees + slippage, 6),
+        "costs_per_trade_usd": round((fees + slippage) / len(trades), 6),
+    }
+
+
+def _lf_m6_by_origin(con: sqlite3.Connection,
+                     trades: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """M6 closed trades split by the decision that opened them.
+
+    The opening row in ``lf_decisions`` carries the exact ``position_id``;
+    m6.db gives the kind of the decision at that same instant. Only the small
+    leading columns of ``lf_m6_decisions`` are read — its rows hold ~25 KB of
+    compressed input each. A trade without a match lands in ``unknown``,
+    never guessed by proximity. Diagnostic only: the split was chosen after
+    seeing the data.
+    """
+    m6_con = _ro(_LF_DIR / "m6" / "m6.db")
+    if m6_con is None:
+        return None
+    kinds: Dict[int, str] = {}
+    try:
+        kind_at = {int(r["ts_ms"]): str(r["kind"]) for r in m6_con.execute(
+            "SELECT ts_ms, kind FROM lf_m6_decisions").fetchall()}
+        for r in con.execute(
+                "SELECT ts_ms, detail_json FROM lf_decisions WHERE model='M6'"
+                " AND dry=0 AND decision IN ('long','short')").fetchall():
+            try:
+                execution = json.loads(r["detail_json"] or "{}").get("execution") or {}
+                position_id = int(execution["position_id"])
+            except (json.JSONDecodeError, AttributeError, KeyError, TypeError, ValueError):
+                continue
+            kinds[position_id] = kind_at.get(int(r["ts_ms"]), "unknown")
+    except sqlite3.Error:
+        return None
+    finally:
+        m6_con.close()
+    groups: Dict[str, List[Dict[str, Any]]] = {"regular": [], "event": [], "unknown": []}
+    for t in trades:
+        kind = kinds.get(int(t["position_id"]), "unknown")
+        groups[kind if kind in groups else "unknown"].append(t)
+    return {k: {"n": len(ts),
+                "net_usd": round(sum(float(t["pnl_net_usd"]) for t in ts), 6),
+                "wr": _wr([float(t["pnl_net_usd"]) for t in ts]),
+                "pf": _lf_pf_rows(ts)}
+            for k, ts in groups.items()}
+
+
 def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
                   thetas: Optional[Dict[str, Dict[str, float]]],
                   dry_gate: bool, marks: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
@@ -2067,6 +2199,8 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
         "awaiting_calibration": awaiting,
         "decisions_24h": _lf_decisions_24h(dec_rows),
         "diagnostics": diagnostics,
+        "failing": None if terminal else _lf_failing_streak(con, model, now_ms),
+        "costs": _lf_costs(trades),
         "last_write_ms": last_write,
     }
     if model == "M4":
@@ -2086,6 +2220,7 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
                            for t in trades})
         m6 = _lf_m6_stats(now_ms)
         m6["trade_versions"] = versions
+        m6["by_origin"] = _lf_m6_by_origin(con, trades)
         card["m6"] = m6
     _mark_apy_reliability(card)
     return card
