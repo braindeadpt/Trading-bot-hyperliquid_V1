@@ -406,7 +406,7 @@ details.fold .panel { max-height: none; }
 .lfm-diag { width: 100%; border-collapse: collapse; font-size: 11px; font-variant-numeric: tabular-nums; }
 .lfm-diag th, .lfm-diag td { padding: 2px 4px; text-align: right; white-space: nowrap; }
 .lfm-diag th { color: var(--dim); font-weight: 500; }
-.lfm-diag th:first-child, .lfm-diag td:first-child { text-align: left; padding-left: 0; }
+.lfm-diag th:first-child, .lfm-diag td:first-child { text-align: left; padding-left: 0; white-space: normal; }
 .lfm-theta, .lfm-cause, .lfm-pos {
     border: 1px solid var(--dim); border-radius: 3px; padding: 1px 4px;
     font-variant-numeric: tabular-nums;

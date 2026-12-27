@@ -1977,10 +1977,11 @@ def _lf_group_stats(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "n": len(trades), "wr": _wr([float(t["pnl_net_usd"]) for t in trades]),
         "pf": _lf_pf_rows(trades), "before_costs_usd": None, "costs_usd": None,
-        "net_usd": None, "net_per_trade_usd": None}
+        "funding_usd": None, "net_usd": None, "net_per_trade_usd": None}
     costs = _lf_costs(trades)
     if costs:
-        out.update({k: costs[k] for k in ("before_costs_usd", "costs_usd", "net_usd")})
+        out.update({k: costs[k] for k in ("before_costs_usd", "costs_usd",
+                                      "funding_usd", "net_usd")})
         out["net_per_trade_usd"] = round(costs["net_usd"] / len(trades), 6)
     return out
 
@@ -1996,7 +1997,8 @@ def _lf_m6_by_origin(trades: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     m6_path = _LF_DIR / "m6" / "m6.db"
     m6_con = _ro(m6_path)
     if m6_con is None:
-        return {"error": "m6.db ilegível"} if m6_path.exists() else None
+        # no file is only normal before the first trade
+        return {"error": "m6.db indisponível"} if trades or m6_path.exists() else None
     kinds: Dict[int, str] = {}
     try:
         rows = m6_con.execute(
@@ -2362,6 +2364,12 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
                if model == "M5" else _LF_DECISION_CADENCE_MIN.get(model))
     card["decision_gap"] = (_lf_decision_gap(con, model, now_ms, cadence,
                                              st.get("since_ms")) if due else None)
+    # M5/M6 cannot decide without their own database, and NAV keeps moving
+    # without it. A model that just started may not have created it yet.
+    own = card.get("m5") or card.get("m6")
+    if (due and own and not own["available"]
+            and now_ms - int(st.get("since_ms") or 0) > _LF_FAIL_MIN_MS):
+        card["decision_gap"] = {"error": f"{model.lower()}.db indisponível"}
     _mark_apy_reliability(card)
     return card
 

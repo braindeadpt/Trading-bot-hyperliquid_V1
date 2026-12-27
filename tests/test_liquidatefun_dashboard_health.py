@@ -125,9 +125,11 @@ def make_m6_db(tmp_path, monkeypatch, rows):
     monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
     (tmp_path / "m6").mkdir()
     m6 = sqlite3.connect(tmp_path / "m6" / "m6.db")
-    m6.execute("CREATE TABLE lf_m6_decisions (ts_ms INTEGER, kind TEXT,"
-               " execution_json TEXT)")
-    m6.executemany("INSERT INTO lf_m6_decisions VALUES (?,?,?)", [
+    m6.execute("CREATE TABLE lf_m6_decisions (id INTEGER PRIMARY KEY, ts_ms INTEGER,"
+               " day TEXT, kind TEXT, execution_json TEXT, final_actions_json TEXT,"
+               " decision_status TEXT, cause TEXT, cost_usd REAL, data_ts_ms INTEGER)")
+    m6.executemany("INSERT INTO lf_m6_decisions (ts_ms, kind, execution_json)"
+                   " VALUES (?,?,?)", [
         (ts, kind, ex if ex is None or isinstance(ex, str) else json.dumps(ex))
         for ts, kind, ex in rows])
     m6.commit()
@@ -177,17 +179,17 @@ def live_card(tmp_path, monkeypatch):
     monkeypatch.setattr("src.research.liquidatefun.models.experiment_started",
                         lambda *a, **k: True)
 
-    def build(state="running"):
+    def build(state="running", model="M6", age_ms=10 * SLOT):
         c = sqlite3.connect(tmp_path / "paper.db")
         c.executescript(_SCHEMA)
         c.execute("INSERT OR REPLACE INTO lf_model_state (model,state,cause,since_ms,"
-                  "nav_peak) VALUES ('M6',?,'init',?,10000)", (state, NOW - 10 * SLOT))
+                  "nav_peak) VALUES (?,?,'init',?,10000)", (model, state, NOW - age_ms))
         c.execute("INSERT INTO lf_nav (ts_ms,model,nav,realized,unrealized,n_closed)"
-                  " VALUES (?,'M6',10000,0,0,0)", (NOW - MINUTE_MS,))
+                  " VALUES (?,?,10000,0,0,0)", (NOW - MINUTE_MS, model))
         c.commit()
         c.close()
         return {r["model"]: r for r in
-                pt.build_liquidatefun_models_payload(NOW)["rows"]}["M6"]
+                pt.build_liquidatefun_models_payload(NOW)["rows"]}[model]
     return build
 
 
@@ -200,6 +202,26 @@ def test_m6_with_fresh_nav_and_last_round_60_minutes_ago_alerts(live_card):
 @pytest.mark.parametrize("state", ["maturing", "closing", "closed"])
 def test_no_rhythm_alert_when_rounds_are_not_due(live_card, state):
     assert live_card(state)["decision_gap"] is None
+
+
+@pytest.mark.parametrize("model", ["M5", "M6"])
+@pytest.mark.parametrize("damage", ["missing", "unreadable"])
+def test_unavailable_model_database_alerts_despite_fresh_nav(
+        live_card, tmp_path, model, damage):
+    own = tmp_path / model.lower() / f"{model.lower()}.db"
+    own.parent.mkdir(exist_ok=True)
+    own.unlink(missing_ok=True)
+    if damage == "unreadable":
+        own.write_bytes(b"not a database" * 100)
+    row = live_card(model=model)
+    assert row["state"] == "running"
+    assert row["decision_gap"] == {"error": f"{model.lower()}.db indisponível"}
+
+
+@pytest.mark.parametrize("model", ["M5", "M6"])
+def test_missing_database_is_tolerated_right_after_the_start(live_card, tmp_path, model):
+    (tmp_path / "m6" / "m6.db").unlink()
+    assert live_card(model=model, age_ms=10 * MINUTE_MS)["decision_gap"] is None
 
 
 # -- exploratory splits: every group must add up to the ledger --------------
@@ -242,6 +264,7 @@ def test_m6_split_joins_on_position_id_not_time(tmp_path, monkeypatch):
 def test_m6_split_is_absent_without_m6_db(tmp_path, monkeypatch):
     monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
     assert pt._lf_m6_by_origin([]) is None
+    assert "error" in pt._lf_m6_by_origin([trade(1, 1.0)])  # trades need a source
 
 
 def test_m6_split_names_a_read_error(tmp_path, monkeypatch):
@@ -255,6 +278,16 @@ def test_group_stats_are_null_when_empty():
     out = pt._lf_group_stats([])
     assert out["n"] == 0
     assert all(v is None for k, v in out.items() if k != "n")
+
+
+@pytest.mark.parametrize("funding_paid", [0.30, -0.30, 0.0])
+def test_group_columns_add_up_to_net_with_funding(funding_paid):
+    t = trade(1, 9.80 - 0.90 - funding_paid)  # price move after slippage - fees
+    t["funding_usd"] = funding_paid           # ledger: positive = paid
+    out = pt._lf_group_stats([t])
+    assert out["funding_usd"] == pytest.approx(-funding_paid)
+    assert out["before_costs_usd"] - out["costs_usd"] + out["funding_usd"] == (
+        pytest.approx(out["net_usd"], abs=1e-5))
 
 
 def test_m1_intensity_uses_the_signal_recorded_at_entry(con):

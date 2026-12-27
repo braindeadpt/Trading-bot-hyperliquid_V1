@@ -2760,9 +2760,10 @@ function _lfmDiagHtml(title, data, rowsFn) {
         <td>${g.pf != null ? fmtNum(g.pf, 2) : "—"}</td>
         <td>${usd(g.before_costs_usd)}</td>
         <td>${g.costs_usd != null ? fmtUsdBare(g.costs_usd) : "—"}</td>
+        <td>${usd(g.funding_usd)}</td>
         <td>${usd(g.net_usd)}</td><td>${usd(g.net_per_trade_usd)}</td></tr>`).join("");
     return `<div class="lfm-sub">${head}</div><div class="lfm-diag-wrap"><table class="lfm-diag">
-        <thead><tr><th></th><th>trades</th><th>WR</th><th>PF</th><th title="resultado antes de slippage, comissões e funding">bruto</th><th>custos</th><th>líquido</th><th>por trade</th></tr></thead>
+        <thead><tr><th></th><th>trades</th><th>WR</th><th>PF</th><th title="resultado antes de slippage, comissões e funding">bruto</th><th title="slippage e comissões">custos</th><th title="positivo = recebido, negativo = pago">funding</th><th>líquido</th><th title="líquido por trade">/trade</th></tr></thead>
         <tbody>${rows}</tbody></table></div>`;
 }
 
@@ -2861,7 +2862,7 @@ function renderLiquidateFunModels(d) {
         if (r.failing && r.failing.error) warnPills.push(`<span class="lfm-warn">${_lfmEsc(r.failing.error)}</span>`);
         else if (r.failing) warnPills.push(`<span class="lfm-warn" title="${_lfmEsc(r.failing.cause || "")}">sem decidir · ${r.failing.rounds} rondas</span>`);
 
-        if (r.decision_gap && !r.decision_gap.error) warnPills.push(`<span class="lfm-warn">sem rondas de decisão</span>`);
+        if (r.decision_gap) warnPills.push(`<span class="lfm-warn">${_lfmEsc(r.decision_gap.error || "sem rondas de decisão")}</span>`);
 
         const warnTxt = warnPills.join("");
 
