@@ -208,6 +208,9 @@ class M6Engine:
         state = st["state"]
         summary["state_in"] = state
         if state in ("closed", "inconclusive"):
+            # Retry missing evidence only. A terminal book stays terminal.
+            if self._ensure_window_benchmark(t):
+                summary["benchmark"] = True
             summary["skip"] = True
             return summary
         if self.infra.key_expired(t) and state in ("running", "maturing"):
@@ -263,11 +266,14 @@ class M6Engine:
 
         if state == "maturing" and not led.open_positions(MODEL):
             result = self._run_benchmark()
-            verdict = str((result or {}).get("verdict") or "INCONCLUSIVO")
-            if result is not None:
-                self.store.meta_set("final_benchmark",
-                                    json.dumps(result, ensure_ascii=False, default=str))
-                self.ledger.record_benchmark(MODEL, t, result)
+            if result is None:
+                summary["benchmark_pending"] = True
+                summary["state_out"] = state
+                return summary
+            verdict = str(result.get("verdict") or "INCONCLUSIVO")
+            self.store.meta_set("final_benchmark",
+                                json.dumps(result, ensure_ascii=False, default=str))
+            self.ledger.record_benchmark(MODEL, t, result)
             final = "inconclusive" if verdict == "INCONCLUSIVO" else "closed"
             led.set_state(MODEL, final, led.get_state(MODEL)["cause"], verdict=verdict)
             state = final
@@ -340,23 +346,28 @@ class M6Engine:
         return int(row["n"] or 0)
 
     def _fetch_execution_mids(self, ts_ms: int) -> Tuple[Dict[str, float], Optional[str], int]:
+        """Return prices, error and the response instant before SQLite logging."""
+        received_ms = None
         try:
             payload, wire_bytes = self.hl_client.fetch_all_mids()
+            received_ms = int(self._now_ms())
             self.store.record_hl_request(ts_ms, "allMids", None, "ok",
                                          wire_bytes, ALLMIDS_WEIGHT)
         except Exception as exc:  # noqa: BLE001
+            if received_ms is None:
+                received_ms = int(self._now_ms())
             self.store.record_hl_request(ts_ms, "allMids", None, "error",
                                          0, ALLMIDS_WEIGHT, type(exc).__name__)
-            return {}, type(exc).__name__, 0
+            return {}, type(exc).__name__, received_ms
         if not isinstance(payload, dict):
-            return {}, "payload_not_dict", wire_bytes
+            return {}, "payload_not_dict", received_ms
         out: Dict[str, float] = {}
         for coin in COINS:
             try:
                 out[coin] = float(payload[coin])
             except (KeyError, TypeError, ValueError):
                 continue
-        return out, None, wire_bytes
+        return out, None, received_ms
 
     def _opening_block_cause(self, coin: str, now: int, dry: bool,
                              decision_late: bool) -> Optional[str]:
@@ -388,7 +399,7 @@ class M6Engine:
         mids: Dict[str, float] = {}
         mid_error: Optional[str] = None
         if actionable:
-            mids, mid_error, _wire = self._fetch_execution_mids(now)
+            mids, mid_error, now = self._fetch_execution_mids(now)
         execution: Dict[str, Dict[str, Any]] = {}
         decision_late = (data_ts_ms is None
                          or int(now) - int(data_ts_ms) > DECISION_LATE_MS)
@@ -404,6 +415,12 @@ class M6Engine:
                 scan_closed = False
                 try:
                     scan_closed = bool(self.infra.evaluate_position(dict(pos), now, dry=False))
+                    if not scan_closed:
+                        # The scan writes lifetime gap counters to the ledger.
+                        # Never substitute a different position for this close.
+                        current = self.ledger.get_open_position(MODEL, coin)
+                        if current is not None and current["id"] == pos["id"]:
+                            pos = current
                 except Exception as exc:  # noqa: BLE001 — scan failure never blocks the close
                     logger.error("M6 pre-close exit scan failed for %s: %s: %s",
                                  coin, type(exc).__name__, exc)

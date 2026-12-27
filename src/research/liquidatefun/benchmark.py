@@ -49,7 +49,9 @@ from .paper import (
     PaperLedger,
     canonical_candle_rows,
     entry_fill_price,
+    exit_fill_price,
     fee_usd,
+    first_scan_minute,
     gross_pnl,
     scan_exit,
     stop_price,
@@ -65,6 +67,14 @@ HOUR_MS = 3_600_000
 N_REPLICAS = 1000
 PRICE_LOOKBACK_MIN = 5
 MIN_N_INDEP = 30
+
+# Owner directive 2026-12-27: an exit without a price is excluded from its
+# replica (never invented PnL) and counted in n_unresolved_replays. The
+# verdict only blocks when the unresolved share of ALL requested replays
+# (replicas x trades) in one control exceeds this fraction — exactly at it
+# the verdict proceeds. Below it, one missing candle or one sub-minute
+# agent close cannot hold the whole verdict hostage.
+MAX_UNRESOLVED_REPLAY_FRACTION = 0.05
 
 # Valid entry grids. M3 evaluates only at the first 5-minute cycle after the
 # UTC hour; M4 is a 15-minute agent slot; M1/M2 use the base 5-minute grid.
@@ -155,6 +165,19 @@ def m6_replica_hold_ms(trade: Dict[str, Any]) -> int:
     except (TypeError, ValueError):
         hold = 0
     return hold if hold > 0 else int(8 * HOUR_MS)
+
+
+def _agent_exit_mid(trade: Dict[str, Any]) -> Optional[float]:
+    """Observed M6 close quote, before the original side's slippage."""
+    try:
+        detail = json.loads(trade.get("detail_json") or "{}")
+        value = detail.get("execution_mid") if isinstance(detail, dict) else None
+        if isinstance(value, bool):
+            return None
+        mid = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return mid if math.isfinite(mid) and mid > 0 else None
 
 
 def _trade_exit_params(trade: Dict[str, Any], model: Optional[str] = None) -> Tuple[float, float, int]:
@@ -290,11 +313,38 @@ class RandomBenchmark:
             for i in range(start, len(ts_index))
         )
 
+    @staticmethod
+    def _agent_deadline_mid(
+        trade: Dict[str, Any],
+        series: Tuple[List[int], List[float], List[float], List[float]],
+        entry_ts: int, deadline: int, fixed_timing: bool,
+    ) -> Optional[float]:
+        """Price an M6 agent exit between candle closes without looking ahead."""
+        # A recorded quote cannot replace the last eligible stop/target scan.
+        minute = (deadline // MINUTE_MS - 1) * MINUTE_MS
+        price = None
+        if minute >= first_scan_minute(entry_ts):
+            times, _, _, closes = series
+            i = bisect.bisect_left(times, minute)
+            if i >= len(times) or times[i] != minute:
+                return None
+            price = closes[i]
+            if not math.isfinite(price) or price <= 0:
+                return None
+
+        if fixed_timing:
+            # Only B1 has the same entry and exit instants as the real trade.
+            if deadline != int(trade["exit_ts_ms"]) or deadline < entry_ts:
+                return None
+            return _agent_exit_mid(trade)
+        # B2 needs its own post-entry close, even for a sub-minute hold.
+        return price
+
     def _replica_pnl(self, trade: Dict[str, Any], side: str, entry_ts: int,
                      entry_mid: Optional[float],
                      series: Tuple[List[int], List[float], List[float], List[float]],
                      entry_price_fallback: bool = False,
-                     model: Optional[str] = None
+                     model: Optional[str] = None, *, fixed_timing: bool = False
                      ) -> Tuple[Optional[float], Dict[str, Any]]:
         """Replay one replica trade through the ledger's own exit function.
 
@@ -310,6 +360,8 @@ class RandomBenchmark:
         entry_fill = entry_fill_price(float(entry_mid), side)
         qty = NOTIONAL_USD / entry_fill
         sl_pct, tp_pct, hold_ms = _trade_exit_params(trade, model=model)
+        agent_exit = model == "M6" and trade.get("exit_reason") == "agent"
+        deadline = int(entry_ts) + hold_ms
         scan_position = {
             "entry_ts_ms": int(entry_ts),
             "side": side,
@@ -317,25 +369,28 @@ class RandomBenchmark:
             "tp_price": take_profit_price(entry_fill, side, tp_pct),
             "hold_ms": hold_ms,
         }
-        # ``now`` only needs to be beyond the maximum possible close minute;
-        # the scan itself stops at SL/TP or at the hold deadline.
+        # A discretionary M6 exit is a hard cutoff. The candle containing
+        # that instant can include later highs/lows, even for long holds.
         event, _missing, _max_gap = scan_exit(
             scan_position,
             self._scan_candles(series, int(entry_ts)),
-            int(entry_ts) + hold_ms + MINUTE_MS,
+            deadline if agent_exit else deadline + MINUTE_MS,
         )
-        if event is None:
-            # Data ended before the replay could close. Keep the trade as a
-            # transparent cost-only zero move rather than inventing market PnL;
-            # the count is exported in the evidence payload.
-            exit_ts = int(entry_ts) + hold_ms
-            exit_fill = entry_fill
-            diag["reason"] = "unresolved"
-            diag["unresolved"] = True
-        else:
+        if event is not None:
             exit_ts = int(event.ts_ms) + MINUTE_MS
             exit_fill = float(event.price)
             diag["reason"] = event.reason
+        else:
+            mid = None
+            if agent_exit:
+                mid = self._agent_deadline_mid(trade, series, entry_ts, deadline, fixed_timing)
+            if mid is None:
+                # A synthetic flat fill would charge costs on an unknown move.
+                diag.update(reason="unresolved", unresolved=True)
+                return None, diag
+            exit_ts = deadline
+            exit_fill = exit_fill_price(mid, side)
+            diag["reason"] = "agent" if fixed_timing else "time"
         funding, _n = _funding_usd(self.funding_source, trade["symbol"],
                                    side, int(entry_ts), exit_ts)
         pnl = (gross_pnl(side, qty, entry_fill, exit_fill)
@@ -385,6 +440,8 @@ class RandomBenchmark:
         replica_pfs: List[float] = []
         diag = {"n_entry_price_fallback": 0, "n_unresolved_replays": 0,
                 "exit_reasons": _exit_reason_counts()}
+        if model == "M6":
+            diag["exit_reasons"]["agent"] = 0
         for replica_i in range(n_replicas):
             rng = random.Random(seed + replica_i)
             pnls: List[float] = []
@@ -397,7 +454,7 @@ class RandomBenchmark:
                 series = candles.get(t["symbol"], ([], [], [], []))
                 pnl, d = self._replica_pnl(
                     t, side, int(t["entry_ts_ms"]), entry_mid, series,
-                    model=model)
+                    model=model, fixed_timing=True)
                 if d["entry_price_fallback"]:
                     diag["n_entry_price_fallback"] += 1
                 if d["unresolved"]:
@@ -515,6 +572,16 @@ class RandomBenchmark:
         b2_pfs, b2_diag = self._b2_replicas(
             model, trades, candles, b2_window_start, window_end, seed_b2, n_replicas)
 
+        # Owner directive 2026-12-27: evidence records the unresolved count
+        # AND its share of all requested replays (replicas x trades) per
+        # control; the verdict blocks only above MAX_UNRESOLVED_REPLAY_FRACTION.
+        n_replays_requested = max(0, int(n_replicas)) * len(trades)
+
+        def unresolved_pct(count: int) -> float:
+            if n_replays_requested <= 0:
+                return 0.0
+            return 100.0 * count / n_replays_requested
+
         b1 = {
             "p99": _nearest_rank_pct(b1_pfs, 99),
             "p95": _nearest_rank_pct(b1_pfs, 95),
@@ -522,6 +589,7 @@ class RandomBenchmark:
             "n_replicas": len(b1_pfs), "seed": seed_b1,
             "n_exit_price_fallback": b1_diag["n_entry_price_fallback"],
             "n_unresolved_replays": b1_diag["n_unresolved_replays"],
+            "unresolved_replay_pct": unresolved_pct(b1_diag["n_unresolved_replays"]),
             "exit_reasons": b1_diag["exit_reasons"],
             "method": "B1 — same trades/symbols/entry mids/entry instants;"
                       " random direction per trade; SL/TP/hold replayed from"
@@ -529,6 +597,9 @@ class RandomBenchmark:
                       " (SL wins same-minute ties); frozen §3 costs + real"
                       " funding recomputed per replica",
         }
+        if model == "M6":
+            b1["method"] += ("; agent exits between candle closes use the recorded"
+                             " execution mid at the actual exit time")
         b2 = {
             "p99": _nearest_rank_pct(b2_pfs, 99),
             "p95": _nearest_rank_pct(b2_pfs, 95),
@@ -536,6 +607,7 @@ class RandomBenchmark:
             "n_replicas": len(b2_pfs), "seed": seed_b2,
             "n_entry_price_fallback": b2_diag["n_entry_price_fallback"],
             "n_unresolved_replays": b2_diag["n_unresolved_replays"],
+            "unresolved_replay_pct": unresolved_pct(b2_diag["n_unresolved_replays"]),
             "n_slot_fallback": b2_diag["n_slot_fallback"],
             "exit_reasons": b2_diag["exit_reasons"],
             "window_start_ms": b2_window_start, "window_end_ms": window_end,
@@ -552,11 +624,38 @@ class RandomBenchmark:
                       " funding recomputed per replica",
         }
 
+        if model == "M6":
+            b2["method"] += ("; agent exits between candle closes require the last"
+                             " fully closed minute within the replica hold")
+
         # -- Emenda 2/3 verdict tree ------------------------------------------
         if n_indep < MIN_N_INDEP:
             verdict = "INCONCLUSIVO"
             cause = f"n_indep {n_indep} < {MIN_N_INDEP}"
         else:
+            # Evidence failures are retryable. Never persist them as a
+            # statistical verdict. F-08 still excludes unpriced B2 entries
+            # within a replica, and every requested replica must yield a PF.
+            # Owner directive 2026-12-27: an unpriced exit is excluded from
+            # its replica (never invented PnL) and counted; the verdict
+            # blocks only when a control's unresolved share of all requested
+            # replays EXCEEDS MAX_UNRESOLVED_REPLAY_FRACTION — exactly at it
+            # the verdict proceeds. B1 additionally still blocks on any
+            # no_entry_price.
+            for name, side in (("B1", b1), ("B2", b2)):
+                unresolved_fraction = (
+                    side["n_unresolved_replays"] / n_replays_requested
+                    if n_replays_requested > 0 else 0.0)
+                if (n_replicas <= 0 or side["n_replicas"] != n_replicas
+                        or unresolved_fraction > MAX_UNRESOLVED_REPLAY_FRACTION
+                        or (name == "B1" and side["exit_reasons"]["no_entry_price"])):
+                    raise ValueError(
+                        f"{model} {name} incomplete replay: "
+                        f"{side['n_replicas']}/{n_replicas} PFs, "
+                        f"unresolved={side['n_unresolved_replays']}/{n_replays_requested}"
+                        f" ({unresolved_fraction * 100.0:.2f}% of replays,"
+                        f" block above {MAX_UNRESOLVED_REPLAY_FRACTION * 100.0:.0f}%), "
+                        f"exit counts={side['exit_reasons']}")
             beats = candidato_passes(real_pf, b1["p99"], b2["p95"])
             verdict = "CANDIDATO" if beats else "FAIL"
             cause = (f"real_pf {_fmt_pf(real_pf)} vs B1 p99 {_fmt_pf(b1['p99'])};"
@@ -572,6 +671,7 @@ class RandomBenchmark:
             "n_replicas": b1["n_replicas"],
             "n_exit_price_fallback": b1["n_exit_price_fallback"],
             "n_unresolved_replays": b1["n_unresolved_replays"],
+            "unresolved_replay_pct": b1["unresolved_replay_pct"],
             "seed": seed_base,
             "method": b1["method"],
             "b1": b1, "b2": b2,

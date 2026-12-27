@@ -89,6 +89,205 @@ def test_b2_random_timing_is_deterministic_and_defaults_to_1000_replicas(tmp_pat
     assert "random entry" in a["b2"]["method"]
 
 
+@pytest.mark.parametrize("bars", [0, 1])
+def test_incomplete_controls_never_publish_a_powered_verdict(tmp_path, bars):
+    from src.research.liquidatefun.benchmark import run_and_persist_benchmarks
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    write_book(ledger, "M1", 30)
+    bot = make_bot_db(tmp_path / "bot.db")
+    if bars:
+        insert_entry_proxy_candle(bot)
+    bot.close()
+    with pytest.raises(ValueError, match="incomplete replay"):
+        run_and_persist_benchmarks(
+            ledger, tmp_path / "recorder.db", tmp_path / "bot.db",
+            models=("M1",), start_path=tmp_path / "start.json", n_replicas=10)
+    assert ledger.latest_benchmark("M1") is None
+    ledger.close()
+
+
+def test_empty_b2_blocks_verdict_even_with_complete_b1(tmp_path, monkeypatch):
+    import random
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    write_book(ledger, "M1", 30)
+    bot = make_bot_db(tmp_path / "bot.db")
+    # All real entries can exit, but the first timing slot has no prior
+    # candle. Force that slot in B2 to exercise F-08 independently of B1.
+    insert_candles(bot, "BTC", T0, 7 * 24 * 60, drift=-0.001)
+    bot.close()
+    monkeypatch.setattr(random.Random, "choice", lambda self, seq: seq[0])
+    with pytest.raises(ValueError, match="B2 incomplete replay"):
+        RandomBenchmark(ledger, tmp_path / "bot.db").run("M1", n_replicas=3)
+    ledger.close()
+
+
+@pytest.mark.parametrize("unpriced_per_replica", [(1, 1), (30, 0)])
+def test_b2_excludes_missing_entries_but_requires_every_replica_pf(
+        tmp_path, monkeypatch, unpriced_per_replica):
+    import random
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    write_book(ledger, "M1", 30)
+    bot = make_bot_db(tmp_path / "bot.db")
+    insert_candles(bot, "BTC", T0, 7 * 24 * 60, drift=-0.001)
+    bot.close()
+    # Slot 0 has no prior close. Slot 1 has one. B1 only draws directions.
+    slots = iter([int(i >= count) for count in unpriced_per_replica for i in range(30)])
+
+    def choose(_rng, options):
+        return options[next(slots)] if options[0] == T0 else options[0]
+
+    monkeypatch.setattr(random.Random, "choice", choose)
+    bench = RandomBenchmark(ledger, tmp_path / "bot.db")
+    if 30 in unpriced_per_replica:
+        with pytest.raises(ValueError, match="B2 incomplete replay: 1/2 PFs"):
+            bench.run("M1", n_replicas=2)
+    else:
+        result = bench.run("M1", n_replicas=2)
+        assert result["b2"]["exit_reasons"]["no_entry_price"] == 2
+        assert result["b2"]["n_replicas"] == 2
+        assert result["b2"]["p95"] is not None
+        assert result["verdict"] == "FAIL"
+    ledger.close()
+
+
+def test_m6_b1_same_minute_agent_close_uses_observed_mid_only(tmp_path):
+    from src.research.liquidatefun.benchmark import RandomBenchmark, run_and_persist_benchmarks
+    from src.research.liquidatefun.paper import exit_fill_price
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    bot = make_bot_db(tmp_path / "bot.db")
+    insert_candles(bot, "BTC", T0 - MINUTE_MS, 31 * 60)
+    bot.close()
+    for i in range(30):
+        entry = T0 + i * HOUR_MS + 10_000
+        ledger.open_position("M6", "BTC", "long", entry, 100.0, hold_hours=8)
+        pos = ledger.get_open_position("M6", "BTC")
+        ledger.close_position(pos, entry + 20_000, exit_fill_price(101.0, "long"),
+                              "agent", 0.0, [], 0, detail={"execution_mid": 101.0})
+
+    bench = RandomBenchmark(ledger, tmp_path / "bot.db")
+    candles = bench._candles_index(["BTC"], T0 - MINUTE_MS, T0 + 31 * HOUR_MS)
+    pfs, diag = bench._b1_replicas("M6", ledger.closed_trades("M6"), candles,
+                                   seed=1, n_replicas=5)
+    assert ledger.n_indep("M6") == 30
+    assert len(pfs) == 5
+    assert diag["exit_reasons"]["agent"] == 150
+    assert min(pfs) > 0  # randomized longs gain at 101, shorts lose
+    # B2 cannot observe a post-entry close within 20 s on a one-minute tape.
+    with pytest.raises(ValueError, match="M6 B2 incomplete replay: 0/5 PFs"):
+        run_and_persist_benchmarks(
+            ledger, tmp_path / "recorder.db", tmp_path / "bot.db",
+            models=("M6",), start_path=tmp_path / "start.json", n_replicas=5)
+    assert ledger.latest_benchmark("M6") is None
+    ledger.close()
+
+
+@pytest.mark.parametrize("detail", ["{}", "bad-json", '{"execution_mid":-1}', '{"execution_mid":NaN}'])
+def test_m6_b1_same_minute_agent_close_requires_valid_observed_mid(tmp_path, detail):
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    bench = RandomBenchmark(ledger, tmp_path / "bot.db")
+    # Even an entry on a minute boundary cannot use the candle closing
+    # 40 seconds after the agent exited, or the real side's slipped fill.
+    trade = {"symbol": "BTC", "entry_ts_ms": T0, "entry_mid": 100.0,
+             "side": "long", "entry_price": 100.02, "exit_reason": "agent",
+             "exit_ts_ms": T0 + 20_000, "exit_price": 101.0, "detail_json": detail}
+    candles = {"BTC": ([T0], [120.0], [80.0], [110.0])}
+    pfs, diag = bench._b1_replicas("M6", [trade], candles, seed=1, n_replicas=2)
+    assert pfs == []
+    assert diag["n_unresolved_replays"] == 2
+    ledger.close()
+
+
+@pytest.mark.parametrize("fixed_timing", [True, False])
+def test_m6_agent_deadline_ignores_later_candle_extremes(tmp_path, fixed_timing):
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    bench = RandomBenchmark(ledger, tmp_path / "bot.db")
+    trade = {"symbol": "BTC", "entry_ts_ms": T0, "entry_mid": 100.0,
+             "side": "long", "entry_price": 100.02, "exit_reason": "agent",
+             "exit_ts_ms": T0 + 80_000, "detail_json": '{"execution_mid": 99.5}'}
+    # The first close is observable and profitable. The second candle would
+    # hit both barriers, but only closes 40 s after this replica must exit.
+    series = ([T0, T0 + MINUTE_MS], [100.6, 125.0], [100.0, 80.0], [100.5, 80.0])
+    pnl, diag = bench._replica_pnl(trade, "long", T0, 100.0, series,
+                                   model="M6", fixed_timing=fixed_timing)
+    if fixed_timing:
+        assert diag["reason"] == "agent"
+        assert -8 < pnl < -5
+    else:
+        assert diag["reason"] == "time"
+        assert 3 < pnl < 5
+    ledger.close()
+
+
+@pytest.mark.parametrize("fixed_timing", [True, False])
+def test_m6_agent_deadline_cannot_bridge_missing_last_full_minute(tmp_path, fixed_timing):
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    bench = RandomBenchmark(ledger, tmp_path / "bot.db")
+    trade = {"symbol": "BTC", "entry_ts_ms": T0, "entry_price": 100.02,
+             "side": "long", "exit_reason": "agent", "exit_ts_ms": T0 + 140_000,
+             "detail_json": '{"execution_mid": 102.0}'}
+    # The second minute is missing. Neither the stale first close nor the
+    # actual agent quote establishes whether a barrier was hit in that minute.
+    series = ([T0], [100.1], [99.9], [100.0])
+    pnl, diag = bench._replica_pnl(trade, "long", T0, 100.0, series,
+                                   model="M6", fixed_timing=fixed_timing)
+    assert pnl is None
+    assert diag["unresolved"]
+    ledger.close()
+
+
+def test_missing_market_exit_has_no_synthetic_pnl(tmp_path):
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    write_book(ledger, "M1", 1)
+    out = RandomBenchmark(ledger, tmp_path / "bot.db").run("M1", n_replicas=3)
+    assert out["verdict"] == "INCONCLUSIVO"
+    assert out["b1"]["n_unresolved_replays"] == 3
+    assert out["b1"]["n_replicas"] == 0
+    assert out["b1"]["p99"] is None
+    ledger.close()
+
+
+def test_daemon_retries_after_backfill_without_changing_trades(tmp_path):
+    import json
+    from src.research.liquidatefun.daemon import PaperDaemon
+
+    start = tmp_path / "start.json"
+    start.write_text(json.dumps({"start_date": "2026-12-19", "amendment_commit": "abc",
+                                 "window_end": "2026-12-26"}), encoding="utf-8")
+    ledger = PaperLedger(tmp_path / "paper.db")
+    write_book(ledger, "M1", 30)
+    original = ledger.closed_trades("M1")
+    bot = make_bot_db(tmp_path / "bot.db")
+    daemon = PaperDaemon(ledger, models=("M1",), start_path=start,
+                         bot_db=tmp_path / "bot.db", recorder_db=tmp_path / "recorder.db")
+    end = ms("2026-12-26T00:00:00Z")
+    try:
+        assert not daemon._ensure_window_benchmark("M1", end)
+        assert ledger.latest_benchmark("M1") is None
+        insert_candles(bot, "BTC", T0 - MINUTE_MS, 7 * 24 * 60, drift=-0.001)
+        assert daemon._ensure_window_benchmark("M1", end + MINUTE_MS)
+        assert not daemon._ensure_window_benchmark("M1", end + 2 * MINUTE_MS)
+        assert ledger.latest_benchmark("M1")["verdict"] == "FAIL"
+        assert ledger.closed_trades("M1") == original
+    finally:
+        bot.close()
+        daemon.close()
+        ledger.close()
+
+
 def test_valid_entry_slots_use_each_models_cadence():
     from src.research.liquidatefun.benchmark import valid_entry_slots
 
@@ -510,4 +709,145 @@ def test_b2_window_starts_at_the_models_first_valid_trade(tmp_path):
     ).run("M2", n_replicas=1)
 
     assert out["b2"]["window_start_ms"] == first_entry
+    ledger.close()
+
+
+# ---------------------------------------------------------------------------
+# Owner directive 2026-12-27 — unresolved tolerance up to 5% of replays
+# ---------------------------------------------------------------------------
+
+def write_m6_agent_book(ledger: PaperLedger, n: int, *,
+                        subminute_close_indices=(), spacing_ms: int = 2 * HOUR_MS,
+                        duration_ms: int = 90 * MINUTE_MS) -> list:
+    """n independent M6 agent-closed trades; the indexed ones close after
+    40 s (never a fully closed minute inside the replica hold)."""
+    from src.research.liquidatefun.paper import exit_fill_price
+
+    entries = []
+    for i in range(n):
+        entry = T0 + i * spacing_ms + 10_000
+        entries.append(entry)
+        assert ledger.open_position("M6", "BTC", "long", entry, 100.0,
+                                    hold_hours=8) is not None
+        pos = ledger.get_open_position("M6", "BTC")
+        assert pos is not None
+        duration = 40_000 if i in subminute_close_indices else duration_ms
+        ledger.close_position(pos, entry + duration, exit_fill_price(101.0, "long"),
+                              "agent", 0.0, [], 0, detail={"execution_mid": 101.0})
+    return entries
+
+
+def fill_full_candles(bot: sqlite3.Connection, end_ms: int) -> None:
+    """Calm complete minute tape from one hour before T0 up to end_ms."""
+    minutes = int((end_ms - (T0 - HOUR_MS)) / MINUTE_MS) + 1
+    insert_candles(bot, "BTC", T0 - HOUR_MS, minutes)
+
+
+def test_one_missing_candle_still_yields_a_verdict(tmp_path, monkeypatch):
+    """One missing 1m candle — the exact minute a single agent deadline
+    needs — leaves a few unresolved replays, far under 5%: the verdict is
+    computed, never blocked."""
+    import random
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    monkeypatch.setattr(random.Random, "choice", lambda self, seq: tuple(seq)[0])
+    ledger = PaperLedger(tmp_path / "paper.db")
+    entries = write_m6_agent_book(ledger, 30)
+    bot = make_bot_db(tmp_path / "bot.db")
+    last_exit = entries[-1] + 90 * MINUTE_MS
+    fill_full_candles(bot, last_exit + HOUR_MS)
+    # The single missing candle: the last fully closed minute before the
+    # final trade's agent deadline — exactly what _agent_deadline_mid needs.
+    deadline = entries[-1] + 90 * MINUTE_MS
+    holed = (deadline // MINUTE_MS - 1) * MINUTE_MS
+    bot.execute("DELETE FROM candles_1m WHERE symbol='BTC' AND timestamp_ms=?",
+                (holed,))
+    bot.commit()
+    bot.close()
+
+    out = RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=4)
+
+    assert out["n_indep"] == 30
+    assert out["verdict"] in ("CANDIDATO", "FAIL")
+    assert out["b1"]["n_unresolved_replays"] == 4  # one trade x 4 replicas
+    assert out["b1"]["unresolved_replay_pct"] == pytest.approx(100.0 / 30.0)
+    assert out["b1"]["n_replicas"] == 4
+    assert out["b2"]["n_replicas"] == 4
+    ledger.close()
+
+
+def test_one_40s_agent_close_among_60_trades_still_yields_a_verdict(tmp_path):
+    """The owner reproduction: a single sub-minute agent close can never
+    price in B2 (no fully closed minute inside a 40 s hold) — 1/60 of
+    replays, under 5%, so the verdict is computed."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    entries = write_m6_agent_book(ledger, 60, subminute_close_indices=(7,))
+    bot = make_bot_db(tmp_path / "bot.db")
+    fill_full_candles(bot, entries[-1] + 90 * MINUTE_MS + HOUR_MS)
+    bot.close()
+
+    out = RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=4)
+
+    assert out["n_indep"] == 60
+    assert out["verdict"] in ("CANDIDATO", "FAIL")
+    # B1 prices the sub-minute close from the recorded execution mid; B2
+    # cannot — exactly one trade x every replica, never invented PnL.
+    assert out["b1"]["n_unresolved_replays"] == 0
+    assert out["b2"]["n_unresolved_replays"] == 4
+    assert out["b2"]["unresolved_replay_pct"] == pytest.approx(100.0 / 60.0)
+    assert out["b2"]["n_replicas"] == 4
+    ledger.close()
+
+
+def test_unresolved_exactly_at_five_percent_passes(tmp_path):
+    """Boundary: 2 sub-minute closes in 40 trades is exactly 5.00% of
+    requested replays — the rule blocks only ABOVE the fraction."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    entries = write_m6_agent_book(ledger, 40, subminute_close_indices=(3, 21))
+    bot = make_bot_db(tmp_path / "bot.db")
+    fill_full_candles(bot, entries[-1] + 90 * MINUTE_MS + HOUR_MS)
+    bot.close()
+
+    out = RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=4)
+
+    assert out["verdict"] in ("CANDIDATO", "FAIL")
+    assert out["b2"]["n_unresolved_replays"] == 8  # 2 trades x 4 replicas
+    assert out["b2"]["unresolved_replay_pct"] == pytest.approx(5.0)
+    ledger.close()
+
+
+def test_unresolved_above_five_percent_blocks_the_verdict(tmp_path):
+    """3 sub-minute closes in 40 trades is 7.5% of requested replays —
+    above the tolerance, the verdict must not be computed."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    entries = write_m6_agent_book(ledger, 40, subminute_close_indices=(3, 21, 35))
+    bot = make_bot_db(tmp_path / "bot.db")
+    fill_full_candles(bot, entries[-1] + 90 * MINUTE_MS + HOUR_MS)
+    bot.close()
+
+    with pytest.raises(ValueError, match="M6 B2 incomplete replay"):
+        RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=4)
+    ledger.close()
+
+
+def test_replica_without_pf_still_blocks_the_verdict(tmp_path):
+    """Every replica PF is still mandatory: a book whose B2 replays never
+    price (all sub-minute agent closes) yields no PF at all and blocks,
+    independent of the 5% tolerance."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    entries = write_m6_agent_book(ledger, 30, subminute_close_indices=tuple(range(30)))
+    bot = make_bot_db(tmp_path / "bot.db")
+    fill_full_candles(bot, entries[-1] + 90 * MINUTE_MS + HOUR_MS)
+    bot.close()
+
+    with pytest.raises(ValueError, match="M6 B2 incomplete replay: 0/4 PFs"):
+        RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=4)
     ledger.close()

@@ -228,11 +228,11 @@ class M5TradingEngine:
             logger.error("M5 benchmark crashed: %s: %s", type(exc).__name__, exc)
             return None
 
-    def _emenda2_verdict(self, t_ms: int) -> str:
+    def _emenda2_verdict(self, t_ms: int) -> Optional[str]:
         """The terminal verdict tree of Emenda 2, persisted with its evidence."""
         result = self._run_benchmark()
         if result is None:
-            return self.ledger.maturity_verdict(MODEL)  # conservative fallback
+            return None  # remain flat and retry without publishing a verdict
         verdict = str(result.get("verdict") or "INCONCLUSIVO")
         self.store.meta_set("final_benchmark",
                             json.dumps(result, ensure_ascii=False, default=str))
@@ -297,6 +297,9 @@ class M5TradingEngine:
         state = st["state"]
         summary["state_in"] = state
         if state in ("closed", "inconclusive"):
+            # Retry missing evidence only. A terminal book stays terminal.
+            if self._ensure_window_benchmark(t):
+                summary["benchmark"] = True
             summary["skip"] = True
             return summary
 
@@ -353,6 +356,10 @@ class M5TradingEngine:
         # machine only stops the trading here, it never declares PASS.
         if state == "maturing" and not led.open_positions(MODEL):
             verdict = self._emenda2_verdict(t)
+            if verdict is None:
+                summary["benchmark_pending"] = True
+                summary["state_out"] = state
+                return summary
             final = "inconclusive" if verdict == "INCONCLUSIVO" else "closed"
             led.set_state(MODEL, final, led.get_state(MODEL)["cause"],
                           verdict=verdict)
