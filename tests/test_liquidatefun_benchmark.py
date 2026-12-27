@@ -156,7 +156,7 @@ def test_b2_excludes_missing_entries_but_requires_every_replica_pf(
 
 
 def test_m6_b1_same_minute_agent_close_uses_observed_mid_only(tmp_path):
-    from src.research.liquidatefun.benchmark import RandomBenchmark
+    from src.research.liquidatefun.benchmark import RandomBenchmark, run_and_persist_benchmarks
     from src.research.liquidatefun.paper import exit_fill_price
 
     ledger = PaperLedger(tmp_path / "paper.db")
@@ -170,13 +170,20 @@ def test_m6_b1_same_minute_agent_close_uses_observed_mid_only(tmp_path):
         ledger.close_position(pos, entry + 20_000, exit_fill_price(101.0, "long"),
                               "agent", 0.0, [], 0, detail={"execution_mid": 101.0})
 
-    result = RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=5)
-    assert result["n_indep"] == 30
-    assert result["b1"]["n_replicas"] == result["b2"]["n_replicas"] == 5
-    assert result["b1"]["exit_reasons"]["agent"] == 150
-    assert result["b1"]["p99"] > 0  # randomized longs gain at 101, shorts lose
-    assert result["b2"]["exit_reasons"]["time"] == 150
-    assert result["b2"]["p95"] == 0  # B2 uses only its own flat market
+    bench = RandomBenchmark(ledger, tmp_path / "bot.db")
+    candles = bench._candles_index(["BTC"], T0 - MINUTE_MS, T0 + 31 * HOUR_MS)
+    pfs, diag = bench._b1_replicas("M6", ledger.closed_trades("M6"), candles,
+                                   seed=1, n_replicas=5)
+    assert ledger.n_indep("M6") == 30
+    assert len(pfs) == 5
+    assert diag["exit_reasons"]["agent"] == 150
+    assert min(pfs) > 0  # randomized longs gain at 101, shorts lose
+    # B2 cannot observe a post-entry close within 20 s on a one-minute tape.
+    with pytest.raises(ValueError, match="M6 B2 incomplete replay: 0/5 PFs"):
+        run_and_persist_benchmarks(
+            ledger, tmp_path / "recorder.db", tmp_path / "bot.db",
+            models=("M6",), start_path=tmp_path / "start.json", n_replicas=5)
+    assert ledger.latest_benchmark("M6") is None
     ledger.close()
 
 
@@ -195,6 +202,48 @@ def test_m6_b1_same_minute_agent_close_requires_valid_observed_mid(tmp_path, det
     pfs, diag = bench._b1_replicas("M6", [trade], candles, seed=1, n_replicas=2)
     assert pfs == []
     assert diag["n_unresolved_replays"] == 2
+    ledger.close()
+
+
+@pytest.mark.parametrize("fixed_timing", [True, False])
+def test_m6_agent_deadline_ignores_later_candle_extremes(tmp_path, fixed_timing):
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    bench = RandomBenchmark(ledger, tmp_path / "bot.db")
+    trade = {"symbol": "BTC", "entry_ts_ms": T0, "entry_mid": 100.0,
+             "side": "long", "entry_price": 100.02, "exit_reason": "agent",
+             "exit_ts_ms": T0 + 80_000, "detail_json": '{"execution_mid": 99.5}'}
+    # The first close is observable and profitable. The second candle would
+    # hit both barriers, but only closes 40 s after this replica must exit.
+    series = ([T0, T0 + MINUTE_MS], [100.6, 125.0], [100.0, 80.0], [100.5, 80.0])
+    pnl, diag = bench._replica_pnl(trade, "long", T0, 100.0, series,
+                                   model="M6", fixed_timing=fixed_timing)
+    if fixed_timing:
+        assert diag["reason"] == "agent"
+        assert -8 < pnl < -5
+    else:
+        assert diag["reason"] == "time"
+        assert 3 < pnl < 5
+    ledger.close()
+
+
+@pytest.mark.parametrize("fixed_timing", [True, False])
+def test_m6_agent_deadline_cannot_bridge_missing_last_full_minute(tmp_path, fixed_timing):
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    bench = RandomBenchmark(ledger, tmp_path / "bot.db")
+    trade = {"symbol": "BTC", "entry_ts_ms": T0, "entry_price": 100.02,
+             "side": "long", "exit_reason": "agent", "exit_ts_ms": T0 + 140_000,
+             "detail_json": '{"execution_mid": 102.0}'}
+    # The second minute is missing. Neither the stale first close nor the
+    # actual agent quote establishes whether a barrier was hit in that minute.
+    series = ([T0], [100.1], [99.9], [100.0])
+    pnl, diag = bench._replica_pnl(trade, "long", T0, 100.0, series,
+                                   model="M6", fixed_timing=fixed_timing)
+    assert pnl is None
+    assert diag["unresolved"]
     ledger.close()
 
 
