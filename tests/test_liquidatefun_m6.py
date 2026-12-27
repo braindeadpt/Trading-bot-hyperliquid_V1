@@ -367,6 +367,51 @@ class TestInputIntegrity:
 # ---------------------------------------------------------------------------
 
 class TestActions:
+    @pytest.mark.parametrize("delay_ms, expected", [(1_000, "opened"), (3_000, "blocked")])
+    def test_quote_latency_counts_towards_deadline(self, world, delay_ms, expected):
+        clock = world["clock"]
+
+        class SlowHL(FakeHL):
+            def fetch_all_mids(self):
+                clock["t"] += delay_ms
+                return super().fetch_all_mids()
+
+        marin = FakeMarin(clock, responses=[make_marin_response({"BTC": "close", "ETH": "long"})],
+                          latency_ms=49_000)
+        engine = make_engine(world, hl=SlowHL(clock), marin=marin)
+        watch_once(world, engine)
+        ledger = world["ledger"]
+        ledger.open_position("M6", "BTC", "long", WATCH_T, 100.0)
+        clock["t"] = DECIDE_T  # 40 s after watch + 49 s model + quote latency
+        execution = engine.run_decision(kind="regular")["execution"]
+        assert execution["ETH"]["status"] == expected
+        assert execution["_meta"]["execution_ts_ms"] == clock["t"]
+        assert ledger.closed_trades("M6")[0]["exit_ts_ms"] == clock["t"]
+        entry = ledger.get_open_position("M6", "ETH")
+        if expected == "blocked":
+            assert execution["ETH"]["cause"] == "decision_late"
+            assert entry is None
+        else:
+            assert entry["entry_ts_ms"] == clock["t"]
+        engine.close()
+
+    def test_agent_close_preserves_latest_scan_gaps(self, world):
+        clock = world["clock"]
+        marin = FakeMarin(clock, responses=[make_marin_response({"BTC": "close"})])
+        engine = make_engine(world, marin=marin)
+        ledger = world["ledger"]
+        ledger.open_position("M6", "BTC", "long", T0 - 16 * MINUTE_MS, 100.0)
+        bot = world["bot"]
+        bot.execute("DELETE FROM candles_1m WHERE symbol='BTC' AND timestamp_ms>=?"
+                    " AND timestamp_ms<?", (T0 - 15 * MINUTE_MS, T0 - MINUTE_MS))
+        bot.commit()
+        clock["t"] = DECIDE_T
+        engine.run_decision(kind="regular")
+        trade = ledger.closed_trades("M6")[0]
+        assert trade["exit_reason"] == "agent"
+        assert (trade["missing_candles"], trade["data_gap_min"], trade["data_gap"]) == (14, 14, 1)
+        engine.close()
+
     def test_invalid_action_for_state_is_coerced_and_explained(self):
         positions = {c: None for c in COINS}
         out, causes = validate_m6_output(
@@ -606,6 +651,18 @@ class TestFailureAndBudgets:
 # ---------------------------------------------------------------------------
 
 class TestDryDetectorBenchmark:
+    def test_terminal_book_retries_missing_evidence_after_window(self, world):
+        engine = make_engine(world)
+        ledger = world["ledger"]
+        ledger.set_state("M6", "closed", "kill", verdict="KILL")
+        end = ms("2027-02-07T00:00:00Z")
+        engine.run_watch_cycle(end)
+        engine.run_watch_cycle(end + MINUTE_MS)
+        assert ledger.get_state("M6")["verdict"] == "KILL"
+        assert world["store"].meta_get("final_benchmark") is not None
+        assert ledger.connect().execute("SELECT COUNT(*) FROM lf_benchmarks").fetchone()[0] == 1
+        engine.close()
+
     def test_dry_without_m6_start_records_decision_but_opens_nothing(self, world):
         world["m6_start_path"].unlink()
         clock = world["clock"]

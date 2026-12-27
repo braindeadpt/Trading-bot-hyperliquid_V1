@@ -208,6 +208,9 @@ class M6Engine:
         state = st["state"]
         summary["state_in"] = state
         if state in ("closed", "inconclusive"):
+            # Retry missing evidence only. A terminal book stays terminal.
+            if self._ensure_window_benchmark(t):
+                summary["benchmark"] = True
             summary["skip"] = True
             return summary
         if self.infra.key_expired(t) and state in ("running", "maturing"):
@@ -263,11 +266,14 @@ class M6Engine:
 
         if state == "maturing" and not led.open_positions(MODEL):
             result = self._run_benchmark()
-            verdict = str((result or {}).get("verdict") or "INCONCLUSIVO")
-            if result is not None:
-                self.store.meta_set("final_benchmark",
-                                    json.dumps(result, ensure_ascii=False, default=str))
-                self.ledger.record_benchmark(MODEL, t, result)
+            if result is None:
+                summary["benchmark_pending"] = True
+                summary["state_out"] = state
+                return summary
+            verdict = str(result.get("verdict") or "INCONCLUSIVO")
+            self.store.meta_set("final_benchmark",
+                                json.dumps(result, ensure_ascii=False, default=str))
+            self.ledger.record_benchmark(MODEL, t, result)
             final = "inconclusive" if verdict == "INCONCLUSIVO" else "closed"
             led.set_state(MODEL, final, led.get_state(MODEL)["cause"], verdict=verdict)
             state = final
@@ -389,6 +395,9 @@ class M6Engine:
         mid_error: Optional[str] = None
         if actionable:
             mids, mid_error, _wire = self._fetch_execution_mids(now)
+            # The quote is executable only once allMids returns. Use that
+            # instant for the deadline, window, fills and funding alike.
+            now = int(self._now_ms())
         execution: Dict[str, Dict[str, Any]] = {}
         decision_late = (data_ts_ms is None
                          or int(now) - int(data_ts_ms) > DECISION_LATE_MS)
@@ -404,6 +413,12 @@ class M6Engine:
                 scan_closed = False
                 try:
                     scan_closed = bool(self.infra.evaluate_position(dict(pos), now, dry=False))
+                    if not scan_closed:
+                        # The scan writes lifetime gap counters to the ledger.
+                        # Never substitute a different position for this close.
+                        current = self.ledger.get_open_position(MODEL, coin)
+                        if current is not None and current["id"] == pos["id"]:
+                            pos = current
                 except Exception as exc:  # noqa: BLE001 — scan failure never blocks the close
                     logger.error("M6 pre-close exit scan failed for %s: %s: %s",
                                  coin, type(exc).__name__, exc)

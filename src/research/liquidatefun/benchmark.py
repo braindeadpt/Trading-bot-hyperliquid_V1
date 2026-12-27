@@ -325,17 +325,14 @@ class RandomBenchmark:
             int(entry_ts) + hold_ms + MINUTE_MS,
         )
         if event is None:
-            # Data ended before the replay could close. Keep the trade as a
-            # transparent cost-only zero move rather than inventing market PnL;
-            # the count is exported in the evidence payload.
-            exit_ts = int(entry_ts) + hold_ms
-            exit_fill = entry_fill
+            # There is no market exit to price. A synthetic flat fill would
+            # charge costs on an unknown move and bias both controls.
             diag["reason"] = "unresolved"
             diag["unresolved"] = True
-        else:
-            exit_ts = int(event.ts_ms) + MINUTE_MS
-            exit_fill = float(event.price)
-            diag["reason"] = event.reason
+            return None, diag
+        exit_ts = int(event.ts_ms) + MINUTE_MS
+        exit_fill = float(event.price)
+        diag["reason"] = event.reason
         funding, _n = _funding_usd(self.funding_source, trade["symbol"],
                                    side, int(entry_ts), exit_ts)
         pnl = (gross_pnl(side, qty, entry_fill, exit_fill)
@@ -557,6 +554,17 @@ class RandomBenchmark:
             verdict = "INCONCLUSIVO"
             cause = f"n_indep {n_indep} < {MIN_N_INDEP}"
         else:
+            # Evidence failures are retryable. Never persist them as a
+            # statistical verdict. F-08 still excludes unpriced B2 entries
+            # within a replica, but every requested replica must yield a PF.
+            for name, side in (("B1", b1), ("B2", b2)):
+                if (n_replicas <= 0 or side["n_replicas"] != n_replicas
+                        or side["n_unresolved_replays"]
+                        or (name == "B1" and side["exit_reasons"]["no_entry_price"])):
+                    raise ValueError(
+                        f"{model} {name} incomplete replay: "
+                        f"{side['n_replicas']}/{n_replicas} PFs, "
+                        f"exit counts={side['exit_reasons']}")
             beats = candidato_passes(real_pf, b1["p99"], b2["p95"])
             verdict = "CANDIDATO" if beats else "FAIL"
             cause = (f"real_pf {_fmt_pf(real_pf)} vs B1 p99 {_fmt_pf(b1['p99'])};"

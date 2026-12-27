@@ -89,6 +89,82 @@ def test_b2_random_timing_is_deterministic_and_defaults_to_1000_replicas(tmp_pat
     assert "random entry" in a["b2"]["method"]
 
 
+@pytest.mark.parametrize("bars", [0, 1])
+def test_incomplete_controls_never_publish_a_powered_verdict(tmp_path, bars):
+    from src.research.liquidatefun.benchmark import run_and_persist_benchmarks
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    write_book(ledger, "M1", 30)
+    bot = make_bot_db(tmp_path / "bot.db")
+    if bars:
+        insert_entry_proxy_candle(bot)
+    bot.close()
+    with pytest.raises(ValueError, match="incomplete replay"):
+        run_and_persist_benchmarks(
+            ledger, tmp_path / "recorder.db", tmp_path / "bot.db",
+            models=("M1",), start_path=tmp_path / "start.json", n_replicas=10)
+    assert ledger.latest_benchmark("M1") is None
+    ledger.close()
+
+
+def test_empty_b2_blocks_verdict_even_with_complete_b1(tmp_path, monkeypatch):
+    import random
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    write_book(ledger, "M1", 30)
+    bot = make_bot_db(tmp_path / "bot.db")
+    # All real entries can exit, but the first timing slot has no prior
+    # candle. Force that slot in B2 to exercise F-08 independently of B1.
+    insert_candles(bot, "BTC", T0, 7 * 24 * 60, drift=-0.001)
+    bot.close()
+    monkeypatch.setattr(random.Random, "choice", lambda self, seq: seq[0])
+    with pytest.raises(ValueError, match="B2 incomplete replay"):
+        RandomBenchmark(ledger, tmp_path / "bot.db").run("M1", n_replicas=3)
+    ledger.close()
+
+
+def test_missing_market_exit_has_no_synthetic_pnl(tmp_path):
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    write_book(ledger, "M1", 1)
+    out = RandomBenchmark(ledger, tmp_path / "bot.db").run("M1", n_replicas=3)
+    assert out["verdict"] == "INCONCLUSIVO"
+    assert out["b1"]["n_unresolved_replays"] == 3
+    assert out["b1"]["n_replicas"] == 0
+    assert out["b1"]["p99"] is None
+    ledger.close()
+
+
+def test_daemon_retries_after_backfill_without_changing_trades(tmp_path):
+    import json
+    from src.research.liquidatefun.daemon import PaperDaemon
+
+    start = tmp_path / "start.json"
+    start.write_text(json.dumps({"start_date": "2026-12-19", "amendment_commit": "abc",
+                                 "window_end": "2026-12-26"}), encoding="utf-8")
+    ledger = PaperLedger(tmp_path / "paper.db")
+    write_book(ledger, "M1", 30)
+    original = ledger.closed_trades("M1")
+    bot = make_bot_db(tmp_path / "bot.db")
+    daemon = PaperDaemon(ledger, models=("M1",), start_path=start,
+                         bot_db=tmp_path / "bot.db", recorder_db=tmp_path / "recorder.db")
+    end = ms("2026-12-26T00:00:00Z")
+    try:
+        assert not daemon._ensure_window_benchmark("M1", end)
+        assert ledger.latest_benchmark("M1") is None
+        insert_candles(bot, "BTC", T0 - MINUTE_MS, 7 * 24 * 60, drift=-0.001)
+        assert daemon._ensure_window_benchmark("M1", end + MINUTE_MS)
+        assert not daemon._ensure_window_benchmark("M1", end + 2 * MINUTE_MS)
+        assert ledger.latest_benchmark("M1")["verdict"] == "FAIL"
+        assert ledger.closed_trades("M1") == original
+    finally:
+        bot.close()
+        daemon.close()
+        ledger.close()
+
+
 def test_valid_entry_slots_use_each_models_cadence():
     from src.research.liquidatefun.benchmark import valid_entry_slots
 

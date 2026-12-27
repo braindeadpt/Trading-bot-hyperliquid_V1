@@ -1098,6 +1098,15 @@ class TestBenchmark:
             ledger.close_position(pos, start + i * 5 * HOUR_MS + 2 * HOUR_MS,
                                   exit_price, "time", 0.0, [], 0)
 
+    def test_maturity_waits_for_replay_data(self, harness, tmp_path):
+        ledger = harness["ledger"]
+        self._book(ledger, 30, 5.0)
+        ledger.set_state("M5", "maturing", "maturity_90d")
+        harness["engine"].run_cycle(T0 + 8 * 24 * HOUR_MS)
+        assert ledger.get_state("M5")["state"] == "maturing"
+        assert ledger.latest_benchmark("M5") is None
+        assert harness["store"].meta_get("final_benchmark") is None
+
     def test_inconclusivo_below_30(self, harness, tmp_path):
         from src.research.liquidatefun.m5.benchmark import RandomBenchmark
         ledger = harness["ledger"]
@@ -1111,6 +1120,7 @@ class TestBenchmark:
         """Same book -> same distribution. The seed is content-derived."""
         from src.research.liquidatefun.m5.benchmark import RandomBenchmark
         ledger = harness["ledger"]
+        insert_candles(harness["bot"], "BTC", T0 - MINUTE_MS, 50 * 60)
         self._book(ledger, 10, 5.0)
         bench = RandomBenchmark(ledger, tmp_path / "bot.db")
         a = bench.run("M5")
@@ -1122,6 +1132,7 @@ class TestBenchmark:
         """A losing book with n_indep >= 30 is FAIL, never CANDIDATO."""
         from src.research.liquidatefun.m5.benchmark import RandomBenchmark
         ledger = harness["ledger"]
+        insert_candles(harness["bot"], "BTC", T0 - MINUTE_MS, 175 * 60)
         self._book(ledger, 35, -8.0)  # uniformly losing
         bench = RandomBenchmark(ledger, tmp_path / "bot.db")
         out = bench.run("M5")
@@ -1137,8 +1148,7 @@ class TestBenchmark:
         bot = harness["bot"]
         ledger = harness["ledger"]
         # flat candles at 100 — replicas should net negative (costs only)
-        insert_candles(bot, "BTC", T0 - 10 * 24 * HOUR_MS, 10 * 24 * 60,
-                       base=100.0, drift=0.0)
+        insert_candles(bot, "BTC", T0 - MINUTE_MS, 15 * 60, base=100.0, drift=0.0)
         self._book(ledger, 3, 20.0)  # real book won — replicas don't care
         bench = RandomBenchmark(ledger, tmp_path / "bot.db")
         out = bench.run("M5")
