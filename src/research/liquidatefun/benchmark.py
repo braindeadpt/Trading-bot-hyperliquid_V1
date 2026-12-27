@@ -49,7 +49,9 @@ from .paper import (
     PaperLedger,
     canonical_candle_rows,
     entry_fill_price,
+    exit_fill_price,
     fee_usd,
+    first_scan_minute,
     gross_pnl,
     scan_exit,
     stop_price,
@@ -155,6 +157,19 @@ def m6_replica_hold_ms(trade: Dict[str, Any]) -> int:
     except (TypeError, ValueError):
         hold = 0
     return hold if hold > 0 else int(8 * HOUR_MS)
+
+
+def _agent_exit_mid(trade: Dict[str, Any]) -> Optional[float]:
+    """Observed M6 close quote, before the original side's slippage."""
+    try:
+        detail = json.loads(trade.get("detail_json") or "{}")
+        value = detail.get("execution_mid") if isinstance(detail, dict) else None
+        if isinstance(value, bool):
+            return None
+        mid = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return mid if math.isfinite(mid) and mid > 0 else None
 
 
 def _trade_exit_params(trade: Dict[str, Any], model: Optional[str] = None) -> Tuple[float, float, int]:
@@ -294,7 +309,7 @@ class RandomBenchmark:
                      entry_mid: Optional[float],
                      series: Tuple[List[int], List[float], List[float], List[float]],
                      entry_price_fallback: bool = False,
-                     model: Optional[str] = None
+                     model: Optional[str] = None, *, fixed_timing: bool = False
                      ) -> Tuple[Optional[float], Dict[str, Any]]:
         """Replay one replica trade through the ledger's own exit function.
 
@@ -310,29 +325,39 @@ class RandomBenchmark:
         entry_fill = entry_fill_price(float(entry_mid), side)
         qty = NOTIONAL_USD / entry_fill
         sl_pct, tp_pct, hold_ms = _trade_exit_params(trade, model=model)
-        scan_position = {
-            "entry_ts_ms": int(entry_ts),
-            "side": side,
-            "sl_price": stop_price(entry_fill, side, sl_pct),
-            "tp_price": take_profit_price(entry_fill, side, tp_pct),
-            "hold_ms": hold_ms,
-        }
-        # ``now`` only needs to be beyond the maximum possible close minute;
-        # the scan itself stops at SL/TP or at the hold deadline.
-        event, _missing, _max_gap = scan_exit(
-            scan_position,
-            self._scan_candles(series, int(entry_ts)),
-            int(entry_ts) + hold_ms + MINUTE_MS,
-        )
-        if event is None:
-            # There is no market exit to price. A synthetic flat fill would
-            # charge costs on an unknown move and bias both controls.
-            diag["reason"] = "unresolved"
-            diag["unresolved"] = True
-            return None, diag
-        exit_ts = int(event.ts_ms) + MINUTE_MS
-        exit_fill = float(event.price)
-        diag["reason"] = event.reason
+        if (fixed_timing and model == "M6" and trade.get("exit_reason") == "agent"
+                and int(trade["exit_ts_ms"]) < first_scan_minute(entry_ts) + MINUTE_MS):
+            # B1 keeps the actual timing. No complete candle was eligible
+            # before this close. B2 must never borrow the real exit quote.
+            exit_ts = int(trade["exit_ts_ms"])
+            mid = _agent_exit_mid(trade)
+            if mid is None or exit_ts < entry_ts:
+                diag.update(reason="unresolved", unresolved=True)
+                return None, diag
+            exit_fill = exit_fill_price(mid, side)
+            diag["reason"] = "agent"
+        else:
+            scan_position = {
+                "entry_ts_ms": int(entry_ts),
+                "side": side,
+                "sl_price": stop_price(entry_fill, side, sl_pct),
+                "tp_price": take_profit_price(entry_fill, side, tp_pct),
+                "hold_ms": hold_ms,
+            }
+            # ``now`` only needs to be beyond the maximum possible close minute;
+            # the scan itself stops at SL/TP or at the hold deadline.
+            event, _missing, _max_gap = scan_exit(
+                scan_position,
+                self._scan_candles(series, int(entry_ts)),
+                int(entry_ts) + hold_ms + MINUTE_MS,
+            )
+            if event is None:
+                # A synthetic flat fill would charge costs on an unknown move.
+                diag.update(reason="unresolved", unresolved=True)
+                return None, diag
+            exit_ts = int(event.ts_ms) + MINUTE_MS
+            exit_fill = float(event.price)
+            diag["reason"] = event.reason
         funding, _n = _funding_usd(self.funding_source, trade["symbol"],
                                    side, int(entry_ts), exit_ts)
         pnl = (gross_pnl(side, qty, entry_fill, exit_fill)
@@ -382,6 +407,8 @@ class RandomBenchmark:
         replica_pfs: List[float] = []
         diag = {"n_entry_price_fallback": 0, "n_unresolved_replays": 0,
                 "exit_reasons": _exit_reason_counts()}
+        if model == "M6":
+            diag["exit_reasons"]["agent"] = 0
         for replica_i in range(n_replicas):
             rng = random.Random(seed + replica_i)
             pnls: List[float] = []
@@ -394,7 +421,7 @@ class RandomBenchmark:
                 series = candles.get(t["symbol"], ([], [], [], []))
                 pnl, d = self._replica_pnl(
                     t, side, int(t["entry_ts_ms"]), entry_mid, series,
-                    model=model)
+                    model=model, fixed_timing=True)
                 if d["entry_price_fallback"]:
                     diag["n_entry_price_fallback"] += 1
                 if d["unresolved"]:
@@ -526,6 +553,9 @@ class RandomBenchmark:
                       " (SL wins same-minute ties); frozen §3 costs + real"
                       " funding recomputed per replica",
         }
+        if model == "M6":
+            b1["method"] += ("; agent exits before the first eligible candle closes"
+                             " use the recorded execution mid at the actual exit time")
         b2 = {
             "p99": _nearest_rank_pct(b2_pfs, 99),
             "p95": _nearest_rank_pct(b2_pfs, 95),

@@ -395,6 +395,28 @@ class TestActions:
             assert entry["entry_ts_ms"] == clock["t"]
         engine.close()
 
+    def test_quote_on_deadline_survives_slow_request_log(self, world, monkeypatch):
+        clock = world["clock"]
+        marin = FakeMarin(clock, responses=[make_marin_response({"BTC": "long"})],
+                          latency_ms=50_000)
+        engine = make_engine(world, marin=marin)
+        watch_once(world, engine)
+        record = world["store"].record_hl_request
+
+        def slow_record(ts, endpoint, *args, **kwargs):
+            if endpoint == "allMids":
+                clock["t"] += 2
+            return record(ts, endpoint, *args, **kwargs)
+
+        monkeypatch.setattr(world["store"], "record_hl_request", slow_record)
+        clock["t"] = DECIDE_T
+        execution = engine.run_decision(kind="regular")["execution"]
+        assert clock["t"] == WATCH_T + 90_002
+        assert execution["BTC"]["status"] == "opened"
+        assert execution["_meta"]["execution_ts_ms"] == WATCH_T + 90_000
+        assert world["ledger"].get_open_position("M6", "BTC")["entry_ts_ms"] == WATCH_T + 90_000
+        engine.close()
+
     def test_quote_timeout_still_advances_execution_clock(self, world):
         clock = world["clock"]
 

@@ -155,6 +155,49 @@ def test_b2_excludes_missing_entries_but_requires_every_replica_pf(
     ledger.close()
 
 
+def test_m6_b1_same_minute_agent_close_uses_observed_mid_only(tmp_path):
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+    from src.research.liquidatefun.paper import exit_fill_price
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    bot = make_bot_db(tmp_path / "bot.db")
+    insert_candles(bot, "BTC", T0 - MINUTE_MS, 31 * 60)
+    bot.close()
+    for i in range(30):
+        entry = T0 + i * HOUR_MS + 10_000
+        ledger.open_position("M6", "BTC", "long", entry, 100.0, hold_hours=8)
+        pos = ledger.get_open_position("M6", "BTC")
+        ledger.close_position(pos, entry + 20_000, exit_fill_price(101.0, "long"),
+                              "agent", 0.0, [], 0, detail={"execution_mid": 101.0})
+
+    result = RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=5)
+    assert result["n_indep"] == 30
+    assert result["b1"]["n_replicas"] == result["b2"]["n_replicas"] == 5
+    assert result["b1"]["exit_reasons"]["agent"] == 150
+    assert result["b1"]["p99"] > 0  # randomized longs gain at 101, shorts lose
+    assert result["b2"]["exit_reasons"]["time"] == 150
+    assert result["b2"]["p95"] == 0  # B2 uses only its own flat market
+    ledger.close()
+
+
+@pytest.mark.parametrize("detail", ["{}", "bad-json", '{"execution_mid":-1}', '{"execution_mid":NaN}'])
+def test_m6_b1_same_minute_agent_close_requires_valid_observed_mid(tmp_path, detail):
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    bench = RandomBenchmark(ledger, tmp_path / "bot.db")
+    # Even an entry on a minute boundary cannot use the candle closing
+    # 40 seconds after the agent exited, or the real side's slipped fill.
+    trade = {"symbol": "BTC", "entry_ts_ms": T0, "entry_mid": 100.0,
+             "side": "long", "entry_price": 100.02, "exit_reason": "agent",
+             "exit_ts_ms": T0 + 20_000, "exit_price": 101.0, "detail_json": detail}
+    candles = {"BTC": ([T0], [120.0], [80.0], [110.0])}
+    pfs, diag = bench._b1_replicas("M6", [trade], candles, seed=1, n_replicas=2)
+    assert pfs == []
+    assert diag["n_unresolved_replays"] == 2
+    ledger.close()
+
+
 def test_missing_market_exit_has_no_synthetic_pnl(tmp_path):
     from src.research.liquidatefun.benchmark import RandomBenchmark
 

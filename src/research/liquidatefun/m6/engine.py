@@ -346,23 +346,28 @@ class M6Engine:
         return int(row["n"] or 0)
 
     def _fetch_execution_mids(self, ts_ms: int) -> Tuple[Dict[str, float], Optional[str], int]:
+        """Return prices, error and the response instant before SQLite logging."""
+        received_ms = None
         try:
             payload, wire_bytes = self.hl_client.fetch_all_mids()
+            received_ms = int(self._now_ms())
             self.store.record_hl_request(ts_ms, "allMids", None, "ok",
                                          wire_bytes, ALLMIDS_WEIGHT)
         except Exception as exc:  # noqa: BLE001
+            if received_ms is None:
+                received_ms = int(self._now_ms())
             self.store.record_hl_request(ts_ms, "allMids", None, "error",
                                          0, ALLMIDS_WEIGHT, type(exc).__name__)
-            return {}, type(exc).__name__, 0
+            return {}, type(exc).__name__, received_ms
         if not isinstance(payload, dict):
-            return {}, "payload_not_dict", wire_bytes
+            return {}, "payload_not_dict", received_ms
         out: Dict[str, float] = {}
         for coin in COINS:
             try:
                 out[coin] = float(payload[coin])
             except (KeyError, TypeError, ValueError):
                 continue
-        return out, None, wire_bytes
+        return out, None, received_ms
 
     def _opening_block_cause(self, coin: str, now: int, dry: bool,
                              decision_late: bool) -> Optional[str]:
@@ -394,10 +399,7 @@ class M6Engine:
         mids: Dict[str, float] = {}
         mid_error: Optional[str] = None
         if actionable:
-            mids, mid_error, _wire = self._fetch_execution_mids(now)
-            # The quote is executable only once allMids returns. Use that
-            # instant for the deadline, window, fills and funding alike.
-            now = int(self._now_ms())
+            mids, mid_error, now = self._fetch_execution_mids(now)
         execution: Dict[str, Dict[str, Any]] = {}
         decision_late = (data_ts_ms is None
                          or int(now) - int(data_ts_ms) > DECISION_LATE_MS)
