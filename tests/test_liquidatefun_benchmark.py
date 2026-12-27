@@ -124,6 +124,37 @@ def test_empty_b2_blocks_verdict_even_with_complete_b1(tmp_path, monkeypatch):
     ledger.close()
 
 
+@pytest.mark.parametrize("unpriced_per_replica", [(1, 1), (30, 0)])
+def test_b2_excludes_missing_entries_but_requires_every_replica_pf(
+        tmp_path, monkeypatch, unpriced_per_replica):
+    import random
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    write_book(ledger, "M1", 30)
+    bot = make_bot_db(tmp_path / "bot.db")
+    insert_candles(bot, "BTC", T0, 7 * 24 * 60, drift=-0.001)
+    bot.close()
+    # Slot 0 has no prior close. Slot 1 has one. B1 only draws directions.
+    slots = iter([int(i >= count) for count in unpriced_per_replica for i in range(30)])
+
+    def choose(_rng, options):
+        return options[next(slots)] if options[0] == T0 else options[0]
+
+    monkeypatch.setattr(random.Random, "choice", choose)
+    bench = RandomBenchmark(ledger, tmp_path / "bot.db")
+    if 30 in unpriced_per_replica:
+        with pytest.raises(ValueError, match="B2 incomplete replay: 1/2 PFs"):
+            bench.run("M1", n_replicas=2)
+    else:
+        result = bench.run("M1", n_replicas=2)
+        assert result["b2"]["exit_reasons"]["no_entry_price"] == 2
+        assert result["b2"]["n_replicas"] == 2
+        assert result["b2"]["p95"] is not None
+        assert result["verdict"] == "FAIL"
+    ledger.close()
+
+
 def test_missing_market_exit_has_no_synthetic_pnl(tmp_path):
     from src.research.liquidatefun.benchmark import RandomBenchmark
 

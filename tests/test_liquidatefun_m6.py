@@ -395,7 +395,30 @@ class TestActions:
             assert entry["entry_ts_ms"] == clock["t"]
         engine.close()
 
-    def test_agent_close_preserves_latest_scan_gaps(self, world):
+    def test_quote_timeout_still_advances_execution_clock(self, world):
+        clock = world["clock"]
+
+        class TimeoutHL(FakeHL):
+            def fetch_all_mids(self):
+                clock["t"] += 3_000
+                raise TimeoutError
+
+        marin = FakeMarin(clock, responses=[make_marin_response({"ETH": "long"})],
+                          latency_ms=49_000)
+        engine = make_engine(world, hl=TimeoutHL(clock), marin=marin)
+        watch_once(world, engine)
+        clock["t"] = DECIDE_T
+        execution = engine.run_decision(kind="regular")["execution"]
+        meta = execution["_meta"]
+        assert meta["mid_error"] == "TimeoutError"
+        assert meta["execution_ts_ms"] == WATCH_T + 92_000
+        assert meta["decision_late"] is True
+        assert execution["ETH"]["cause"] == "decision_late"
+        assert world["ledger"].get_open_position("M6", "ETH") is None
+        engine.close()
+
+    @pytest.mark.parametrize("reason", ["agent", "sl"])
+    def test_agent_close_preserves_latest_scan_gaps(self, world, reason):
         clock = world["clock"]
         marin = FakeMarin(clock, responses=[make_marin_response({"BTC": "close"})])
         engine = make_engine(world, marin=marin)
@@ -405,10 +428,13 @@ class TestActions:
         bot.execute("DELETE FROM candles_1m WHERE symbol='BTC' AND timestamp_ms>=?"
                     " AND timestamp_ms<?", (T0 - 15 * MINUTE_MS, T0 - MINUTE_MS))
         bot.commit()
+        if reason == "sl":
+            insert_candle(bot, "BTC", T0 - MINUTE_MS, low=90.0)
         clock["t"] = DECIDE_T
-        engine.run_decision(kind="regular")
-        trade = ledger.closed_trades("M6")[0]
-        assert trade["exit_reason"] == "agent"
+        execution = engine.run_decision(kind="regular")["execution"]
+        assert execution["BTC"]["status"] == ("scan_closed" if reason == "sl" else "closed")
+        trade, = ledger.closed_trades("M6")
+        assert trade["exit_reason"] == reason
         assert (trade["missing_candles"], trade["data_gap_min"], trade["data_gap"]) == (14, 14, 1)
         engine.close()
 
