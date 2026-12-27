@@ -2758,6 +2758,7 @@ function renderLiquidateFunModels(d) {
         if (r.state === "stale") return { txt: `${name} parado — ${r.state_detail || "sem escritas"}`, warn: false };
         const f = r.failing;
         if (!f) return null;
+        if (f.error) return { txt: `${name} — ${f.error}`, warn: true };
         return { txt: `${name} sem decidir há ${_fmtAgeMs(d.generated_ms - f.since_ms)} (${f.rounds} rondas, ${f.coins.join("/")})`
             + (f.cause ? ` — ${f.cause}` : ""), warn: true };
     }).filter(Boolean);
@@ -2836,7 +2837,8 @@ function renderLiquidateFunModels(d) {
         const warnPills = [];
         if ((dg.trades_with_data_gap || 0) > 0) warnPills.push(`<span class="lfm-warn" title="trades com data_gap ${dg.trades_with_data_gap}/${dg.total_trades} · máx ${dg.max_gap_min}m">data_gap ${dg.trades_with_data_gap}</span>`);
 
-        if (r.failing) warnPills.push(`<span class="lfm-warn" title="${_lfmEsc(r.failing.cause || "")}">sem decidir · ${r.failing.rounds} rondas</span>`);
+        if (r.failing && r.failing.error) warnPills.push(`<span class="lfm-warn">${_lfmEsc(r.failing.error)}</span>`);
+        else if (r.failing) warnPills.push(`<span class="lfm-warn" title="${_lfmEsc(r.failing.cause || "")}">sem decidir · ${r.failing.rounds} rondas</span>`);
 
         const warnTxt = warnPills.join("");
 
@@ -2964,7 +2966,9 @@ function renderLiquidateFunModels(d) {
                 : '<span class="tiny dim">sem eventos hoje</span>';
             const dryTxt = m6.dry === true ? '<span class="lfm-warn">dry — sem m6_start.json válido</span>' : "";
             const og = m6.by_origin;
-            const ogTxt = og
+            const ogTxt = og && og.error
+                ? `<span class="lfm-warn">${_lfmEsc(og.error)}</span>`
+                : og
                 ? [["regular", "periódicas"], ["event", "eventos"], ["unknown", "sem origem"]]
                     .filter(([k]) => og[k] && (og[k].n || k !== "unknown"))
                     .map(([k, label]) => `${label} ${og[k].n} trades · ${_fmtNet(og[k].net_usd, "usd")}`

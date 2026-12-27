@@ -89,6 +89,11 @@ def test_dry_rows_and_bad_detail_never_break_the_streak(con):
     assert pt._lf_failing_streak(con, "M4", NOW)["cause"] == "agent_not_decided"
 
 
+def test_unreadable_decisions_are_never_reported_as_healthy(con):
+    con.execute("DROP TABLE lf_decisions")
+    assert "error" in pt._lf_failing_streak(con, "M4", NOW)
+
+
 @pytest.mark.parametrize("side", ["long", "short"])
 def test_costs_reconstruct_the_mid_to_mid_result(tmp_path, side):
     ledger = PaperLedger(tmp_path / "paper.db")
@@ -139,6 +144,13 @@ def test_m6_split_uses_the_exact_position_id(con, tmp_path, monkeypatch):
 def test_m6_split_is_absent_without_m6_db(con, tmp_path, monkeypatch):
     monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
     assert pt._lf_m6_by_origin(con, []) is None
+
+
+def test_m6_split_names_a_read_error(con, tmp_path, monkeypatch):
+    monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
+    (tmp_path / "m6").mkdir()
+    sqlite3.connect(tmp_path / "m6" / "m6.db").close()  # table missing
+    assert "error" in pt._lf_m6_by_origin(con, [{"position_id": 1, "pnl_net_usd": 1.0}])
 
 
 def test_payload_carries_the_new_fields(tmp_path, monkeypatch):

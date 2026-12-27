@@ -1847,6 +1847,8 @@ def _lf_failing_streak(con: sqlite3.Connection, model: str,
                        now_ms: int) -> Optional[Dict[str, Any]]:
     """Current run of ``not_decided`` rounds, or None when healthy.
 
+    An unreadable table is ``{"error": ...}`` — never reported as healthy.
+
     Tracked per coin, so one coin failing for hours is not hidden by the
     others deciding. Read-only; never changes what a model does.
     """
@@ -1856,8 +1858,9 @@ def _lf_failing_streak(con: sqlite3.Connection, model: str,
             " WHERE model=? AND dry=0 AND ts_ms BETWEEN ? AND ?"
             " ORDER BY ts_ms DESC, id DESC",
             (model, now_ms - _LF_FAIL_LOOKBACK_MS, now_ms)).fetchall()
-    except sqlite3.Error:
-        return None
+    except sqlite3.Error as exc:
+        logger.warning("%s decision health unreadable: %s", model, exc)
+        return {"error": "decisões ilegíveis"}
     recovered: set = set()
     streaks: Dict[str, Dict[str, Any]] = {}
     for r in rows:
@@ -1935,9 +1938,10 @@ def _lf_m6_by_origin(con: sqlite3.Connection,
     never guessed by proximity. Diagnostic only: the split was chosen after
     seeing the data.
     """
-    m6_con = _ro(_LF_DIR / "m6" / "m6.db")
+    m6_path = _LF_DIR / "m6" / "m6.db"
+    m6_con = _ro(m6_path)
     if m6_con is None:
-        return None
+        return {"error": "m6.db ilegível"} if m6_path.exists() else None
     kinds: Dict[int, str] = {}
     try:
         kind_at = {int(r["ts_ms"]): str(r["kind"]) for r in m6_con.execute(
@@ -1951,8 +1955,9 @@ def _lf_m6_by_origin(con: sqlite3.Connection,
             except (json.JSONDecodeError, AttributeError, KeyError, TypeError, ValueError):
                 continue
             kinds[position_id] = kind_at.get(int(r["ts_ms"]), "unknown")
-    except sqlite3.Error:
-        return None
+    except sqlite3.Error as exc:
+        logger.warning("m6 origin split unreadable: %s", exc)
+        return {"error": "origem ilegível"}
     finally:
         m6_con.close()
     groups: Dict[str, List[Dict[str, Any]]] = {"regular": [], "event": [], "unknown": []}
