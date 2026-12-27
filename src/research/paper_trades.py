@@ -1927,16 +1927,71 @@ def _lf_costs(trades: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     }
 
 
-def _lf_m6_by_origin(con: sqlite3.Connection,
-                     trades: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+# Minutes between decision rounds. Every running model writes a row per coin
+# on each round, also when it does not enter. M5 follows its active spec.
+_LF_DECISION_CADENCE_MIN = {"M1": 5, "M2": 5, "M3": 60, "M4": 15, "M6": 5}
+
+
+def _lf_decision_gap(con: sqlite3.Connection, model: str, now_ms: int,
+                     cadence_min: Optional[int],
+                     running_since_ms: Optional[int]) -> Optional[Dict[str, Any]]:
+    """Missing decision rounds, or None while the model keeps its rhythm.
+
+    NAV and position writes do not count: M6's minute vigil keeps marking the
+    book after its decision loop dies. For M6 only ``regular`` decisions
+    count — events are irregular and may outlive the periodic loop. A round
+    that ran and failed is ``_lf_failing_streak``'s business.
+    """
+    if not cadence_min:
+        return None
+    try:
+        if model == "M6":
+            m6_path = _LF_DIR / "m6" / "m6.db"
+            m6_con = _ro(m6_path)
+            if m6_con is None:
+                return {"error": "m6.db ilegível"} if m6_path.exists() else None
+            try:
+                row = m6_con.execute(
+                    "SELECT MAX(ts_ms) FROM lf_m6_decisions"
+                    " WHERE kind='regular' AND ts_ms<=?", (now_ms,)).fetchone()
+            finally:
+                m6_con.close()
+        else:
+            row = con.execute(
+                "SELECT MAX(ts_ms) FROM lf_decisions"
+                " WHERE model=? AND dry=0 AND ts_ms<=?", (model, now_ms)).fetchone()
+    except sqlite3.Error as exc:
+        logger.warning("%s decision rhythm unreadable: %s", model, exc)
+        return {"error": "decisões ilegíveis"}
+    # a model that just started has no rounds yet: count from its start
+    since = max(int(row[0] or 0), int(running_since_ms or 0))
+    # more than two missed rounds, never under 30 minutes
+    tolerance_ms = max(_LF_FAIL_MIN_MS, int(2.5 * cadence_min * 60_000))
+    if not since or now_ms - since <= tolerance_ms:
+        return None
+    return {"since_ms": since, "cadence_min": int(cadence_min)}
+
+
+def _lf_group_stats(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Closed-trade stats of one diagnostic group; honest nulls when empty."""
+    out: Dict[str, Any] = {
+        "n": len(trades), "wr": _wr([float(t["pnl_net_usd"]) for t in trades]),
+        "pf": _lf_pf_rows(trades), "before_costs_usd": None, "costs_usd": None,
+        "net_usd": None, "net_per_trade_usd": None}
+    costs = _lf_costs(trades)
+    if costs:
+        out.update({k: costs[k] for k in ("before_costs_usd", "costs_usd", "net_usd")})
+        out["net_per_trade_usd"] = round(costs["net_usd"] / len(trades), 6)
+    return out
+
+
+def _lf_m6_by_origin(trades: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """M6 closed trades split by the decision that opened them.
 
-    The opening row in ``lf_decisions`` carries the exact ``position_id``;
-    m6.db gives the kind of the decision at that same instant. Only the small
-    leading columns of ``lf_m6_decisions`` are read — its rows hold ~25 KB of
-    compressed input each. A trade without a match lands in ``unknown``,
-    never guessed by proximity. Diagnostic only: the split was chosen after
-    seeing the data.
+    Joined on the ``position_id`` in the opening decision's own
+    ``execution_json`` — never on time. No match, unusable JSON or a position
+    claimed by two kinds lands in ``unknown``. Diagnostic only: the split was
+    chosen after seeing the data.
     """
     m6_path = _LF_DIR / "m6" / "m6.db"
     m6_con = _ro(m6_path)
@@ -1944,31 +1999,99 @@ def _lf_m6_by_origin(con: sqlite3.Connection,
         return {"error": "m6.db ilegível"} if m6_path.exists() else None
     kinds: Dict[int, str] = {}
     try:
-        kind_at = {int(r["ts_ms"]): str(r["kind"]) for r in m6_con.execute(
-            "SELECT ts_ms, kind FROM lf_m6_decisions").fetchall()}
-        for r in con.execute(
-                "SELECT ts_ms, detail_json FROM lf_decisions WHERE model='M6'"
-                " AND dry=0 AND decision IN ('long','short')").fetchall():
-            try:
-                execution = json.loads(r["detail_json"] or "{}").get("execution") or {}
-                position_id = int(execution["position_id"])
-            except (json.JSONDecodeError, AttributeError, KeyError, TypeError, ValueError):
-                continue
-            kinds[position_id] = kind_at.get(int(r["ts_ms"]), "unknown")
+        rows = m6_con.execute(
+            "SELECT kind, execution_json FROM lf_m6_decisions"
+            " WHERE execution_json LIKE '%position_id%'").fetchall()
     except sqlite3.Error as exc:
         logger.warning("m6 origin split unreadable: %s", exc)
         return {"error": "origem ilegível"}
     finally:
         m6_con.close()
+    for r in rows:
+        try:
+            execution = json.loads(r["execution_json"])
+        except (json.JSONDecodeError, TypeError):
+            continue
+        for ex in execution.values() if isinstance(execution, dict) else ():
+            if not isinstance(ex, dict) or ex.get("status") != "opened":
+                continue
+            try:
+                position_id = int(ex["position_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            kind = str(r["kind"])
+            kinds[position_id] = (kind if kinds.get(position_id, kind) == kind
+                                  else "unknown")
     groups: Dict[str, List[Dict[str, Any]]] = {"regular": [], "event": [], "unknown": []}
     for t in trades:
         kind = kinds.get(int(t["position_id"]), "unknown")
         groups[kind if kind in groups else "unknown"].append(t)
-    return {k: {"n": len(ts),
-                "net_usd": round(sum(float(t["pnl_net_usd"]) for t in ts), 6),
-                "wr": _wr([float(t["pnl_net_usd"]) for t in ts]),
-                "pf": _lf_pf_rows(ts)}
+    return {k: _lf_group_stats(ts) for k, ts in groups.items()}
+
+
+# |signal| / θ at entry. Edges fixed on 2026-12-27 before looking at any
+# result by intensity — do not tune them to the outcomes.
+_LF_M1_INTENSITY = (("1x_1.5x", 1.0, 1.5), ("1.5x_2x", 1.5, 2.0),
+                    ("2x_plus", 2.0, float("inf")))
+
+
+def _lf_m1_by_intensity(con: sqlite3.Connection,
+                        trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """M1 closed trades by order-imbalance strength at the entry decision.
+
+    Uses the signal and θ recorded in the opening ``lf_decisions`` row (same
+    instant, coin and side). Anything else goes to ``unknown``.
+    """
+    ratio: Dict[Tuple[int, str, str], Optional[float]] = {}
+    try:
+        for r in con.execute(
+                "SELECT ts_ms, symbol, decision, signal, theta FROM lf_decisions"
+                " WHERE model='M1' AND dry=0 AND cause IS NULL"
+                " AND decision IN ('long','short')").fetchall():
+            key = (int(r["ts_ms"]), str(r["symbol"]), str(r["decision"]))
+            usable = key not in ratio and r["signal"] is not None and r["theta"]
+            ratio[key] = abs(float(r["signal"])) / float(r["theta"]) if usable else None
+    except sqlite3.Error as exc:
+        logger.warning("m1 intensity unreadable: %s", exc)
+        return {"error": "intensidade ilegível"}
+    groups: Dict[str, List[Dict[str, Any]]] = {b[0]: [] for b in _LF_M1_INTENSITY}
+    groups["unknown"] = []
+    for t in trades:
+        x = ratio.get((int(t["entry_ts_ms"]), str(t["symbol"]), str(t["side"])))
+        name = next((b[0] for b in _LF_M1_INTENSITY
+                     if x is not None and b[1] <= x < b[2]), "unknown")
+        groups[name].append(t)
+    return {k: {"all": _lf_group_stats(ts),
+                "long": _lf_group_stats([t for t in ts if t["side"] == "long"]),
+                "short": _lf_group_stats([t for t in ts if t["side"] == "short"])}
             for k, ts in groups.items()}
+
+
+def _lf_m4_direction(con: sqlite3.Connection, trades: List[Dict[str, Any]],
+                     positions: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """M4 long/short balance: what it decided and how each side did."""
+    counts = {k: 0 for k in ("long", "short", "hold", "no_entry", "not_decided")}
+    try:
+        for r in con.execute(
+                "SELECT decision, COUNT(*) n FROM lf_decisions"
+                " WHERE model='M4' AND dry=0 GROUP BY decision").fetchall():
+            counts[str(r["decision"])] = int(r["n"])
+    except sqlite3.Error as exc:
+        logger.warning("m4 direction unreadable: %s", exc)
+        return {"error": "decisões ilegíveis"}
+    total = sum(counts.values())
+    out: Dict[str, Any] = {
+        "decisions": {k: {"n": n, "pct": round(100.0 * n / total, 1) if total else None}
+                      for k, n in counts.items()},
+        "sides": {}}
+    for side in ("long", "short"):
+        ts = [t for t in trades if t["side"] == side]
+        n_open = sum(1 for p in positions if p["side"] == side)
+        out["sides"][side] = {
+            **_lf_group_stats(ts), "n_open": n_open, "n_opened": len(ts) + n_open,
+            "by_symbol": {c: _lf_group_stats([t for t in ts if t["symbol"] == c])
+                          for c in sorted({str(t["symbol"]) for t in ts})}}
+    return out
 
 
 def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
@@ -2213,6 +2336,7 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
         versions = sorted({str(t.get("agent_version") or "sem versão")
                            for t in trades})
         agent["trade_versions"] = versions
+        agent["direction"] = _lf_m4_direction(con, trades, positions)
         card["agent"] = agent
     if model == "M5":
         versions = sorted({str(t.get("agent_version") or "sem versão")[:12]
@@ -2225,8 +2349,19 @@ def _lf_model_row(con: sqlite3.Connection, model: str, now_ms: int,
                            for t in trades})
         m6 = _lf_m6_stats(now_ms)
         m6["trade_versions"] = versions
-        m6["by_origin"] = _lf_m6_by_origin(con, trades)
+        m6["by_origin"] = _lf_m6_by_origin(trades)
         card["m6"] = m6
+    if model == "M1":
+        card["by_intensity"] = _lf_m1_by_intensity(con, trades)
+    # only while rounds are due: not stale (already flagged), dry, awaiting θ,
+    # maturing/closing, or past the end of the window
+    window_over = window["window_end_ms"] is not None and now_ms >= window["window_end_ms"]
+    due = (state == "running" and raw_state == "running" and not window_over
+           and not (model == "M6" and card["m6"].get("dry") is not False))
+    cadence = (((card["m5"].get("spec") or {}).get("cadence_minutes"))
+               if model == "M5" else _LF_DECISION_CADENCE_MIN.get(model))
+    card["decision_gap"] = (_lf_decision_gap(con, model, now_ms, cadence,
+                                             st.get("since_ms")) if due else None)
     _mark_apy_reliability(card)
     return card
 

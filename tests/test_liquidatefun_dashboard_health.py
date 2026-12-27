@@ -118,39 +118,183 @@ def test_costs_are_absent_without_trades():
     assert pt._lf_costs([]) is None
 
 
-def test_m6_split_uses_the_exact_position_id(con, tmp_path, monkeypatch):
+# -- decision rhythm: NAV writes are not proof that a model still decides ----
+
+def make_m6_db(tmp_path, monkeypatch, rows):
+    """rows: (ts_ms, kind, execution)."""
     monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
     (tmp_path / "m6").mkdir()
     m6 = sqlite3.connect(tmp_path / "m6" / "m6.db")
-    m6.execute("CREATE TABLE lf_m6_decisions (ts_ms INTEGER, kind TEXT)")
-    # an event decision one second after a regular one: proximity would mix them
-    m6.executemany("INSERT INTO lf_m6_decisions VALUES (?,?)",
-                   [(NOW, "regular"), (NOW + 1000, "event")])
+    m6.execute("CREATE TABLE lf_m6_decisions (ts_ms INTEGER, kind TEXT,"
+               " execution_json TEXT)")
+    m6.executemany("INSERT INTO lf_m6_decisions VALUES (?,?,?)", [
+        (ts, kind, ex if ex is None or isinstance(ex, str) else json.dumps(ex))
+        for ts, kind, ex in rows])
     m6.commit()
     m6.close()
-    for ts, coin, pid in ((NOW, "BTC", 1), (NOW + 1000, "ETH", 2)):
-        decide(con, ts, coin, "long", model="M6",
-               detail={"execution": {"status": "opened", "position_id": pid}})
-    decide(con, NOW, "SOL", "short", model="M6", detail={"execution": None})
-    out = pt._lf_m6_by_origin(con, [
-        {"position_id": 1, "pnl_net_usd": -2.0},
-        {"position_id": 2, "pnl_net_usd": 5.0},
-        {"position_id": 99, "pnl_net_usd": 1.0}])
-    assert (out["regular"]["n"], out["regular"]["net_usd"]) == (1, -2.0)
+
+
+def m6_gap(con):
+    return pt._lf_decision_gap(con, "M6", NOW, 5, None)
+
+
+def test_m6_events_do_not_hide_a_stopped_periodic_loop(con, tmp_path, monkeypatch):
+    last = NOW - 60 * MINUTE_MS
+    make_m6_db(tmp_path, monkeypatch, [
+        (last, "regular", None), (NOW - MINUTE_MS, "event", None)])
+    decide(con, NOW - MINUTE_MS, "BTC", "no_entry", model="M6")
+    assert m6_gap(con) == {"since_ms": last, "cadence_min": 5}
+
+
+def test_m6_recovers_with_the_next_periodic_round(con, tmp_path, monkeypatch):
+    make_m6_db(tmp_path, monkeypatch, [
+        (NOW - 90 * MINUTE_MS, "regular", None), (NOW - 4 * MINUTE_MS, "regular", None)])
+    assert m6_gap(con) is None
+
+
+@pytest.mark.parametrize("cadence,age_min,alerts", [
+    (5, 30, False), (5, 31, True),
+    (15, 30, False), (15, 38, True),       # one missed M4 round is normal
+    (60, 61, False), (60, 151, True),      # hourly M3/M5
+    (None, 9999, False),                   # M5 without an active spec
+])
+def test_tolerance_follows_each_models_cadence(con, cadence, age_min, alerts):
+    decide(con, NOW - age_min * MINUTE_MS, "BTC", "no_entry", model="M3")
+    assert (pt._lf_decision_gap(con, "M3", NOW, cadence, None) is not None) is alerts
+
+
+def test_new_model_is_measured_from_its_start(con):
+    assert pt._lf_decision_gap(con, "M1", NOW, 5, NOW - 10 * MINUTE_MS) is None
+    assert pt._lf_decision_gap(con, "M1", NOW, 5, NOW - 40 * MINUTE_MS) is not None
+
+
+@pytest.fixture
+def live_card(tmp_path, monkeypatch):
+    """Full payload: running M6 with fresh NAV and a stopped decision loop."""
+    make_m6_db(tmp_path, monkeypatch, [(NOW - 60 * MINUTE_MS, "regular", None)])
+    monkeypatch.setattr("src.research.liquidatefun.m6.engine.m6_started",
+                        lambda *a, **k: True)
+    monkeypatch.setattr("src.research.liquidatefun.models.experiment_started",
+                        lambda *a, **k: True)
+
+    def build(state="running"):
+        c = sqlite3.connect(tmp_path / "paper.db")
+        c.executescript(_SCHEMA)
+        c.execute("INSERT OR REPLACE INTO lf_model_state (model,state,cause,since_ms,"
+                  "nav_peak) VALUES ('M6',?,'init',?,10000)", (state, NOW - 10 * SLOT))
+        c.execute("INSERT INTO lf_nav (ts_ms,model,nav,realized,unrealized,n_closed)"
+                  " VALUES (?,'M6',10000,0,0,0)", (NOW - MINUTE_MS,))
+        c.commit()
+        c.close()
+        return {r["model"]: r for r in
+                pt.build_liquidatefun_models_payload(NOW)["rows"]}["M6"]
+    return build
+
+
+def test_m6_with_fresh_nav_and_last_round_60_minutes_ago_alerts(live_card):
+    row = live_card()
+    assert row["state"] == "running"  # general activity looks healthy
+    assert row["decision_gap"]["since_ms"] == NOW - 60 * MINUTE_MS
+
+
+@pytest.mark.parametrize("state", ["maturing", "closing", "closed"])
+def test_no_rhythm_alert_when_rounds_are_not_due(live_card, state):
+    assert live_card(state)["decision_gap"] is None
+
+
+# -- exploratory splits: every group must add up to the ledger --------------
+
+def trade(position_id, net, side="long", symbol="BTC", ts=NOW):
+    return {"position_id": position_id, "symbol": symbol, "side": side, "qty": 10.0,
+            "entry_ts_ms": ts, "entry_mid": 100.0, "entry_price": 100.02,
+            "exit_price": 101.0, "entry_fee_usd": 0.45, "exit_fee_usd": 0.45,
+            "funding_usd": 0.0, "pnl_net_usd": net}
+
+
+def assert_reconciles(groups, trades):
+    assert sum(g["n"] for g in groups) == len(trades)
+    assert sum(g["net_usd"] or 0 for g in groups) == pytest.approx(
+        sum(t["pnl_net_usd"] for t in trades))
+
+
+def test_m6_split_joins_on_position_id_not_time(tmp_path, monkeypatch):
+    op = lambda pid: {"status": "opened", "position_id": pid}  # noqa: E731
+    make_m6_db(tmp_path, monkeypatch, [
+        # same instant, different kinds
+        (NOW, "regular", {"BTC": op(1), "ETH": op(2), "SOL": {"status": "none"}, "_meta": {}}),
+        (NOW, "event", {"BTC": op(3)}),
+        # unusable evidence
+        (NOW, "event", None), (NOW, "event", "position_id not json"),
+        (NOW, "event", {"BTC": {"status": "opened", "position_id": None}}),
+        (NOW, "event", {"BTC": {"status": "blocked", "position_id": 4}}),
+        # one position claimed by both kinds
+        (NOW, "regular", {"BTC": op(5)}), (NOW, "event", {"BTC": op(5)}),
+    ])
+    trades = [trade(1, -2.0), trade(2, -1.0), trade(3, 5.0), trade(4, 1.0),
+              trade(5, 1.0), trade(99, 1.0)]
+    out = pt._lf_m6_by_origin(trades)
+    assert (out["regular"]["n"], out["regular"]["net_usd"]) == (2, -3.0)
     assert (out["event"]["n"], out["event"]["net_usd"]) == (1, 5.0)
-    assert out["unknown"]["n"] == 1
+    assert out["unknown"]["n"] == 3
+    assert_reconciles(out.values(), trades)
 
 
-def test_m6_split_is_absent_without_m6_db(con, tmp_path, monkeypatch):
+def test_m6_split_is_absent_without_m6_db(tmp_path, monkeypatch):
     monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
-    assert pt._lf_m6_by_origin(con, []) is None
+    assert pt._lf_m6_by_origin([]) is None
 
 
-def test_m6_split_names_a_read_error(con, tmp_path, monkeypatch):
+def test_m6_split_names_a_read_error(tmp_path, monkeypatch):
     monkeypatch.setattr(pt, "_LF_DIR", tmp_path)
     (tmp_path / "m6").mkdir()
     sqlite3.connect(tmp_path / "m6" / "m6.db").close()  # table missing
-    assert "error" in pt._lf_m6_by_origin(con, [{"position_id": 1, "pnl_net_usd": 1.0}])
+    assert "error" in pt._lf_m6_by_origin([trade(1, 1.0)])
+
+
+def test_group_stats_are_null_when_empty():
+    out = pt._lf_group_stats([])
+    assert out["n"] == 0
+    assert all(v is None for k, v in out.items() if k != "n")
+
+
+def test_m1_intensity_uses_the_signal_recorded_at_entry(con):
+    def signal(ts, ratio, side="long", cause=None):
+        con.execute("INSERT INTO lf_decisions (ts_ms,model,symbol,decision,signal,"
+                    "theta,dry,cause) VALUES (?,'M1','BTC',?,?,0.01,0,?)",
+                    (ts, side, None if ratio is None else ratio * 0.01, cause))
+    for k, args in enumerate([(1.2,), (-1.7, "short"), (2.0,), (None,),
+                              (3.0, "long", "position_exists")]):
+        signal(NOW + k, *args)
+    trades = [trade(1, 1.0, ts=NOW), trade(2, 2.0, "short", ts=NOW + 1),
+              trade(3, 3.0, ts=NOW + 2), trade(4, 4.0, ts=NOW + 3),
+              trade(5, 5.0, ts=NOW + 4),              # signal that opened nothing
+              trade(6, 6.0, "short", ts=NOW + 2)]     # other side
+    out = pt._lf_m1_by_intensity(con, trades)
+    assert out["1x_1.5x"]["all"]["net_usd"] == 1.0
+    assert out["1.5x_2x"]["short"]["net_usd"] == 2.0
+    assert out["1.5x_2x"]["long"]["n"] == 0
+    assert out["2x_plus"]["all"]["net_usd"] == 3.0
+    assert out["unknown"]["all"]["n"] == 3
+    assert_reconciles([g["all"] for g in out.values()], trades)
+    assert_reconciles([g[s] for g in out.values() for s in ("long", "short")], trades)
+
+
+def test_m4_direction_counts_decisions_and_reconciles_sides(con):
+    rounds(con, "BTC", ["short", "hold", "no_entry", "not_decided"])
+    trades = [trade(1, -2.0, "short"), trade(2, 1.0, "short", "ETH"), trade(3, 4.0)]
+    out = pt._lf_m4_direction(con, trades, [{"side": "short"}])
+    assert out["decisions"]["short"] == {"n": 1, "pct": 25.0}
+    assert out["decisions"]["long"] == {"n": 0, "pct": 0.0}
+    short = out["sides"]["short"]
+    assert (short["n"], short["n_open"], short["n_opened"]) == (2, 1, 3)
+    assert_reconciles(out["sides"].values(), trades)
+    assert_reconciles(short["by_symbol"].values(), trades[:2])
+
+
+def test_m4_direction_without_history(con):
+    out = pt._lf_m4_direction(con, [], [])
+    assert out["decisions"]["short"] == {"n": 0, "pct": None}
+    assert out["sides"]["long"]["net_usd"] is None
 
 
 def test_payload_carries_the_new_fields(tmp_path, monkeypatch):
@@ -173,3 +317,4 @@ def test_template_surfaces_the_alert_costs_and_split():
     assert "items.push(...window._lfModelAlerts)" in html
     assert "co.costs_per_trade_usd" in html
     assert "m6.by_origin" in html
+    assert "r.decision_gap" in html

@@ -161,7 +161,7 @@ th { font-size: 10px; }
 .panel-header { height: 28px; min-height: 28px; font-size: 11px; }
 @media (max-width: 900px) { .g-3 { grid-column: span 12; } }
 </style>
-<link rel="stylesheet" href="static/dashboard.css?v=24">
+<link rel="stylesheet" href="static/dashboard.css?v=25">
 </head>
 <body>
 
@@ -2748,6 +2748,24 @@ function renderOpenPositions(d) {
     tb.innerHTML = errHtml + html;
 }
 
+// Exploratory split of closed trades. Never part of the verdict.
+function _lfmDiagHtml(title, data, rowsFn) {
+    const head = `<span class="dim">${title}</span><span class="tiny dim">exploratório — não conta para o veredicto</span>`;
+    if (!data) return `<div class="lfm-sub">${head}<span>—</span></div>`;
+    if (data.error) return `<div class="lfm-sub">${head}<span class="lfm-warn">${_lfmEsc(data.error)}</span></div>`;
+    const usd = v => v != null ? _fmtNet(v, "usd") : "—";
+    const rows = rowsFn().map(([label, g]) => `<tr>
+        <td>${_lfmEsc(label)}</td><td>${g.n}</td>
+        <td>${g.wr != null ? fmtNum(g.wr, 0) + "%" : "—"}</td>
+        <td>${g.pf != null ? fmtNum(g.pf, 2) : "—"}</td>
+        <td>${usd(g.before_costs_usd)}</td>
+        <td>${g.costs_usd != null ? fmtUsdBare(g.costs_usd) : "—"}</td>
+        <td>${usd(g.net_usd)}</td><td>${usd(g.net_per_trade_usd)}</td></tr>`).join("");
+    return `<div class="lfm-sub">${head}</div><div class="lfm-diag-wrap"><table class="lfm-diag">
+        <thead><tr><th></th><th>trades</th><th>WR</th><th>PF</th><th title="resultado antes de slippage, comissões e funding">bruto</th><th>custos</th><th>líquido</th><th>por trade</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
+}
+
 function renderLiquidateFunModels(d) {
     const body = document.getElementById("lfm-body");
     const stateEl = document.getElementById("lfm-state");
@@ -2756,6 +2774,9 @@ function renderLiquidateFunModels(d) {
     window._lfModelAlerts = rows.filter(r => !r.terminal).map(r => {
         const name = r.name || r.model;
         if (r.state === "stale") return { txt: `${name} parado — ${r.state_detail || "sem escritas"}`, warn: false };
+        const g = r.decision_gap;
+        if (g && g.error) return { txt: `${name} — ${g.error}`, warn: true };
+        if (g) return { txt: `${name} sem rondas de decisão há ${_fmtAgeMs(d.generated_ms - g.since_ms)} (esperadas a cada ${g.cadence_min} min)`, warn: false };
         const f = r.failing;
         if (!f) return null;
         if (f.error) return { txt: `${name} — ${f.error}`, warn: true };
@@ -2840,6 +2861,8 @@ function renderLiquidateFunModels(d) {
         if (r.failing && r.failing.error) warnPills.push(`<span class="lfm-warn">${_lfmEsc(r.failing.error)}</span>`);
         else if (r.failing) warnPills.push(`<span class="lfm-warn" title="${_lfmEsc(r.failing.cause || "")}">sem decidir · ${r.failing.rounds} rondas</span>`);
 
+        if (r.decision_gap && !r.decision_gap.error) warnPills.push(`<span class="lfm-warn">sem rondas de decisão</span>`);
+
         const warnTxt = warnPills.join("");
 
         // costs of the closed trades: market move before costs → net
@@ -2886,6 +2909,26 @@ function renderLiquidateFunModels(d) {
                 + ` · ${distTxt}`
                 + ` · custo hoje $${fmtNum(ag.cost_today_usd || 0, 6)} / total $${fmtNum(ag.cost_total_usd || 0, 6)}</span></div>`
                 + (reasons ? `<div class="lfm-sub"><span class="dim">últimas razões</span><div class="lfm-reasons">${reasons}</div></div>` : "");
+        }
+        let diagBlock = "";
+        if (r.model === "M1") {
+            const bi = r.by_intensity;
+            diagBlock = _lfmDiagHtml("intensidade do sinal (× θ)", bi, () =>
+                [["1x_1.5x", "1–1,5×"], ["1.5x_2x", "1,5–2×"], ["2x_plus", "≥ 2×"], ["unknown", "sem sinal"]]
+                    .filter(([k]) => bi[k] && (bi[k].all.n || k !== "unknown"))
+                    .flatMap(([k, label]) => [[label, bi[k].all]].concat(
+                        ["long", "short"].filter(x => bi[k][x].n).map(x => ["· " + x, bi[k][x]]))));
+        }
+        if (r.model === "M4") {
+            const di = (r.agent || {}).direction;
+            const decs = Object.entries((di || {}).decisions || {}).map(([k, x]) =>
+                `${_lfmEsc(k)} ${x.n}${x.pct != null ? " (" + fmtNum(x.pct, 1) + "%)" : ""}`).join(" · ");
+            diagBlock = (decs ? `<div class="lfm-sub"><span class="dim">decisões por moeda</span><span class="tiny">${decs}</span></div>` : "")
+                + _lfmDiagHtml("direcção", di, () => ["long", "short"].flatMap(x => {
+                    const sd = di.sides[x];
+                    return [[`${x} (${sd.n_open} aberta${sd.n_open === 1 ? "" : "s"})`, sd]].concat(
+                        Object.entries(sd.by_symbol).map(([c, y]) => ["· " + c, y]));
+                }));
         }
         let m5Block = "";
         if (r.model === "M5") {
@@ -2966,17 +3009,11 @@ function renderLiquidateFunModels(d) {
                 : '<span class="tiny dim">sem eventos hoje</span>';
             const dryTxt = m6.dry === true ? '<span class="lfm-warn">dry — sem m6_start.json válido</span>' : "";
             const og = m6.by_origin;
-            const ogTxt = og && og.error
-                ? `<span class="lfm-warn">${_lfmEsc(og.error)}</span>`
-                : og
-                ? [["regular", "periódicas"], ["event", "eventos"], ["unknown", "sem origem"]]
+            const ogTxt = _lfmDiagHtml("origem", og, () =>
+                [["regular", "periódicas"], ["event", "eventos"], ["unknown", "sem origem"]]
                     .filter(([k]) => og[k] && (og[k].n || k !== "unknown"))
-                    .map(([k, label]) => `${label} ${og[k].n} trades · ${_fmtNet(og[k].net_usd, "usd")}`
-                        + ` · WR ${og[k].wr != null ? fmtNum(og[k].wr, 1) + "%" : "—"}`
-                        + ` · PF ${og[k].pf != null ? fmtNum(og[k].pf, 2) : "—"}`)
-                    .map(t => `<span class="tiny">${t}</span>`).join("")
-                : '<span class="tiny dim">—</span>';
-            m6Block = `<div class="lfm-sub" title="diagnóstico — não conta para o veredicto"><span class="dim">origem</span>${ogTxt}</div>`
+                    .map(([k, label]) => [label, og[k]]));
+            m6Block = ogTxt
                 + `<div class="lfm-sub"><span class="dim">última decisão</span>${decTxt}</div>`
                 + `<div class="lfm-sub"><span class="dim">eventos</span>${evTxt}</div>`
                 + `<div class="lfm-sub"><span class="dim">custo</span><span class="tiny">hoje $${fmtNum(m6.cost_today_usd || 0, 6)}/$${fmtNum(m6.cost_cap_usd || 0.5, 2)}`
@@ -3037,6 +3074,7 @@ function renderLiquidateFunModels(d) {
                     <div class="lfm-sub"><span class="dim">${r.theta_unit === "llm" ? "parâmetros" : "θ"}</span>${thetas}</div>
                     <div class="lfm-sub"><span class="dim">24h</span><span class="tiny">sinais ${dec.signals != null ? dec.signals : 0} · entradas ${dec.entries != null ? dec.entries : 0} · no-entry ${dec.no_entry != null ? dec.no_entry : 0} · não-decididos ${dec.not_decided != null ? dec.not_decided : 0}</span>${causesTxt}</div>
                     ${agentBlock}
+                    ${diagBlock}
                     ${m5Block}
                     ${m6Block}
                     <div class="lfm-sub"><span class="dim">diagnósticos</span><span class="tiny">${diagTxt}</span></div>
