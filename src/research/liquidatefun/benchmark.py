@@ -68,6 +68,14 @@ N_REPLICAS = 1000
 PRICE_LOOKBACK_MIN = 5
 MIN_N_INDEP = 30
 
+# Owner directive 2026-12-27: an exit without a price is excluded from its
+# replica (never invented PnL) and counted in n_unresolved_replays. The
+# verdict only blocks when the unresolved share of ALL requested replays
+# (replicas x trades) in one control exceeds this fraction — exactly at it
+# the verdict proceeds. Below it, one missing candle or one sub-minute
+# agent close cannot hold the whole verdict hostage.
+MAX_UNRESOLVED_REPLAY_FRACTION = 0.05
+
 # Valid entry grids. M3 evaluates only at the first 5-minute cycle after the
 # UTC hour; M4 is a 15-minute agent slot; M1/M2 use the base 5-minute grid.
 # M5 specs carry their own cadence (multiple of 5); 5 is the conservative
@@ -564,6 +572,16 @@ class RandomBenchmark:
         b2_pfs, b2_diag = self._b2_replicas(
             model, trades, candles, b2_window_start, window_end, seed_b2, n_replicas)
 
+        # Owner directive 2026-12-27: evidence records the unresolved count
+        # AND its share of all requested replays (replicas x trades) per
+        # control; the verdict blocks only above MAX_UNRESOLVED_REPLAY_FRACTION.
+        n_replays_requested = max(0, int(n_replicas)) * len(trades)
+
+        def unresolved_pct(count: int) -> float:
+            if n_replays_requested <= 0:
+                return 0.0
+            return 100.0 * count / n_replays_requested
+
         b1 = {
             "p99": _nearest_rank_pct(b1_pfs, 99),
             "p95": _nearest_rank_pct(b1_pfs, 95),
@@ -571,6 +589,7 @@ class RandomBenchmark:
             "n_replicas": len(b1_pfs), "seed": seed_b1,
             "n_exit_price_fallback": b1_diag["n_entry_price_fallback"],
             "n_unresolved_replays": b1_diag["n_unresolved_replays"],
+            "unresolved_replay_pct": unresolved_pct(b1_diag["n_unresolved_replays"]),
             "exit_reasons": b1_diag["exit_reasons"],
             "method": "B1 — same trades/symbols/entry mids/entry instants;"
                       " random direction per trade; SL/TP/hold replayed from"
@@ -588,6 +607,7 @@ class RandomBenchmark:
             "n_replicas": len(b2_pfs), "seed": seed_b2,
             "n_entry_price_fallback": b2_diag["n_entry_price_fallback"],
             "n_unresolved_replays": b2_diag["n_unresolved_replays"],
+            "unresolved_replay_pct": unresolved_pct(b2_diag["n_unresolved_replays"]),
             "n_slot_fallback": b2_diag["n_slot_fallback"],
             "exit_reasons": b2_diag["exit_reasons"],
             "window_start_ms": b2_window_start, "window_end_ms": window_end,
@@ -615,14 +635,26 @@ class RandomBenchmark:
         else:
             # Evidence failures are retryable. Never persist them as a
             # statistical verdict. F-08 still excludes unpriced B2 entries
-            # within a replica, but every requested replica must yield a PF.
+            # within a replica, and every requested replica must yield a PF.
+            # Owner directive 2026-12-27: an unpriced exit is excluded from
+            # its replica (never invented PnL) and counted; the verdict
+            # blocks only when a control's unresolved share of all requested
+            # replays EXCEEDS MAX_UNRESOLVED_REPLAY_FRACTION — exactly at it
+            # the verdict proceeds. B1 additionally still blocks on any
+            # no_entry_price.
             for name, side in (("B1", b1), ("B2", b2)):
+                unresolved_fraction = (
+                    side["n_unresolved_replays"] / n_replays_requested
+                    if n_replays_requested > 0 else 0.0)
                 if (n_replicas <= 0 or side["n_replicas"] != n_replicas
-                        or side["n_unresolved_replays"]
+                        or unresolved_fraction > MAX_UNRESOLVED_REPLAY_FRACTION
                         or (name == "B1" and side["exit_reasons"]["no_entry_price"])):
                     raise ValueError(
                         f"{model} {name} incomplete replay: "
                         f"{side['n_replicas']}/{n_replicas} PFs, "
+                        f"unresolved={side['n_unresolved_replays']}/{n_replays_requested}"
+                        f" ({unresolved_fraction * 100.0:.2f}% of replays,"
+                        f" block above {MAX_UNRESOLVED_REPLAY_FRACTION * 100.0:.0f}%), "
                         f"exit counts={side['exit_reasons']}")
             beats = candidato_passes(real_pf, b1["p99"], b2["p95"])
             verdict = "CANDIDATO" if beats else "FAIL"
@@ -639,6 +671,7 @@ class RandomBenchmark:
             "n_replicas": b1["n_replicas"],
             "n_exit_price_fallback": b1["n_exit_price_fallback"],
             "n_unresolved_replays": b1["n_unresolved_replays"],
+            "unresolved_replay_pct": b1["unresolved_replay_pct"],
             "seed": seed_base,
             "method": b1["method"],
             "b1": b1, "b2": b2,

@@ -710,3 +710,144 @@ def test_b2_window_starts_at_the_models_first_valid_trade(tmp_path):
 
     assert out["b2"]["window_start_ms"] == first_entry
     ledger.close()
+
+
+# ---------------------------------------------------------------------------
+# Owner directive 2026-12-27 — unresolved tolerance up to 5% of replays
+# ---------------------------------------------------------------------------
+
+def write_m6_agent_book(ledger: PaperLedger, n: int, *,
+                        subminute_close_indices=(), spacing_ms: int = 2 * HOUR_MS,
+                        duration_ms: int = 90 * MINUTE_MS) -> list:
+    """n independent M6 agent-closed trades; the indexed ones close after
+    40 s (never a fully closed minute inside the replica hold)."""
+    from src.research.liquidatefun.paper import exit_fill_price
+
+    entries = []
+    for i in range(n):
+        entry = T0 + i * spacing_ms + 10_000
+        entries.append(entry)
+        assert ledger.open_position("M6", "BTC", "long", entry, 100.0,
+                                    hold_hours=8) is not None
+        pos = ledger.get_open_position("M6", "BTC")
+        assert pos is not None
+        duration = 40_000 if i in subminute_close_indices else duration_ms
+        ledger.close_position(pos, entry + duration, exit_fill_price(101.0, "long"),
+                              "agent", 0.0, [], 0, detail={"execution_mid": 101.0})
+    return entries
+
+
+def fill_full_candles(bot: sqlite3.Connection, end_ms: int) -> None:
+    """Calm complete minute tape from one hour before T0 up to end_ms."""
+    minutes = int((end_ms - (T0 - HOUR_MS)) / MINUTE_MS) + 1
+    insert_candles(bot, "BTC", T0 - HOUR_MS, minutes)
+
+
+def test_one_missing_candle_still_yields_a_verdict(tmp_path, monkeypatch):
+    """One missing 1m candle — the exact minute a single agent deadline
+    needs — leaves a few unresolved replays, far under 5%: the verdict is
+    computed, never blocked."""
+    import random
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    monkeypatch.setattr(random.Random, "choice", lambda self, seq: tuple(seq)[0])
+    ledger = PaperLedger(tmp_path / "paper.db")
+    entries = write_m6_agent_book(ledger, 30)
+    bot = make_bot_db(tmp_path / "bot.db")
+    last_exit = entries[-1] + 90 * MINUTE_MS
+    fill_full_candles(bot, last_exit + HOUR_MS)
+    # The single missing candle: the last fully closed minute before the
+    # final trade's agent deadline — exactly what _agent_deadline_mid needs.
+    deadline = entries[-1] + 90 * MINUTE_MS
+    holed = (deadline // MINUTE_MS - 1) * MINUTE_MS
+    bot.execute("DELETE FROM candles_1m WHERE symbol='BTC' AND timestamp_ms=?",
+                (holed,))
+    bot.commit()
+    bot.close()
+
+    out = RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=4)
+
+    assert out["n_indep"] == 30
+    assert out["verdict"] in ("CANDIDATO", "FAIL")
+    assert out["b1"]["n_unresolved_replays"] == 4  # one trade x 4 replicas
+    assert out["b1"]["unresolved_replay_pct"] == pytest.approx(100.0 / 30.0)
+    assert out["b1"]["n_replicas"] == 4
+    assert out["b2"]["n_replicas"] == 4
+    ledger.close()
+
+
+def test_one_40s_agent_close_among_60_trades_still_yields_a_verdict(tmp_path):
+    """The owner reproduction: a single sub-minute agent close can never
+    price in B2 (no fully closed minute inside a 40 s hold) — 1/60 of
+    replays, under 5%, so the verdict is computed."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    entries = write_m6_agent_book(ledger, 60, subminute_close_indices=(7,))
+    bot = make_bot_db(tmp_path / "bot.db")
+    fill_full_candles(bot, entries[-1] + 90 * MINUTE_MS + HOUR_MS)
+    bot.close()
+
+    out = RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=4)
+
+    assert out["n_indep"] == 60
+    assert out["verdict"] in ("CANDIDATO", "FAIL")
+    # B1 prices the sub-minute close from the recorded execution mid; B2
+    # cannot — exactly one trade x every replica, never invented PnL.
+    assert out["b1"]["n_unresolved_replays"] == 0
+    assert out["b2"]["n_unresolved_replays"] == 4
+    assert out["b2"]["unresolved_replay_pct"] == pytest.approx(100.0 / 60.0)
+    assert out["b2"]["n_replicas"] == 4
+    ledger.close()
+
+
+def test_unresolved_exactly_at_five_percent_passes(tmp_path):
+    """Boundary: 2 sub-minute closes in 40 trades is exactly 5.00% of
+    requested replays — the rule blocks only ABOVE the fraction."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    entries = write_m6_agent_book(ledger, 40, subminute_close_indices=(3, 21))
+    bot = make_bot_db(tmp_path / "bot.db")
+    fill_full_candles(bot, entries[-1] + 90 * MINUTE_MS + HOUR_MS)
+    bot.close()
+
+    out = RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=4)
+
+    assert out["verdict"] in ("CANDIDATO", "FAIL")
+    assert out["b2"]["n_unresolved_replays"] == 8  # 2 trades x 4 replicas
+    assert out["b2"]["unresolved_replay_pct"] == pytest.approx(5.0)
+    ledger.close()
+
+
+def test_unresolved_above_five_percent_blocks_the_verdict(tmp_path):
+    """3 sub-minute closes in 40 trades is 7.5% of requested replays —
+    above the tolerance, the verdict must not be computed."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    entries = write_m6_agent_book(ledger, 40, subminute_close_indices=(3, 21, 35))
+    bot = make_bot_db(tmp_path / "bot.db")
+    fill_full_candles(bot, entries[-1] + 90 * MINUTE_MS + HOUR_MS)
+    bot.close()
+
+    with pytest.raises(ValueError, match="M6 B2 incomplete replay"):
+        RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=4)
+    ledger.close()
+
+
+def test_replica_without_pf_still_blocks_the_verdict(tmp_path):
+    """Every replica PF is still mandatory: a book whose B2 replays never
+    price (all sub-minute agent closes) yields no PF at all and blocks,
+    independent of the 5% tolerance."""
+    from src.research.liquidatefun.benchmark import RandomBenchmark
+
+    ledger = PaperLedger(tmp_path / "paper.db")
+    entries = write_m6_agent_book(ledger, 30, subminute_close_indices=tuple(range(30)))
+    bot = make_bot_db(tmp_path / "bot.db")
+    fill_full_candles(bot, entries[-1] + 90 * MINUTE_MS + HOUR_MS)
+    bot.close()
+
+    with pytest.raises(ValueError, match="M6 B2 incomplete replay: 0/4 PFs"):
+        RandomBenchmark(ledger, tmp_path / "bot.db").run("M6", n_replicas=4)
+    ledger.close()

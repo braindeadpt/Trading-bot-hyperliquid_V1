@@ -950,3 +950,24 @@ critérios.
 - **Primeira decisão fora de dry:** 2026-12-24T04:35:45Z, `wait` nas três moedas.
 - Entradas pedidas em dry não contam para o veredicto. O fim da janela
   mantém-se em 2027-02-07T00:00:00Z (provisório).
+
+## Nota datada — 2026-12-27 (tolerância de réplicas sem resolução)
+
+Regra fixada pelo dono **antes do veredicto**, na sequência da reprodução em
+`05cccd9` (M6, 60 trades, janela de 45 dias, 1000 réplicas): uma vela de 1m
+em falta deixava `unresolved=1` em 60000 e um fecho do agente de 40 s deixava
+`unresolved=1000`, e em ambos os casos o veredicto ficava bloqueado apesar de
+1000/1000 PF. A partir desta data:
+
+- Uma saída sem preço é **excluída da réplica** e contada em
+  `n_unresolved_replays`, em B1 e B2. Nunca recebe PnL inventado.
+- O veredicto só bloqueia se faltar PF em alguma réplica pedida, ou se, num
+  dos controlos, `unresolved / (réplicas x trades)` exceder **5%**
+  (`MAX_UNRESOLVED_REPLAY_FRACTION` em
+  `src/research/liquidatefun/benchmark.py`). Exactamente em 5% o veredicto
+  é calculado.
+- Mantém-se o bloqueio do B1 por `no_entry_price` e a regra F-08 do B2
+  (entradas sem preço excluídas dentro da réplica, nunca cotadas por outro
+  trade).
+- A evidência grava a contagem e a percentagem de réplicas sem resolução de
+  B1 e de B2 (`n_unresolved_replays` e `unresolved_replay_pct`).
