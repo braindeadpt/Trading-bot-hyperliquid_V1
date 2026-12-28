@@ -402,6 +402,11 @@ details.fold .panel { max-height: none; }
 .lfm-error { display: flex; gap: 8px; align-items: center; font-size: 11px; }
 .lfm-sub { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; font-size: 10px; }
 .lfm-sub > .dim { min-width: 58px; }
+.lfm-diag-wrap { overflow-x: auto; }
+.lfm-diag { width: 100%; border-collapse: collapse; font-size: 11px; font-variant-numeric: tabular-nums; }
+.lfm-diag th, .lfm-diag td { padding: 2px 4px; text-align: right; white-space: nowrap; }
+.lfm-diag th { color: var(--dim); font-weight: 500; }
+.lfm-diag th:first-child, .lfm-diag td:first-child { text-align: left; padding-left: 0; white-space: normal; }
 .lfm-theta, .lfm-cause, .lfm-pos {
     border: 1px solid var(--dim); border-radius: 3px; padding: 1px 4px;
     font-variant-numeric: tabular-nums;
