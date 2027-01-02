@@ -1,6 +1,6 @@
 # M7, agente só por eventos: regras (2027-01-02)
 
-**Estado: proposta, à espera de aprovação do dono.** Nada está programado. Só
+**Estado: regras aprovadas pelo dono a 2027-01-02.** Nada está programado. Só
 paper. O M1 ao M5 não mudam. O M6 está encerrado e as suas regras também não
 mudam.
 
