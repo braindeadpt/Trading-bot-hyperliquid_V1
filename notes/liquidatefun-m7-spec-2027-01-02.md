@@ -168,11 +168,18 @@ tudo:
    minutos sorteados da janela.
 4. Resultado líquido ainda positivo **sem o melhor momento**.
 
+**Saída das réplicas de B1 e B2.** Cada réplica tem a sua própria saída, calculada
+com o preço que ela encontra: stop, target e 8 h como na secção 5 e, passados 30
+min, fecho na primeira vela de 5 min que feche para lá do `exit_level`. O nível
+fica à mesma distância percentual da entrada que na trade real, do lado da perda
+da réplica. A duração da trade real nunca é usada.
+
 Falhar qualquer uma é `FAIL`. São 1 000 réplicas, com a tolerância de 5 % já
 registada na nota de 2026-12-27.
 
-**Paragem antecipada, só para falhar:** aos 15 momentos, se o PF líquido for igual
-ou inferior a 0,50, ou em qualquer altura com drawdown de 5 % do NAV.
+**Paragem antecipada, só para falhar:** aos 15 momentos fechados, se o PF líquido,
+calculado só com as trades desses momentos, for igual ou inferior a 0,50, ou em
+qualquer altura com drawdown de 5 % do NAV.
 
 **Sem 30 momentos até 45 dias depois do arranque**, ou se acabar antes o acesso à
 Liquidate.Fun ou ao crédito Marin: `INCONCLUSIVO`. Não é falha nem aprovação.
@@ -187,9 +194,8 @@ Passar não autoriza dinheiro real. Autoriza só a discutir a fase seguinte.
 - Aguentar mais tempo pode transformar perdas pequenas em perdas de 1 %.
 - 30 momentos só detectam uma vantagem grande. Uma vantagem pequena pode dar
   `FAIL`.
-- As réplicas usam o stop, o target e, como prazo máximo, a duração real quando a
-  trade fechou por decisão do agente. Não conseguem imitar a escolha do momento
-  de fecho.
+- As réplicas fecham sempre que o nível é perdido, mas o agente pode responder
+  `hold`. Não conseguem imitar essa escolha.
 
 ## 9. Arranque
 
