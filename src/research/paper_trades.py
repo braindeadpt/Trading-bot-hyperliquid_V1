@@ -622,6 +622,7 @@ def _boros_card(now_ms: int) -> Dict[str, Any]:
         else:
             card["open_unreal_usd"] = 0.0
         last_sign = series[-1][0] if series else agg["last_ts"]
+        heartbeat_unreadable = False
         if not open_ids:
             # Marks exist only while a trade is open, so their age says
             # nothing about a flat daemon. It stamps this key at the end
@@ -631,9 +632,14 @@ def _boros_card(now_ms: int) -> Dict[str, Any]:
                                  " WHERE key='last_pass_hour'").fetchone()
                 last_sign = int(hb["value"]) if hb else last_sign
             except (sqlite3.Error, TypeError, ValueError):
+                # No proof of life: stay on the marks' age (fails to error,
+                # never to healthy) and say so on the card.
+                heartbeat_unreadable = True
                 logger.debug("boros heartbeat unreadable", exc_info=True)
         card["state"], card["state_detail"] = _age_state(
             last_sign, card["n_open"] > 0, now_ms, _STALE_BOROS)
+        if heartbeat_unreadable and card["state"] == "error":
+            card["state_detail"] += " · sinal do programa ilegível"
         # 2026-12-18 (Boros API death gap): a stale mark is a frozen
         # snapshot, not a valuation — showing +18.04 fifteen days after
         # the last mark reads as live PnL. While marks are past the

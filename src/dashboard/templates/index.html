@@ -3138,7 +3138,7 @@ function renderStrategies(d) {
                 ${r.n_readout ? `<span>readout <b>${roTxt}</b></span>` : ""}
             </div>
             ${histBadge}${_histHtml(r)}
-            ${r.kind === "historical" ? "" : '<div class="sc-detail" title="' + (r.state_detail || '') + '">' + ((r.state_detail || "").replace(/^sem sinal( · )?/, "") || (r.waiting ? "sem posição aberta" : "—")) + '</div>'}
+            ${r.kind === "historical" ? "" : '<div class="sc-detail" title="' + escHtml(r.state_detail || '') + '">' + escHtml((r.state_detail || "").replace(/^sem sinal( · )?/, "") || (r.waiting ? "sem posição aberta" : "—")) + '</div>'}
             ${r.waiting ? `<div class="sc-detail" title="${escHtml(r.waiting)}">${escHtml(r.waiting)}</div>` : ""}
             ${_armsHtml(r)}
         </div>`;

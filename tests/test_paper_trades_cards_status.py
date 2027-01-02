@@ -489,3 +489,12 @@ def test_waiting_text_states_progress_and_hides_once_finished():
     assert pt._waiting_text("ivgate", {**sealed, "sealed": False}) is None
     assert pt._waiting_text("unlock", {**card, "state": "verdict"}) is None
     assert pt._waiting_text("jev", card) is None
+
+
+def test_boros_unreadable_heartbeat_fails_to_error_and_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(pt, "_RESEARCH", tmp_path)
+    _mk_boros_db(tmp_path, _ms(2026, 12, 25), open_trade=False)
+    _boros_heartbeat(tmp_path, "garbage")
+    c = pt._boros_card(_ms(2027, 1, 2))
+    assert c["state"] == "error"
+    assert "sinal do programa ilegível" in c["state_detail"]
