@@ -621,16 +621,27 @@ def _boros_card(now_ms: int) -> Dict[str, Any]:
             card["open_unreal_usd"] = round(unreal_sum, 4) if has_mark else 0.0
         else:
             card["open_unreal_usd"] = 0.0
+        last_sign = series[-1][0] if series else agg["last_ts"]
+        if not open_ids:
+            # Marks exist only while a trade is open, so their age says
+            # nothing about a flat daemon. It stamps this key at the end
+            # of every complete hourly pass, with or without trades.
+            try:
+                hb = con.execute("SELECT value FROM boros_meta"
+                                 " WHERE key='last_pass_hour'").fetchone()
+                last_sign = int(hb["value"]) if hb else last_sign
+            except (sqlite3.Error, TypeError, ValueError):
+                logger.debug("boros heartbeat unreadable", exc_info=True)
         card["state"], card["state_detail"] = _age_state(
-            series[-1][0] if series else agg["last_ts"],
-            card["n_open"] > 0, now_ms, _STALE_BOROS)
+            last_sign, card["n_open"] > 0, now_ms, _STALE_BOROS)
         # 2026-12-18 (Boros API death gap): a stale mark is a frozen
         # snapshot, not a valuation — showing +18.04 fifteen days after
         # the last mark reads as live PnL. While marks are past the
         # freshness window the card drops the number entirely and says
         # since when nothing is marked; normal display resumes on its
         # own once fresh marks land (the staleness condition clears).
-        if series and now_ms - series[-1][0] > _STALE_BOROS:
+        if (card["state"] == "error" and series
+                and now_ms - series[-1][0] > _STALE_BOROS):
             if open_ids:
                 card["open_unreal_usd"] = None
             card["state_detail"] = (
@@ -1002,6 +1013,7 @@ def _ivgate_card(now_ms: int) -> Dict[str, Any]:
             detail = (board.get("evaluated_ms")
                       or board.get("batch_ms") or batch_ts)
             card["data_ms"] = detail
+            card["readout_ms"] = board.get("confirmation_expiry_ms")
             card["state"], card["state_detail"] = _age_state(
                 detail, False, now_ms, _STALE_IVGATE)
             if detail is not None and now_ms - detail > _STALE_IVGATE:
@@ -1307,6 +1319,30 @@ def _is_sealed(prereg_state: Optional[str]) -> bool:
         prereg_state or "").lower()
 
 
+def _waiting_text(sid: str, card: Dict[str, Any]) -> Optional[str]:
+    """One plain sentence: why the study moves slowly and what it awaits.
+
+    Counts and registered rules only — never a reading of the results.
+    """
+    if card.get("state") in ("closed", "verdict", "historical"):
+        return None
+    n, target = card.get("n") or 0, card.get("n_readout")
+    if not target:
+        return None
+    if sid == "carry":
+        return f"o gráfico só conta posições fechadas: {n} de {target}"
+    if sid == "unlock":
+        return f"só actua em grandes desbloqueios de tokens: {n} de {target}"
+    if sid == "boros":
+        return ("procura de hora a hora um spread que renda 8%/ano: "
+                f"{n} de {target} posições fechadas")
+    if sid == "resmom":
+        return f"troca posições uma vez por semana: {n} de {target} semanas"
+    if sid == "ivgate" and card.get("sealed"):
+        return f"resultado escondido até {target} sinais: tem {n}"
+    return None
+
+
 def build_strategies_payload(now_ms: Optional[int] = None
                              ) -> Dict[str, Any]:
     now = now_ms or int(time.time() * 1000)
@@ -1331,6 +1367,7 @@ def build_strategies_payload(now_ms: Optional[int] = None
                 card["prereg_state"] = lr["prereg_state"]
         if _is_sealed(card.get("prereg_state")):
             card["sealed"] = True
+        card["waiting"] = _waiting_text(sid, card)
         rows.append(card)
     # Terminal Liquidate.Fun models join the generic Encerradas section.
     # Active rows stay out of this grid because Phase 4 renders them in the

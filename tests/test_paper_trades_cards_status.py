@@ -454,3 +454,38 @@ def test_boros_stale_marks_no_open_trade_still_notes_gap(tmp_path, monkeypatch):
     _mk_boros_db(tmp_path, last_mark, open_trade=False)
     c = pt._boros_card(_ms(2026, 12, 18))
     assert "sem marcação desde 03/12/2026" in c["state_detail"]
+
+
+def _boros_heartbeat(tmp_path: Path, hour_ms: int) -> None:
+    con = sqlite3.connect(str(tmp_path / "boros_shadow.db"))
+    con.execute("CREATE TABLE boros_meta (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("INSERT INTO boros_meta VALUES ('last_pass_hour', ?)", (str(hour_ms),))
+    con.commit()
+    con.close()
+
+
+@pytest.mark.parametrize("open_trade,pass_age_h,state", [
+    (False, 1, "no_signal"),  # flat and alive: old marks are not an error
+    (False, 3, "error"),      # flat and the daemon stopped passing
+    (True, 1, "error"),       # open trade without marks stays an error
+])
+def test_boros_liveness_when_flat_comes_from_the_hourly_pass(
+        tmp_path, monkeypatch, open_trade, pass_age_h, state):
+    monkeypatch.setattr(pt, "_RESEARCH", tmp_path)
+    now = _ms(2027, 1, 2)
+    _mk_boros_db(tmp_path, _ms(2026, 12, 25), open_trade=open_trade)
+    _boros_heartbeat(tmp_path, now - pass_age_h * 3_600_000)
+    c = pt._boros_card(now)
+    assert c["state"] == state
+    assert ("sem marcação" in c["state_detail"]) is (state == "error")
+
+
+def test_waiting_text_states_progress_and_hides_once_finished():
+    card = {"state": "running", "n": 1, "n_readout": 15}
+    for sid in ("carry", "unlock", "boros", "resmom"):
+        assert "1 de 15" in pt._waiting_text(sid, card)
+    sealed = {"state": "no_signal", "n": 4, "n_readout": 60, "sealed": True}
+    assert "até 60 sinais: tem 4" in pt._waiting_text("ivgate", sealed)
+    assert pt._waiting_text("ivgate", {**sealed, "sealed": False}) is None
+    assert pt._waiting_text("unlock", {**card, "state": "verdict"}) is None
+    assert pt._waiting_text("jev", card) is None
