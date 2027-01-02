@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -325,7 +326,7 @@ def test_report_accumulates_history_per_feed() -> None:
         assert "liquidation_okx" in md
         assert "## Histórico de tendências por feed" in md
         assert "| Run (UTC) | Status | rec med | hist p99 | trend | cross |" in md
-        assert md.count("| 2026-") >= 2  # two accumulated runs rendered
+        assert len(re.findall(r"\| 20\d\d-", md)) >= 2  # two accumulated runs rendered
 
 
 def test_history_cap_per_feed() -> None:
